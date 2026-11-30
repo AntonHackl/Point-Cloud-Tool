@@ -1,5 +1,5 @@
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::Path,
     sync::{Arc, Mutex},
 };
@@ -22,6 +22,30 @@ enum Kind {
 }
 
 impl Kind {
+    fn integer_range(self) -> Option<(i128, i128)> {
+        Some(match self {
+            Self::U8 => (0, i128::from(u8::MAX)),
+            Self::I8 => (i128::from(i8::MIN), i128::from(i8::MAX)),
+            Self::U16 => (0, i128::from(u16::MAX)),
+            Self::I16 => (i128::from(i16::MIN), i128::from(i16::MAX)),
+            Self::U32 => (0, i128::from(u32::MAX)),
+            Self::I32 => (i128::from(i32::MIN), i128::from(i32::MAX)),
+            Self::U64 => (0, i128::from(u64::MAX)),
+            Self::I64 => (i128::from(i64::MIN), i128::from(i64::MAX)),
+            Self::F32 | Self::F64 => return None,
+        })
+    }
+
+    fn literal(self, bytes: [u8; 8]) -> Option<i128> {
+        let (min, max) = self.integer_range()?;
+        let value = if min < 0 {
+            i128::from(i64::from_le_bytes(bytes))
+        } else {
+            i128::from(u64::from_le_bytes(bytes))
+        };
+        (min..=max).contains(&value).then_some(value)
+    }
+
     fn from_las(code: u8) -> Option<Self> {
         [
             Self::U8,
@@ -77,6 +101,14 @@ enum Value {
 }
 
 impl Value {
+    fn integer(self) -> Option<i128> {
+        match self {
+            Self::Signed(value) => Some(i128::from(value)),
+            Self::Unsigned(value) => Some(i128::from(value)),
+            Self::Float(_) => None,
+        }
+    }
+
     fn float(value: f64) -> Option<Self> {
         value
             .is_finite()
@@ -130,6 +162,7 @@ pub struct FieldInfo {
     pub id: usize,
     pub name: String,
     pub categorical: bool,
+    pub tree_edits: bool,
 }
 
 struct Field {
@@ -138,6 +171,8 @@ struct Field {
     data: Vec<u8>,
     no_data: Option<Value>,
     scale: f64,
+    extra_offset: Option<usize>,
+    scalar_descriptor: Option<usize>,
 }
 
 impl Field {
@@ -147,6 +182,7 @@ impl Field {
             info: FieldInfo {
                 id,
                 name: name.into(),
+                tree_edits: false,
                 categorical: lower_name.contains("class")
                     || lower_name.contains("instance")
                     || lower_name.ends_with("_id"),
@@ -155,6 +191,8 @@ impl Field {
             data: Vec::new(),
             no_data: None,
             scale: 1.0,
+            extra_offset: None,
+            scalar_descriptor: None,
         }
     }
 
@@ -245,7 +283,7 @@ fn extra_columns(data: &[u8], width: usize, first_id: usize) -> Result<Vec<Extra
     }
     let mut offset = 0;
     let mut columns = Vec::new();
-    for descriptor in data.chunks_exact(192) {
+    for (index, descriptor) in data.chunks_exact(192).enumerate() {
         let code = descriptor[2];
         let options = descriptor[3];
         if code == 0 {
@@ -270,6 +308,11 @@ fn extra_columns(data: &[u8], width: usize, first_id: usize) -> Result<Vec<Extra
                     format!("{name}[{component}]")
                 };
                 let mut field = Field::new(first_id + columns.len(), &name, kind);
+                field.extra_offset = Some(offset);
+                if components == 1 && kind.integer_range().is_some() {
+                    field.scalar_descriptor = Some(index);
+                    field.info.tree_edits = true;
+                }
                 if options & 1 != 0 {
                     let start = 40 + 8 * component;
                     field.no_data = kind.read(&descriptor[start..start + kind.width()]);
@@ -318,12 +361,40 @@ pub struct Cloud {
     pub rgb: Option<axum::body::Bytes>,
     fields: Vec<Field>,
     groups: Mutex<Option<(usize, Arc<Groups>)>>,
+    source: tempfile::NamedTempFile,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct TreeLabels {
+    next_tree: Option<String>,
+    unassigned: Option<String>,
+}
+
+pub struct FieldEdits {
+    pub id: usize,
+    pub literal: bool,
+    pub assignments: axum::body::Bytes,
 }
 
 impl Cloud {
     pub fn read(path: &Path, id: u64, name: String) -> Result<Self, String> {
-        let mut reader =
-            Reader::from_path(path).map_err(|error| format!("Could not open LAS/LAZ: {error}"))?;
+        let mut source = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+        std::io::copy(
+            &mut std::fs::File::open(path).map_err(|error| error.to_string())?,
+            source.as_file_mut(),
+        )
+        .map_err(|error| error.to_string())?;
+        Self::from_source(source, id, name)
+    }
+
+    pub fn from_source(
+        source: tempfile::NamedTempFile,
+        id: u64,
+        name: String,
+    ) -> Result<Self, String> {
+        let mut reader = Reader::from_path(source.path())
+            .map_err(|error| format!("Could not open LAS/LAZ: {error}"))?;
         let header = reader.header();
         let count = header.number_of_points();
         if count == 0 {
@@ -453,7 +524,141 @@ impl Cloud {
             rgb: rgb.map(Into::into),
             fields,
             groups: Mutex::new(None),
+            source,
         })
+    }
+
+    fn reserved_tree_values(&self, id: usize) -> Option<(HashSet<i128>, Option<i128>)> {
+        let field = self.fields.get(id)?;
+        field.scalar_descriptor?;
+        let (min, max) = field.kind.integer_range()?;
+        let used: HashSet<_> = self
+            .grouping(id)?
+            .instances
+            .iter()
+            .filter_map(|instance| instance.label.integer())
+            .collect();
+        let unassigned = field.no_data.and_then(Value::integer).or_else(|| {
+            let preferred = if min < 0 { -1 } else { max };
+            if !used.contains(&preferred) {
+                return Some(preferred);
+            }
+            // Walking past occupied values costs at most one step per distinct label.
+            if min < 0 {
+                (min..=max).find(|value| !used.contains(value))
+            } else {
+                (min..=max).rev().find(|value| !used.contains(value))
+            }
+        });
+        Some((used, unassigned))
+    }
+
+    pub fn tree_labels(&self, id: usize, after: Option<i128>) -> Option<TreeLabels> {
+        let (_, max) = self.fields.get(id)?.kind.integer_range()?;
+        let (used, unassigned) = self.reserved_tree_values(id)?;
+        let is_free = |value: &i128| Some(*value) != unassigned && !used.contains(value);
+        let start = after.map_or_else(
+            || used.iter().copied().max().unwrap_or(0).max(0),
+            |value| value,
+        );
+        let next_tree = (start.saturating_add(1).max(1)..=max)
+            .find(is_free)
+            .or_else(|| {
+                if after.is_some() {
+                    None
+                } else {
+                    (1..=max).find(is_free)
+                }
+            });
+        Some(TreeLabels {
+            next_tree: next_tree.map(|value| value.to_string()),
+            unassigned: unassigned.map(|value| value.to_string()),
+        })
+    }
+
+    pub fn export_laz(&self, edits: Vec<FieldEdits>) -> Result<tempfile::NamedTempFile, String> {
+        let header = Reader::from_path(self.source.path())
+            .map_err(|e| e.to_string())?
+            .header()
+            .clone();
+        let format = *header.point_format();
+        let mut patches = Vec::with_capacity(edits.len());
+        for FieldEdits {
+            id,
+            literal,
+            assignments: data,
+        } in edits
+        {
+            let field = self
+                .fields
+                .get(id)
+                .ok_or("The edited field does not exist.")?;
+            let slot = crate::export::PointSlot::new(
+                &field.info.name,
+                field.extra_offset,
+                field.kind.width(),
+                &format,
+            )?;
+            let literal_field = if literal {
+                let descriptor = field
+                    .scalar_descriptor
+                    .ok_or("Direct labels need an integer LAS Extra Bytes field.")?;
+                Some((
+                    descriptor,
+                    self.reserved_tree_values(id)
+                        .ok_or("This field has no tree labels.")?
+                        .1,
+                ))
+            } else {
+                None
+            };
+            let mut entries = data.chunks_exact(if literal { 12 } else { 8 });
+            if !entries.remainder().is_empty() || data.is_empty() {
+                return Err("An edit field has incomplete point assignments.".into());
+            }
+            let mut previous = None;
+            let mut no_data = None;
+            for entry in &mut entries {
+                let point = u32::from_le_bytes(entry[..4].try_into().unwrap());
+                if point as usize >= self.meta.point_count
+                    || previous.is_some_and(|last| point <= last)
+                {
+                    return Err("Invalid or unordered point assignments.".into());
+                }
+                previous = Some(point);
+                if let Some((_, unassigned)) = literal_field {
+                    let bytes = entry[4..].try_into().unwrap();
+                    let value = field
+                        .kind
+                        .literal(bytes)
+                        .ok_or("A tree label is out of range for its field.")?;
+                    if Some(value) == unassigned && field.no_data.is_none() {
+                        no_data = Some(bytes);
+                    }
+                    continue;
+                }
+                let target = u32::from_le_bytes(entry[4..].try_into().unwrap()) as usize;
+                if target >= self.meta.point_count {
+                    return Err("Invalid destination point.".into());
+                }
+                let start = target * field.kind.width();
+                let value = field
+                    .kind
+                    .read(&field.data[start..start + field.kind.width()]);
+                if value.is_none() || value == field.no_data {
+                    return Err("A destination tree has no label.".into());
+                }
+            }
+            patches.push(crate::export::FieldPatch {
+                slot,
+                values: &field.data,
+                width: field.kind.width(),
+                assignments: data,
+                literal_descriptor: literal_field.map(|(descriptor, _)| descriptor),
+                no_data,
+            });
+        }
+        crate::export::write_laz(self.source.path(), header, patches)
     }
 
     pub fn colors(&self, field: usize, categorical: bool) -> Option<Vec<u8>> {
@@ -587,7 +792,129 @@ mod tests {
                 Some((2, Some("9007199254740993".into()), 2))
             );
             assert_eq!(cloud.instance(field, 3), Some((0, None, 0)));
+
+            let source_bytes = std::fs::read(&path).unwrap();
+            let assignments = [0_u32, 1].map(u32::to_le_bytes).concat();
+            let exported = cloud
+                .export_laz(vec![FieldEdits {
+                    id: field,
+                    literal: false,
+                    assignments: assignments.into(),
+                }])
+                .unwrap();
+            let reopened = Cloud::read(exported.path(), 2, "edited.laz".into()).unwrap();
+            assert_eq!(
+                reopened.instance(field, 0),
+                Some((1, Some("9007199254740993".into()), 3))
+            );
+            assert_eq!(reopened.instance(field, 3), Some((0, None, 0)));
+            assert_eq!(reopened.positions, cloud.positions);
+            assert_eq!(reopened.rgb, cloud.rgb);
+            let mut source_reader = Reader::from_path(&path).unwrap();
+            let mut exported_reader = Reader::from_path(exported.path()).unwrap();
+            assert!(exported_reader.header().point_format().is_compressed);
+            assert_eq!(
+                exported_reader.header().transforms(),
+                source_reader.header().transforms()
+            );
+            for (index, (original, saved)) in source_reader
+                .points()
+                .zip(exported_reader.points())
+                .enumerate()
+            {
+                let mut original = original.unwrap();
+                if index == 0 {
+                    original.extra_bytes = labels[1].to_le_bytes().to_vec();
+                }
+                assert_eq!(original, saved.unwrap());
+            }
+            assert_eq!(std::fs::read(&path).unwrap(), source_bytes);
+            let missing_target = [0_u32, 3].map(u32::to_le_bytes).concat();
+            assert!(
+                cloud
+                    .export_laz(vec![FieldEdits {
+                        id: field,
+                        literal: false,
+                        assignments: missing_target.into()
+                    }])
+                    .is_err()
+            );
         }
+    }
+
+    #[test]
+    fn new_and_unassigned_labels_use_free_integer_values_on_reopen() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trees.las");
+        let mut builder = Builder::from((1, 4));
+        builder.point_format.extra_bytes = 2;
+        let mut descriptors = vec![0; 384];
+        descriptors[3] = 1; // One opaque byte before the integer instance field.
+        descriptors[192 + 2] = 1;
+        descriptors[196..207].copy_from_slice(b"instance_id");
+        builder.vlrs.push(Vlr {
+            user_id: "LASF_Spec".into(),
+            record_id: 4,
+            data: descriptors,
+            ..Vlr::default()
+        });
+        let mut writer = Writer::from_path(&path, builder.into_header().unwrap()).unwrap();
+        for (index, label) in [0, 255, 18, 18].into_iter().enumerate() {
+            writer
+                .write_point(Point {
+                    extra_bytes: vec![index as u8, label],
+                    ..Point::default()
+                })
+                .unwrap();
+        }
+        writer.close().unwrap();
+
+        let cloud = Cloud::read(&path, 1, "trees.las".into()).unwrap();
+        let field = cloud
+            .meta
+            .fields
+            .iter()
+            .find(|field| field.name == "instance_id")
+            .unwrap()
+            .id;
+        let labels = cloud.tree_labels(field, None).unwrap();
+        assert_eq!(labels.next_tree.as_deref(), Some("1"));
+        assert_eq!(labels.unassigned.as_deref(), Some("254"));
+        assert_eq!(
+            cloud
+                .tree_labels(field, Some(1))
+                .unwrap()
+                .next_tree
+                .as_deref(),
+            Some("2")
+        );
+
+        let mut assignments = Vec::new();
+        for (point, label) in [(2_u32, 1_u64), (3, 254)] {
+            assignments.extend(point.to_le_bytes());
+            assignments.extend(label.to_le_bytes());
+        }
+        let output = cloud
+            .export_laz(vec![FieldEdits {
+                id: field,
+                literal: true,
+                assignments: assignments.into(),
+            }])
+            .unwrap();
+        let reopened = Cloud::read(output.path(), 2, "edited.laz".into()).unwrap();
+        let labels: Vec<_> = (0..4)
+            .map(|point| reopened.instance(field, point).unwrap().1)
+            .collect();
+        assert_eq!(
+            labels,
+            [Some("0".into()), Some("255".into()), Some("1".into()), None]
+        );
+        let mut reader = Reader::from_path(output.path()).unwrap();
+        let extra: Vec<_> = reader
+            .points()
+            .map(|point| point.unwrap().extra_bytes)
+            .collect();
+        assert_eq!(extra, [vec![0, 0], vec![1, 255], vec![2, 1], vec![3, 254]]);
     }
 
     #[test]

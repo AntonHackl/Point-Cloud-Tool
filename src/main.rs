@@ -1,5 +1,7 @@
 mod cloud;
+mod export;
 
+use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
 use std::sync::{
     Arc,
@@ -8,15 +10,16 @@ use std::sync::{
 
 use axum::{
     Json, Router,
-    body::Bytes,
+    body::{Body, Bytes},
     extract::{DefaultBodyLimit, Multipart, Path, Query, State},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use cloud::{Cloud, Metadata};
+use cloud::{Cloud, FieldEdits, Metadata, TreeLabels};
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, sync::RwLock};
+use tokio_util::io::ReaderStream;
 use tower_http::services::ServeDir;
 
 struct PreloadedCloud {
@@ -74,9 +77,8 @@ fn preload_cloud() -> Option<PreloadedCloud> {
     let path = std::env::var_os("POINT_CLOUD_DEFAULT_FILE")
         .map(PathBuf::from)
         .or_else(|| {
-            let path = PathBuf::from(std::env::var_os("USERPROFILE")?).join(
-                "Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz",
-            );
+            let path = PathBuf::from(std::env::var_os("USERPROFILE")?)
+                .join("Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz");
             path.is_file().then_some(path)
         })?;
     let name = path.file_name()?.to_string_lossy().into_owned();
@@ -122,8 +124,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route("/api/clouds/default", get(default_cloud))
         .route("/api/clouds/{id}/positions", get(positions))
         .route("/api/clouds/{id}/rgb", get(rgb))
+        .route(
+            "/api/clouds/{id}/export",
+            post(export_cloud).layer(DefaultBodyLimit::disable()),
+        )
         .route("/api/clouds/{id}/fields/{field}/colors", get(colors))
         .route("/api/clouds/{id}/fields/{field}/groups", get(groups))
+        .route(
+            "/api/clouds/{id}/fields/{field}/tree-labels",
+            get(tree_labels),
+        )
         .route(
             "/api/clouds/{id}/fields/{field}/points/{point}",
             get(instance),
@@ -193,13 +203,82 @@ async fn open_cloud(
     drop(output);
 
     let id = app.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let cloud = tokio::task::spawn_blocking(move || Cloud::read(temp.path(), id, name))
+    let cloud = tokio::task::spawn_blocking(move || Cloud::from_source(temp, id, name))
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::invalid)?;
     let metadata = cloud.meta.clone();
     *app.current.write().await = Some(Arc::new(cloud));
     Ok(Json(metadata))
+}
+
+async fn export_cloud(
+    State(app): State<Arc<App>>,
+    Path(id): Path<u64>,
+    mut form: Multipart,
+) -> Result<Response, ApiError> {
+    let cloud = active_cloud(&app, id).await?;
+    let mut seen = HashSet::new();
+    let mut edits = Vec::new();
+    while let Some(mut part) = form
+        .next_field()
+        .await
+        .map_err(|error| ApiError::invalid(error.body_text()))?
+    {
+        let name = part
+            .name()
+            .ok_or_else(|| ApiError::invalid("An edited field has no name."))?;
+        let literal = name.starts_with("labels:");
+        let field = name
+            .strip_prefix("labels:")
+            .unwrap_or(name)
+            .parse::<usize>()
+            .ok()
+            .filter(|field| *field < cloud.meta.fields.len())
+            .ok_or_else(|| ApiError::invalid("An edited field does not exist."))?;
+        if !seen.insert(field) {
+            return Err(ApiError::invalid("An edited field appears more than once."));
+        }
+        let max_bytes = cloud
+            .meta
+            .point_count
+            .saturating_mul(if literal { 12 } else { 8 });
+        let mut data = Vec::new();
+        while let Some(chunk) = part
+            .chunk()
+            .await
+            .map_err(|error| ApiError::invalid(error.body_text()))?
+        {
+            if chunk.len() > max_bytes - data.len() {
+                return Err(ApiError::invalid("Too many point assignments."));
+            }
+            data.extend_from_slice(&chunk);
+        }
+        edits.push(FieldEdits {
+            id: field,
+            literal,
+            assignments: data.into(),
+        });
+    }
+    if edits.is_empty() {
+        return Err(ApiError::invalid("There are no changes to export."));
+    }
+    let temp = tokio::task::spawn_blocking(move || cloud.export_laz(edits))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::invalid)?;
+    let file = temp.into_file();
+    let size = file.metadata().map_err(ApiError::internal)?.len();
+    Ok((
+        [
+            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (header::CONTENT_DISPOSITION, "attachment".to_owned()),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file))),
+    )
+        .into_response())
 }
 
 async fn active_cloud(app: &App, id: u64) -> Result<Arc<Cloud>, ApiError> {
@@ -277,6 +356,31 @@ async fn groups(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::missing("Instance field not found."))?;
     Ok(binary(groups))
+}
+
+#[derive(Deserialize)]
+struct TreeLabelQuery {
+    after: Option<String>,
+}
+
+async fn tree_labels(
+    State(app): State<Arc<App>>,
+    Path((id, field)): Path<(u64, usize)>,
+    Query(query): Query<TreeLabelQuery>,
+) -> Result<Json<TreeLabels>, ApiError> {
+    let after = query
+        .after
+        .map(|label| label.parse::<i128>())
+        .transpose()
+        .map_err(|_| ApiError::invalid("The last tree ID is invalid."))?;
+    let cloud = active_cloud(&app, id).await?;
+    let labels = tokio::task::spawn_blocking(move || cloud.tree_labels(field, after))
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| {
+            ApiError::invalid("Split and Unassign need an integer LAS Extra Bytes field.")
+        })?;
+    Ok(Json(labels))
 }
 
 #[derive(Serialize)]

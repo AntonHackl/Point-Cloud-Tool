@@ -369,7 +369,7 @@ export class Viewport {
     const attribute = this.geometry.getAttribute('group')
     attribute.array.set(groups)
     attribute.needsUpdate = true
-    this.highlight(0)
+    this.draw()
   }
 
   highlight(group: number) {
@@ -439,6 +439,17 @@ export class Viewport {
     }
     this.lassoCount = count
     return count
+  }
+
+  lassoSelection() {
+    const points = new Uint32Array(this.lassoCount)
+    const mask = this.geometry?.getAttribute('lassoSelected').array
+    if (!mask) return points
+    let selected = 0
+    for (let point = 0; point < mask.length; point++) {
+      if (mask[point]) points[selected++] = point
+    }
+    return points
   }
 
   private setPivotVisible(visible: boolean) {

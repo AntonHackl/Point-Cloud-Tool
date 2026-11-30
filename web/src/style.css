@@ -130,6 +130,8 @@ select { width: 100%; color: inherit; background: #1a2930; border: 1px solid var
 }
 .lasso-count { margin-top: .5rem; color: #ff85c8; font-variant-numeric: tabular-nums; }
 #finish-lasso { margin-top: .5rem; }
+.edit-history { display: flex; gap: .5rem; margin: .5rem 0; }
+.tree-edit-actions { display: flex; flex-wrap: wrap; gap: .5rem; }
 #viewport .lasso-overlay { z-index: 1; width: 100%; height: 100%; cursor: crosshair; }
 .reset, .status { z-index: 2; }
 

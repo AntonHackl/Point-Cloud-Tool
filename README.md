@@ -22,6 +22,12 @@ Turn on **Lasso** and left-click to place at least three vertices. The shaded ar
 
 Press **X** to toggle Lasso, **C** to clear the selection, or **A** to toggle Active tree only. The crosshair in navigation mode marks where the viewer looks for the orbit pivot. When both mouse buttons are held, the most recently pressed button controls navigation.
 
+The viewer selects `instance_id` automatically when the file contains it. With an instance field and a finished lasso selection, choose **Move to tree**, then click an existing destination tree in the view. **Undo** and **Redo** apply to the current instance field. You can also press **Ctrl+Z** and **Ctrl+Y** or **Ctrl+Shift+Z** (use **Command** in place of **Ctrl** on macOS).
+
+If one instance contains two trees, select it, enable **Active tree only**, and lasso the points of the second tree. Choose **Split into new tree** to give those points their own ID. Use **Unassign** for points that belong to no tree. Both actions support undo, redo, and LAZ export for integer LAS Extra Bytes instance fields.
+
+Choose **Export LAZ** to download a new `*_edited.laz` with the current edits across all instance fields. Use **Open file** to reopen the exported copy. The viewer reads the source from a separate snapshot and writes the export to a new file. Waveform and COPC files are currently outside the export format support.
+
 The server binds to loopback and keeps the preloaded plot and the most recent manual upload in memory. Points retain their original LAS record index. The viewer centers coordinates for rendering. Instance labels remain exact, including 64-bit integers, and points with a declared missing label cannot be selected as an instance.
 
 ## Development

@@ -1,0 +1,1 @@
+Do not subsample when zoomed in --> subsampled points might be points of interest

@@ -67,6 +67,20 @@
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>
         <p id="lasso-count" class="lasso-count" aria-live="polite">No points selected</p>
       </section>
+      <section>
+        <h2>Tree edits</h2>
+        <div class="tree-edit-actions">
+          <button id="move-points" type="button" disabled>Move to tree</button>
+          <button id="split-tree" type="button" disabled>Split into new tree</button>
+          <button id="unassign-points" type="button" disabled>Unassign</button>
+        </div>
+        <div class="edit-history">
+          <button id="undo-move" type="button" aria-keyshortcuts="Control+Z Meta+Z" disabled>Undo</button>
+          <button id="redo-move" type="button" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled>Redo</button>
+        </div>
+        <button id="export-laz" type="button" disabled>Export LAZ</button>
+        <p id="edit-status" class="muted" role="status"></p>
+      </section>
     </aside>
   </main>
   <script type="module" src="/src/main.ts"></script>
