@@ -1,10 +1,12 @@
 import './style.css'
 import { InstanceEdits } from './instance-edits'
 import { Lasso } from './lasso'
+import { compareTreeIds, loadReview, saveReview, type ReviewDocument, type ReviewProgress, type ReviewTree } from './tree-review'
 import { Viewport, type Bounds } from './viewport'
 
 type Field = { id: number; name: string; categorical: boolean; treeEdits: boolean }
-type Cloud = { id: number; name: string; pointCount: number; bounds: Bounds; hasRgb: boolean; fields: Field[] }
+type ProjectManifest = { version: 1; selectedInstanceField: number | null; review?: ReviewDocument }
+type Cloud = { id: number; fingerprint: string; name: string; pointCount: number; bounds: Bounds; hasRgb: boolean; fields: Field[]; review?: ReviewDocument; project?: ProjectManifest }
 type Selection = { group: number; label: string | null }
 type TreeLabels = { nextTree: string | null; unassigned: string | null }
 
@@ -25,6 +27,12 @@ const unassignButton = element<HTMLButtonElement>('unassign-points')
 const undoButton = element<HTMLButtonElement>('undo-move')
 const redoButton = element<HTMLButtonElement>('redo-move')
 const exportButton = element<HTMLButtonElement>('export-laz')
+const saveProjectButton = element<HTMLButtonElement>('save-project')
+const startReviewButton = element<HTMLButtonElement>('start-review')
+const previousTreeButton = element<HTMLButtonElement>('review-previous')
+const nextTreeButton = element<HTMLButtonElement>('review-next')
+const markReviewedButton = element<HTMLButtonElement>('review-done')
+const reviewList = element('review-trees')
 const pivotCrosshair = element('pivot-crosshair')
 const lassoShortcuts = new Map<string, HTMLButtonElement | HTMLInputElement>([
   ['x', lassoButton], ['c', clearLassoButton], ['a', lassoTree],
@@ -38,11 +46,16 @@ let lasso: Lasso
 let lassoActive = false
 let lassoHasOutline = false
 let opening = false
-let exporting = false
+let downloading: 'project' | 'laz' | undefined
 let treeEditPending = false
 let activeField: number | undefined
 let activeGroup = 0
 let activeEdits: InstanceEdits | undefined
+const reviewByField = new Map<number, ReviewProgress>()
+let reviewProgress: ReviewProgress | undefined
+let reviewRows: ReviewTree[] = []
+let reviewRequest = 0
+let reviewLoading = false
 const editedFields = new Map<number, InstanceEdits>()
 let scalarColors: { field: number; source: Uint8Array } | undefined
 let lassoPointCount = 0
@@ -71,7 +84,24 @@ try {
   unassignButton.addEventListener('click', () => { void applyTreeEdit('unassign') })
   undoButton.addEventListener('click', () => changeHistory('undo'))
   redoButton.addEventListener('click', () => changeHistory('redo'))
-  exportButton.addEventListener('click', () => { void exportLaz() })
+  exportButton.addEventListener('click', () => { void downloadCloud('laz') })
+  saveProjectButton.addEventListener('click', () => { void downloadCloud('project') })
+  startReviewButton.addEventListener('click', () => { void startReview() })
+  previousTreeButton.addEventListener('click', () => stepReview(-1))
+  nextTreeButton.addEventListener('click', () => stepReview(1))
+  markReviewedButton.addEventListener('click', markReviewed)
+  reviewList.addEventListener('click', event => {
+    const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
+    if (row && !row.disabled) focusReviewTree(Number(row.dataset.group))
+  })
+  viewportContainer.addEventListener('pointerdown', event => {
+    if (!(event.target instanceof HTMLCanvasElement)) return
+    viewportContainer.setAttribute('data-pointer-focus', '')
+    viewportContainer.focus({ preventScroll: true })
+  })
+  viewportContainer.addEventListener('blur', () => {
+    viewportContainer.removeAttribute('data-pointer-focus')
+  })
   window.addEventListener('keydown', event => {
     if (event.key === 'Escape' && (lassoActive || moveSelection)) {
       if (moveSelection) cancelMove()
@@ -80,6 +110,12 @@ try {
     }
     if (event.defaultPrevented || event.repeat || event.isComposing || event.altKey) return
     if (event.target instanceof HTMLElement && event.target.closest('input:not([type="checkbox"]), select, textarea, [contenteditable]')) return
+    if (event.key === ' ' && document.activeElement === viewportContainer && !lassoActive
+      && !event.ctrlKey && !event.metaKey && !markReviewedButton.disabled) {
+      event.preventDefault()
+      markReviewed()
+      return
+    }
     const key = event.key.toLowerCase()
     const control = event.ctrlKey || event.metaKey
       ? key === 'z' ? (event.shiftKey ? redoButton : undoButton) : key === 'y' ? redoButton : undefined
@@ -155,10 +191,159 @@ function editControls() {
   splitButton.disabled = unassignButton.disabled = busy || !supportsTreeEdits || !!moveSelection || !lassoPointCount
   undoButton.disabled = busy || !activeEdits?.canUndo
   redoButton.disabled = busy || !activeEdits?.canRedo
-  exportButton.disabled = busy || exporting || ![...editedFields.values()].some(edits => edits.canUndo)
+  exportButton.disabled = saveProjectButton.disabled = busy || !!downloading || !cloud
+  saveProjectButton.textContent = downloading === 'project' ? 'Saving…' : 'Save Project'
+  exportButton.textContent = downloading === 'laz' ? 'Exporting…' : 'Export LAZ'
   lassoButton.disabled = busy || !cloud
   clearLassoButton.disabled = busy || !lassoHasOutline
   lassoTree.disabled = busy || !activeGroup || !!moveSelection
+  reviewControls()
+}
+
+function reviewControls() {
+  const busy = opening || treeEditPending || reviewLoading || !!moveSelection
+  const index = reviewRows.findIndex(row => row.group === activeGroup)
+  startReviewButton.disabled = busy || !activeEdits
+  previousTreeButton.disabled = busy || !reviewProgress || index <= 0
+  nextTreeButton.disabled = busy || !reviewProgress || index >= reviewRows.length - 1
+  markReviewedButton.disabled = busy || !reviewProgress || index < 0
+}
+
+function resetReview() {
+  reviewRequest++
+  reviewLoading = false
+  reviewProgress = undefined
+  reviewRows = []
+  reviewList.replaceChildren()
+  startReviewButton.hidden = false
+  element('review-queue').hidden = true
+  element('review-status').textContent = ''
+}
+
+async function startReview(saved?: ReviewProgress) {
+  const dataset = cloud
+  const field = activeField
+  const edits = activeEdits
+  if (!dataset || field === undefined || !edits || reviewLoading) return
+  const serial = ++reviewRequest
+  reviewLoading = true
+  reviewControls()
+  element('review-status').textContent = 'Loading trees…'
+  try {
+    const response = await request(cloudUrl(dataset) + '/fields/' + field + '/review-trees')
+    const entries: { group: number; label: string; representative: number }[] = await response.json()
+    if (serial !== reviewRequest || cloud !== dataset || activeEdits !== edits) return
+    for (const { group, label, representative } of entries) {
+      if (!edits.instances.has(group)) edits.instances.set(group, { label, representative })
+    }
+    reviewProgress = saved ?? reviewByField.get(field) ?? { reviewed: new Set() }
+    reviewByField.set(field, reviewProgress)
+    startReviewButton.hidden = true
+    element('review-queue').hidden = false
+    updateReviewRows(edits)
+    const current = reviewRows.find(row => row.label === reviewProgress?.current && !reviewProgress.reviewed.has(row.label))
+    const next = current ?? reviewRows.find(row => !reviewProgress?.reviewed.has(row.label))
+    if (next && !opening) focusReviewTree(next.group)
+    else renderReview()
+  } catch (error) {
+    if (serial === reviewRequest) element('review-status').textContent = error instanceof Error ? error.message : 'Could not start review.'
+  } finally {
+    if (serial === reviewRequest) {
+      reviewLoading = false
+      reviewControls()
+    }
+  }
+}
+
+function updateReviewRows(edits: InstanceEdits) {
+  let highestGroup = 0
+  for (const group of edits.instances.keys()) highestGroup = Math.max(highestGroup, group)
+  const totals = new Uint32Array(highestGroup + 1)
+  for (const group of edits.groups) totals[group]++
+  reviewRows = []
+  for (const [group, instance] of edits.instances) {
+    if (totals[group]) reviewRows.push({ group, label: instance.label, pointCount: totals[group] })
+  }
+  reviewRows.sort(compareTreeIds)
+}
+
+function persistReview() {
+  if (!cloud || activeField === undefined || !activeEdits || !reviewProgress) return ''
+  if (cloud.project || activeEdits.hasChanges) return ' Use Save Project to keep your review progress.'
+  return saveReview(cloud.fingerprint, activeField, reviewProgress) ? '' : ' Browser storage is unavailable.'
+}
+
+function renderReview() {
+  const progress = reviewProgress
+  if (!progress) {
+    reviewControls()
+    return
+  }
+  const focused = (document.activeElement as HTMLElement)?.closest<HTMLButtonElement>('button[data-group]')?.dataset.group
+  const items = document.createDocumentFragment()
+  let selected: HTMLButtonElement | undefined
+  let reviewed = 0
+  for (const tree of reviewRows) {
+    const item = document.createElement('li')
+    const button = document.createElement('button')
+    const label = document.createElement('span')
+    const detail = document.createElement('span')
+    const done = progress.reviewed.has(tree.label)
+    if (done) reviewed++
+    button.type = 'button'
+    button.dataset.group = String(tree.group)
+    button.dataset.label = tree.label
+    button.setAttribute('aria-current', String(tree.group === activeGroup))
+    button.setAttribute('aria-label', 'Tree ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, ' + (done ? 'reviewed' : 'unreviewed'))
+    if (tree.group === activeGroup) selected = button
+    label.textContent = 'Tree ' + tree.label
+    detail.className = 'muted'
+    detail.textContent = (done ? '✓ ' : '') + counts.format(tree.pointCount)
+    button.append(label, detail)
+    item.append(button)
+    items.append(item)
+  }
+  const previousScroll = reviewList.scrollTop
+  reviewList.replaceChildren(items)
+  reviewList.scrollTop = previousScroll
+  if (selected) {
+    const listBox = reviewList.getBoundingClientRect()
+    const rowBox = selected.getBoundingClientRect()
+    if (rowBox.top < listBox.top) reviewList.scrollTop += rowBox.top - listBox.top
+    else if (rowBox.bottom > listBox.bottom) reviewList.scrollTop += rowBox.bottom - listBox.bottom
+    if (focused) selected.focus({ preventScroll: true })
+  }
+  element('review-status').textContent = counts.format(reviewed) + ' of ' + counts.format(reviewRows.length) + ' trees reviewed.' + persistReview()
+  reviewControls()
+}
+
+function focusReviewTree(group: number) {
+  if (!activeEdits || opening || treeEditPending || moveSelection) return
+  pickRequest++
+  setLassoActive(false)
+  clearLasso()
+  viewport.focusTree(group)
+  showInstance(activeEdits, group)
+}
+
+function stepReview(direction: -1 | 1) {
+  const index = reviewRows.findIndex(row => row.group === activeGroup)
+  const tree = reviewRows[index + direction]
+  if (tree) focusReviewTree(tree.group)
+}
+
+function markReviewed() {
+  const progress = reviewProgress
+  const index = reviewRows.findIndex(row => row.group === activeGroup)
+  if (!progress || index < 0 || markReviewedButton.disabled) return
+  progress.reviewed.add(reviewRows[index].label)
+  const unfinished = (tree: ReviewTree) => !progress.reviewed.has(tree.label)
+  const next = reviewRows.find((tree, i) => i > index && unfinished(tree)) ?? reviewRows.find(unfinished)
+  if (next) focusReviewTree(next.group)
+  else {
+    progress.current = undefined
+    renderReview()
+  }
 }
 
 async function applyTreeEdit(operation: 'split' | 'unassign') {
@@ -202,9 +387,9 @@ async function applyTreeEdit(operation: 'split' | 'unassign') {
   }
 }
 
-async function exportLaz() {
+async function downloadCloud(kind: 'project' | 'laz') {
   const dataset = cloud
-  if (!dataset || exporting) return
+  if (!dataset || downloading) return
   const form = new FormData()
   for (const [field, edits] of editedFields) {
     const assignments = edits.exportAssignments()
@@ -213,25 +398,40 @@ async function exportLaz() {
       form.append(name, new Blob([assignments.buffer]), 'assignments.bin')
     }
   }
-  if (!form.keys().next().value) {
-    editStatus('There are no changes to export.')
-    return
+  const project = kind === 'project'
+  if (project) {
+    const selectedInstanceField = instanceField.value ? Number(instanceField.value) : null
+    const manifest: ProjectManifest = { version: 1, selectedInstanceField }
+    if (reviewByField.size) {
+      const fields = Object.fromEntries([...reviewByField].map(([field, progress]) =>
+        [field, { reviewed: [...progress.reviewed], current: progress.current }],
+      ))
+      const preferred = selectedInstanceField !== null && reviewByField.has(selectedInstanceField)
+        ? selectedInstanceField : undefined
+      manifest.review = { version: 1, fields, activeField: preferred }
+    }
+    form.append('project', JSON.stringify(manifest))
   }
-  exporting = true
+  const feedback = project ? status : editStatus
+  downloading = kind
   editControls()
-  editStatus('Exporting the edited LAZ…')
+  feedback(project ? 'Saving project…' : 'Exporting LAZ…')
   try {
-    const response = await request(cloudUrl(dataset) + '/export', { method: 'POST', body: form })
+    const response = await request(cloudUrl(dataset) + (project ? '/project' : '/export'), { method: 'POST', body: form })
+    const file = await response.blob()
     const download = document.createElement('a')
-    download.download = dataset.name.replace(/\.la[sz]$/i, '') + '_edited.laz'
-    download.href = URL.createObjectURL(await response.blob())
+    const stem = dataset.name.replace(/\.(?:las|laz|pctproject)$/i, '')
+    download.download = stem + (project ? '.pctproject' : '_edited.laz')
+    download.href = URL.createObjectURL(file)
     download.click()
     setTimeout(() => URL.revokeObjectURL(download.href), 30_000)
-    if (cloud === dataset) editStatus('Downloaded ' + download.download + '.')
+    if (cloud === dataset) {
+      feedback('Downloaded ' + download.download + '.')
+    }
   } catch (error) {
-    if (cloud === dataset) editStatus(error instanceof Error ? error.message : 'Could not export the edited LAZ.')
+    if (cloud === dataset) feedback(error instanceof Error ? error.message : 'Could not download the file.', true)
   } finally {
-    exporting = false
+    downloading = undefined
     editControls()
   }
 }
@@ -259,11 +459,22 @@ function cancelMove() {
 }
 
 function refreshEditedField(edits: InstanceEdits) {
+  const progress = activeField === undefined ? undefined : reviewByField.get(activeField)
+  if (progress) {
+    for (const group of edits.affectedGroups) {
+      if (!group) continue
+      const label = edits.instances.get(group)?.label
+      if (label === undefined) progress.reviewed.clear()
+      else progress.reviewed.delete(label)
+    }
+  }
+  if (reviewProgress) updateReviewRows(edits)
   viewport.setGroups(edits.groups)
   if (scalarColors && scalarColors.field === activeField) {
     viewport.setColors(edits.colors(scalarColors.source))
   }
   if (activeGroup) showInstance(edits, activeGroup)
+  else renderReview()
   editControls()
 }
 
@@ -279,7 +490,7 @@ function changeHistory(direction: 'undo' | 'redo') {
 }
 
 function showInstance(edits: InstanceEdits, group: number) {
-  const count = edits.count(group)
+  const count = reviewRows.find(row => row.group === group)?.pointCount ?? edits.count(group)
   if (!count) {
     clearSelection()
     return
@@ -289,6 +500,10 @@ function showInstance(edits: InstanceEdits, group: number) {
   viewport.highlight(group)
   element('selected-label').textContent = 'Instance ' + instance.label
   element('selected-count').textContent = counts.format(count) + ' points'
+  if (reviewProgress) {
+    reviewProgress.current = instance.label
+    renderReview()
+  }
   editControls()
 }
 
@@ -331,6 +546,7 @@ function clearSelection(label = 'No instance selected') {
   viewport.highlight(0)
   element('selected-label').textContent = label
   element('selected-count').textContent = ''
+  if (reviewProgress) renderReview()
 }
 
 function openFile(file: File) {
@@ -374,6 +590,14 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     activeField = undefined
     activeEdits = undefined
     editedFields.clear()
+    reviewByField.clear()
+    for (const field of dataset.fields) {
+      const embedded = (dataset.project ? dataset.project.review : dataset.review)?.fields[field.id]
+      const progress = (!dataset.project ? loadReview(dataset.fingerprint, field.id) : undefined)
+        ?? (embedded && { reviewed: new Set(embedded.reviewed), current: embedded.current })
+      if (progress) reviewByField.set(field.id, progress)
+    }
+    resetReview()
     scalarColors = intensity && colors ? { field: intensity.id, source: new Uint8Array(colors) } : undefined
     editStatus()
     color.replaceChildren(new Option('Solid grey', 'grey'))
@@ -383,7 +607,10 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
       color.add(new Option(field.name, String(field.id)))
       instanceField.add(new Option(field.name, String(field.id)))
     }
-    defaultInstance = dataset.fields.find(field => field.name.toLowerCase() === 'instance_id')
+    defaultInstance = dataset.project
+      ? dataset.fields.find(field => field.id === dataset.project?.selectedInstanceField)
+      : dataset.fields.find(field => field.id === dataset.review?.activeField)
+        ?? dataset.fields.find(field => field.name.toLowerCase() === 'instance_id')
     instanceField.value = defaultInstance ? String(defaultInstance.id) : ''
     color.value = intensity ? String(intensity.id) : dataset.hasRgb ? 'rgb' : 'grey'
     scale.value = 'gradient'
@@ -439,6 +666,7 @@ async function updateInstanceField() {
   pickRequest++
   activeField = undefined
   activeEdits = undefined
+  resetReview()
   const field = instanceField.value
   clearSelection()
   editStatus()
@@ -458,6 +686,11 @@ async function updateInstanceField() {
     viewport.setGroups(edits.groups)
     editControls()
     if (!opening) status()
+    const progress = reviewByField.get(activeField)
+    if (progress) {
+      reviewByField.set(activeField, progress)
+      await startReview(progress)
+    }
   } catch (error) {
     if (serial !== groupRequest) return
     instanceField.value = ''

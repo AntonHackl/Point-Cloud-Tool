@@ -12,11 +12,11 @@ npm.cmd run build --prefix web
 cargo run --release
 ```
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in a browser with WebGL 2. Choose **Open file**, then choose a local LAS or LAZ file. Use **Color by** to inspect a scalar field and **Instance field** to select groups by label. Drag to orbit, right-drag to pan, and scroll to zoom.
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in a browser with WebGL 2. Use **Open file** to import LAS/LAZ or open a `.pctproject`. Use **Color by** to inspect a scalar field and **Instance field** to select groups by label. Drag to orbit, right-drag to pan, and scroll to zoom.
 
 After building, you can also double-click target/release/point-cloud-tool.exe in Explorer. Keep its terminal open while using the viewer.
 
-On startup, the server preloads `Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz` from your Windows user profile if the file exists. This is the working copy of `plot_22_annotated.laz`. Set `POINT_CLOUD_DEFAULT_FILE` before starting the server to use a different LAS or LAZ file. The viewer opens the preloaded plot on each refresh and starts with **Color by** set to intensity and **Color scale** set to **Gradient**.
+On startup, the server preloads `Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz` from your Windows user profile if the file exists. This is the working copy of `plot_22_annotated.laz`. Set `POINT_CLOUD_DEFAULT_FILE` before starting the server to use a different LAS/LAZ or project file. The viewer opens the preloaded plot on each refresh and starts with **Color by** set to intensity and **Color scale** set to **Gradient**.
 
 Turn on **Lasso** and left-click to place at least three vertices. The shaded area follows the cursor as you draw. Right-click or use **Finish** to select the points through the depth of the view. To limit it to one tree, pick an instance field, click the tree, and enable **Active tree only**. Turn off Lasso after finishing to orbit with the selection still visible, or use **Clear** to remove it.
 
@@ -26,7 +26,11 @@ The viewer selects `instance_id` automatically when the file contains it. With a
 
 If one instance contains two trees, select it, enable **Active tree only**, and lasso the points of the second tree. Choose **Split into new tree** to give those points their own ID. Use **Unassign** for points that belong to no tree. Both actions support undo, redo, and LAZ export for integer LAS Extra Bytes instance fields.
 
-Choose **Export LAZ** to download a new `*_edited.laz` with the current edits across all instance fields. Use **Open file** to reopen the exported copy. The viewer reads the source from a separate snapshot and writes the export to a new file. Waveform and COPC files are currently outside the export format support.
+Choose **Save Project** to download a `.pctproject` containing the edited point cloud, selected instance field, and review progress. The project is a ZIP with a complete `cloud.laz` stored without additional compression and a versioned `project.json`. Open the project to continue in any browser. Undo and redo history is scoped to the current session.
+
+Choose **Export LAZ** to download a regular `*_edited.laz` with the current assignments. Review progress is saved through **Save Project**. The viewer writes each download to a new file. Waveform and COPC point edits are currently outside the export format support.
+
+Choose **Start review** to open the tree queue for the selected instance field. Click a row to frame the tree. **Previous** and **Next** browse the queue, and **Mark reviewed → Next** advances to the next unfinished tree. Press **Space** when the viewport has focus to do the same. Edits and history actions return affected trees to the unfinished queue. Use **Save Project** to keep review progress even when only the review status changed. Earlier LAZ exports with embedded review progress can still be opened.
 
 The server binds to loopback and keeps the preloaded plot and the most recent manual upload in memory. Points retain their original LAS record index. The viewer centers coordinates for rendering. Instance labels remain exact, including 64-bit integers, and points with a declared missing label cannot be selected as an instance.
 

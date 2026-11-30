@@ -1,11 +1,26 @@
 use std::{
     collections::{HashMap, HashSet},
+    io::{BufReader, Read},
     path::Path,
     sync::{Arc, Mutex},
 };
 
 use las::Reader;
 use serde::Serialize;
+use sha2::{Digest, Sha256};
+
+pub fn fingerprint(path: &Path) -> std::io::Result<String> {
+    let mut reader = BufReader::new(std::fs::File::open(path)?);
+    let mut hash = Sha256::new();
+    let mut bytes = [0; 64 * 1024];
+    loop {
+        let len = reader.read(&mut bytes)?;
+        if len == 0 {
+            return Ok(format!("{:x}", hash.finalize()));
+        }
+        hash.update(&bytes[..len]);
+    }
+}
 
 #[derive(Clone, Copy)]
 enum Kind {
@@ -337,17 +352,30 @@ fn extra_columns(data: &[u8], width: usize, first_id: usize) -> Result<Vec<Extra
 #[serde(rename_all = "camelCase")]
 pub struct Metadata {
     pub id: u64,
+    pub fingerprint: String,
     pub name: String,
     pub point_count: usize,
     pub bounds: [[f64; 3]; 2],
     pub origin: [f64; 3],
     pub has_rgb: bool,
     pub fields: Vec<FieldInfo>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub review: Option<crate::review::ReviewDocument>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<crate::project::ProjectManifest>,
 }
 
 struct Instance {
     label: Value,
     point_count: u32,
+    representative: usize,
+}
+
+#[derive(Serialize)]
+pub struct ReviewTree {
+    group: u32,
+    label: String,
+    representative: usize,
 }
 
 pub struct Groups {
@@ -396,6 +424,7 @@ impl Cloud {
         let mut reader = Reader::from_path(source.path())
             .map_err(|error| format!("Could not open LAS/LAZ: {error}"))?;
         let header = reader.header();
+        let review = crate::review::ReviewDocument::from_header(header);
         let count = header.number_of_points();
         if count == 0 {
             return Err("This file contains no points.".into());
@@ -511,12 +540,15 @@ impl Cloud {
         fields.extend(extras.into_iter().map(|extra| extra.field));
         let meta = Metadata {
             id,
+            fingerprint: fingerprint(source.path()).map_err(|error| error.to_string())?,
             name,
             point_count,
             bounds,
             origin,
             has_rgb: rgb.is_some(),
             fields: fields.iter().map(|field| field.info.clone()).collect(),
+            review: review.filter(|review| review.fields.keys().all(|id| *id < fields.len())),
+            project: None,
         };
         Ok(Self {
             meta,
@@ -526,6 +558,24 @@ impl Cloud {
             groups: Mutex::new(None),
             source,
         })
+    }
+
+    pub fn from_project(source: &Path, id: u64, name: String) -> Result<Self, String> {
+        let (manifest, laz) = crate::project::read(source)?;
+        let mut cloud = Self::from_source(laz, id, name)?;
+        manifest.validate_fields(cloud.fields.len())?;
+        cloud.meta.project = Some(manifest);
+        Ok(cloud)
+    }
+
+    pub fn save_project(
+        &self,
+        edits: Vec<FieldEdits>,
+        manifest: &crate::project::ProjectManifest,
+    ) -> Result<tempfile::NamedTempFile, String> {
+        manifest.validate_fields(self.fields.len())?;
+        let laz = self.export_laz(edits, None)?;
+        crate::project::write(laz.path(), manifest)
     }
 
     fn reserved_tree_values(&self, id: usize) -> Option<(HashSet<i128>, Option<i128>)> {
@@ -576,11 +626,27 @@ impl Cloud {
         })
     }
 
-    pub fn export_laz(&self, edits: Vec<FieldEdits>) -> Result<tempfile::NamedTempFile, String> {
+    pub fn export_laz(
+        &self,
+        edits: Vec<FieldEdits>,
+        review: Option<crate::review::ReviewDocument>,
+    ) -> Result<tempfile::NamedTempFile, String> {
         let header = Reader::from_path(self.source.path())
             .map_err(|e| e.to_string())?
             .header()
             .clone();
+        if edits.is_empty()
+            && review.is_none()
+            && header.point_format().is_compressed
+            && !header.vlrs().iter().any(crate::review::is_review_vlr)
+        {
+            let mut output = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
+            let mut source = self.source.reopen().map_err(|error| error.to_string())?;
+            std::io::Seek::rewind(&mut source).map_err(|error| error.to_string())?;
+            std::io::copy(&mut source, output.as_file_mut()).map_err(|error| error.to_string())?;
+            std::io::Seek::rewind(output.as_file_mut()).map_err(|error| error.to_string())?;
+            return Ok(output);
+        }
         let format = *header.point_format();
         let mut patches = Vec::with_capacity(edits.len());
         for FieldEdits {
@@ -658,7 +724,17 @@ impl Cloud {
                 no_data,
             });
         }
-        crate::export::write_laz(self.source.path(), header, patches)
+        if review
+            .as_ref()
+            .is_some_and(|document| document.fields.keys().any(|id| *id >= self.fields.len()))
+        {
+            return Err("Tree review progress references an unknown instance field.".into());
+        }
+        let review_records = review
+            .map(|document| document.to_vlrs())
+            .transpose()?
+            .unwrap_or_default();
+        crate::export::write_laz(self.source.path(), header, patches, review_records)
     }
 
     pub fn colors(&self, field: usize, categorical: bool) -> Option<Vec<u8>> {
@@ -667,6 +743,21 @@ impl Cloud {
 
     pub fn group_indexes(&self, field: usize) -> Option<axum::body::Bytes> {
         Some(self.grouping(field)?.bytes.clone())
+    }
+
+    pub fn review_trees(&self, field: usize) -> Option<Vec<ReviewTree>> {
+        Some(
+            self.grouping(field)?
+                .instances
+                .iter()
+                .enumerate()
+                .map(|(index, instance)| ReviewTree {
+                    group: index as u32 + 1,
+                    label: instance.label.label(),
+                    representative: instance.representative,
+                })
+                .collect(),
+        )
     }
 
     pub fn instance(&self, field: usize, point: usize) -> Option<(u32, Option<String>, u32)> {
@@ -697,12 +788,13 @@ impl Cloud {
         let mut codes = HashMap::new();
         let mut instances: Vec<Instance> = Vec::new();
         let mut bytes = Vec::with_capacity(self.meta.point_count * 4);
-        for value in field_data.values() {
+        for (point, value) in field_data.values().enumerate() {
             let code = value.map_or(0, |value| {
                 let code = *codes.entry(value).or_insert_with(|| {
                     instances.push(Instance {
                         label: value,
                         point_count: 0,
+                        representative: point,
                     });
                     instances.len() as u32
                 });
@@ -796,11 +888,14 @@ mod tests {
             let source_bytes = std::fs::read(&path).unwrap();
             let assignments = [0_u32, 1].map(u32::to_le_bytes).concat();
             let exported = cloud
-                .export_laz(vec![FieldEdits {
-                    id: field,
-                    literal: false,
-                    assignments: assignments.into(),
-                }])
+                .export_laz(
+                    vec![FieldEdits {
+                        id: field,
+                        literal: false,
+                        assignments: assignments.into(),
+                    }],
+                    None,
+                )
                 .unwrap();
             let reopened = Cloud::read(exported.path(), 2, "edited.laz".into()).unwrap();
             assert_eq!(
@@ -832,11 +927,14 @@ mod tests {
             let missing_target = [0_u32, 3].map(u32::to_le_bytes).concat();
             assert!(
                 cloud
-                    .export_laz(vec![FieldEdits {
-                        id: field,
-                        literal: false,
-                        assignments: missing_target.into()
-                    }])
+                    .export_laz(
+                        vec![FieldEdits {
+                            id: field,
+                            literal: false,
+                            assignments: missing_target.into()
+                        }],
+                        None
+                    )
                     .is_err()
             );
         }
@@ -895,11 +993,14 @@ mod tests {
             assignments.extend(label.to_le_bytes());
         }
         let output = cloud
-            .export_laz(vec![FieldEdits {
-                id: field,
-                literal: true,
-                assignments: assignments.into(),
-            }])
+            .export_laz(
+                vec![FieldEdits {
+                    id: field,
+                    literal: true,
+                    assignments: assignments.into(),
+                }],
+                None,
+            )
             .unwrap();
         let reopened = Cloud::read(output.path(), 2, "edited.laz".into()).unwrap();
         let labels: Vec<_> = (0..4)
@@ -915,6 +1016,87 @@ mod tests {
             .map(|point| point.unwrap().extra_bytes)
             .collect();
         assert_eq!(extra, [vec![0, 0], vec![1, 255], vec![2, 1], vec![3, 254]]);
+    }
+
+    #[test]
+    fn review_only_export_replaces_embedded_progress_and_keeps_points() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("review.las");
+        let mut writer = Writer::from_path(&source, las::Header::default()).unwrap();
+        for intensity in [4_u16, 6, 9] {
+            writer
+                .write_point(Point {
+                    intensity,
+                    ..Point::default()
+                })
+                .unwrap();
+        }
+        writer.close().unwrap();
+        let cloud = Cloud::read(&source, 1, "review.las".into()).unwrap();
+        let progress = |current: &str| {
+            crate::review::ReviewDocument::decode(
+            format!(r#"{{"version":1,"activeField":0,"fields":{{"0":{{"reviewed":["4"],"current":"{current}"}}}}}}"#).as_bytes()
+        ).unwrap()
+        };
+        let first = progress("6");
+        let copy = cloud.export_laz(Vec::new(), Some(first.clone())).unwrap();
+        let reopened = Cloud::read(copy.path(), 2, "reviewed.laz".into()).unwrap();
+        assert_eq!(reopened.meta.review, Some(first));
+        let second = progress("9");
+        let new_copy = reopened
+            .export_laz(Vec::new(), Some(second.clone()))
+            .unwrap();
+        let latest = Cloud::read(new_copy.path(), 3, "reviewed-again.laz".into()).unwrap();
+        assert_eq!(latest.meta.review, Some(second));
+        assert_eq!(latest.positions, cloud.positions);
+        assert_eq!(latest.group_indexes(0), cloud.group_indexes(0));
+        assert!(cloud.meta.review.is_none());
+    }
+
+    #[test]
+    fn project_keeps_review_and_edited_cloud_separate_from_regular_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("source.laz");
+        let mut writer = Writer::from_path(&source, las::Header::default()).unwrap();
+        for intensity in [4_u16, 6, 9] {
+            writer
+                .write_point(Point {
+                    intensity,
+                    ..Point::default()
+                })
+                .unwrap();
+        }
+        writer.close().unwrap();
+        let original = Cloud::read(&source, 1, "source.laz".into()).unwrap();
+        let manifest = crate::project::ProjectManifest::decode(br#"{
+            "version": 1,
+            "selectedInstanceField": 0,
+            "review": {"version": 1, "activeField": 0, "fields": {"0": {"reviewed": ["6"], "current": "9"}}}
+        }"#).unwrap();
+        let assignments = [0_u32, 1].map(u32::to_le_bytes).concat();
+        let project = original
+            .save_project(
+                vec![FieldEdits {
+                    id: 0,
+                    literal: false,
+                    assignments: assignments.into(),
+                }],
+                &manifest,
+            )
+            .unwrap();
+
+        let reopened = Cloud::from_project(project.path(), 2, "work.pctproject".into()).unwrap();
+        assert_eq!(reopened.meta.project, Some(manifest));
+        assert!(reopened.meta.review.is_none());
+        assert_eq!(reopened.instance(0, 0).unwrap().1.as_deref(), Some("6"));
+        assert_eq!(original.instance(0, 0).unwrap().1.as_deref(), Some("4"));
+        assert_eq!(reopened.positions, original.positions);
+
+        let regular = reopened.export_laz(Vec::new(), None).unwrap();
+        let saved = Cloud::read(regular.path(), 3, "export.laz".into()).unwrap();
+        assert!(saved.meta.project.is_none() && saved.meta.review.is_none());
+        assert_eq!(saved.group_indexes(0), reopened.group_indexes(0));
+        assert_eq!(saved.meta.fingerprint, reopened.meta.fingerprint);
     }
 
     #[test]

@@ -1,5 +1,7 @@
 mod cloud;
 mod export;
+mod project;
+mod review;
 
 use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
@@ -11,12 +13,12 @@ use std::sync::{
 use axum::{
     Json, Router,
     body::{Body, Bytes},
-    extract::{DefaultBodyLimit, Multipart, Path, Query, State},
+    extract::{DefaultBodyLimit, Multipart, Path, Query, State, multipart::Field},
     http::{StatusCode, header},
     response::{IntoResponse, Response},
     routing::{get, post},
 };
-use cloud::{Cloud, FieldEdits, Metadata, TreeLabels};
+use cloud::{Cloud, FieldEdits, Metadata, ReviewTree, TreeLabels, fingerprint};
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, sync::RwLock};
 use tokio_util::io::ReaderStream;
@@ -83,7 +85,12 @@ fn preload_cloud() -> Option<PreloadedCloud> {
         })?;
     let name = path.file_name()?.to_string_lossy().into_owned();
     println!("Preloading {}…", path.display());
-    let cloud = match Cloud::read(&path, 1, name) {
+    let opened = if is_project_file(&path) {
+        Cloud::from_project(&path, 1, name)
+    } else {
+        Cloud::read(&path, 1, name)
+    };
+    let cloud = match opened {
         Ok(cloud) => cloud,
         Err(error) => {
             eprintln!("Could not preload {}: {error}", path.display());
@@ -128,8 +135,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/clouds/{id}/export",
             post(export_cloud).layer(DefaultBodyLimit::disable()),
         )
+        .route(
+            "/api/clouds/{id}/project",
+            post(save_project).layer(DefaultBodyLimit::disable()),
+        )
         .route("/api/clouds/{id}/fields/{field}/colors", get(colors))
         .route("/api/clouds/{id}/fields/{field}/groups", get(groups))
+        .route(
+            "/api/clouds/{id}/fields/{field}/review-trees",
+            get(review_trees),
+        )
         .route(
             "/api/clouds/{id}/fields/{field}/tree-labels",
             get(tree_labels),
@@ -174,21 +189,24 @@ async fn open_cloud(
     State(app): State<Arc<App>>,
     mut form: Multipart,
 ) -> Result<Json<Metadata>, ApiError> {
+    const CHOOSE_FILE: &str = "Choose a .las, .laz or .pctproject file.";
     let mut file = form
         .next_field()
         .await
         .map_err(|error| ApiError::invalid(error.body_text()))?
-        .ok_or_else(|| ApiError::invalid("Choose a LAS or LAZ file."))?;
+        .ok_or_else(|| ApiError::invalid(CHOOSE_FILE))?;
     if file.name() != Some("file") {
-        return Err(ApiError::invalid("Choose a LAS or LAZ file."));
+        return Err(ApiError::invalid(CHOOSE_FILE));
     }
     let name = file.file_name().unwrap_or_default().to_owned();
     let extension = std::path::Path::new(&name)
         .extension()
         .and_then(|value| value.to_str())
         .unwrap_or_default();
-    if !extension.eq_ignore_ascii_case("las") && !extension.eq_ignore_ascii_case("laz") {
-        return Err(ApiError::invalid("Choose a .las or .laz file."));
+    let project = extension.eq_ignore_ascii_case("pctproject");
+    if !project && !extension.eq_ignore_ascii_case("las") && !extension.eq_ignore_ascii_case("laz")
+    {
+        return Err(ApiError::invalid(CHOOSE_FILE));
     }
     let temp = tempfile::NamedTempFile::new().map_err(ApiError::internal)?;
     let mut output = tokio::fs::File::from_std(temp.reopen().map_err(ApiError::internal)?);
@@ -203,24 +221,55 @@ async fn open_cloud(
     drop(output);
 
     let id = app.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let cloud = tokio::task::spawn_blocking(move || Cloud::from_source(temp, id, name))
-        .await
-        .map_err(ApiError::internal)?
-        .map_err(ApiError::invalid)?;
+    let cloud = tokio::task::spawn_blocking(move || {
+        if project {
+            Cloud::from_project(temp.path(), id, name)
+        } else {
+            Cloud::from_source(temp, id, name)
+        }
+    })
+    .await
+    .map_err(ApiError::internal)?
+    .map_err(ApiError::invalid)?;
     let metadata = cloud.meta.clone();
     *app.current.write().await = Some(Arc::new(cloud));
     Ok(Json(metadata))
 }
 
+fn is_project_file(path: &FilePath) -> bool {
+    path.extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("pctproject"))
+}
+
 async fn export_cloud(
     State(app): State<Arc<App>>,
     Path(id): Path<u64>,
-    mut form: Multipart,
+    form: Multipart,
 ) -> Result<Response, ApiError> {
-    let cloud = active_cloud(&app, id).await?;
+    download_cloud(&app, id, form, false).await
+}
+
+async fn save_project(
+    State(app): State<Arc<App>>,
+    Path(id): Path<u64>,
+    form: Multipart,
+) -> Result<Response, ApiError> {
+    download_cloud(&app, id, form, true).await
+}
+
+async fn download_cloud(
+    app: &App,
+    id: u64,
+    mut form: Multipart,
+    as_project: bool,
+) -> Result<Response, ApiError> {
+    let cloud = active_cloud(app, id).await?;
     let mut seen = HashSet::new();
     let mut edits = Vec::new();
-    while let Some(mut part) = form
+    let mut review = None;
+    let mut manifest = None;
+    while let Some(part) = form
         .next_field()
         .await
         .map_err(|error| ApiError::invalid(error.body_text()))?
@@ -228,6 +277,26 @@ async fn export_cloud(
         let name = part
             .name()
             .ok_or_else(|| ApiError::invalid("An edited field has no name."))?;
+        if name == "project" && as_project {
+            if manifest.is_some() {
+                return Err(ApiError::invalid(
+                    "The project manifest appears more than once.",
+                ));
+            }
+            let data = read_export_part(part, project::MAX_MANIFEST_BYTES).await?;
+            manifest = Some(project::ProjectManifest::decode(&data).map_err(ApiError::invalid)?);
+            continue;
+        }
+        if name == "review" && !as_project {
+            if review.is_some() {
+                return Err(ApiError::invalid(
+                    "Tree review progress appears more than once.",
+                ));
+            }
+            let data = read_export_part(part, review::MAX_REVIEW_BYTES).await?;
+            review = Some(review::ReviewDocument::decode(&data).map_err(ApiError::invalid)?);
+            continue;
+        }
         let literal = name.starts_with("labels:");
         let field = name
             .strip_prefix("labels:")
@@ -243,42 +312,63 @@ async fn export_cloud(
             .meta
             .point_count
             .saturating_mul(if literal { 12 } else { 8 });
-        let mut data = Vec::new();
-        while let Some(chunk) = part
-            .chunk()
-            .await
-            .map_err(|error| ApiError::invalid(error.body_text()))?
-        {
-            if chunk.len() > max_bytes - data.len() {
-                return Err(ApiError::invalid("Too many point assignments."));
-            }
-            data.extend_from_slice(&chunk);
-        }
+        let data = read_export_part(part, max_bytes).await?;
         edits.push(FieldEdits {
             id: field,
             literal,
             assignments: data.into(),
         });
     }
-    if edits.is_empty() {
-        return Err(ApiError::invalid("There are no changes to export."));
+    if as_project && manifest.is_none() {
+        return Err(ApiError::invalid("The project manifest is missing."));
     }
-    let temp = tokio::task::spawn_blocking(move || cloud.export_laz(edits))
-        .await
-        .map_err(ApiError::internal)?
+    let (temp, fingerprint) = tokio::task::spawn_blocking(move || {
+        let temp = match manifest {
+            Some(manifest) => cloud.save_project(edits, &manifest),
+            None => cloud.export_laz(edits, review),
+        }
         .map_err(ApiError::invalid)?;
+        let fingerprint = fingerprint(temp.path()).map_err(ApiError::internal)?;
+        Ok::<_, ApiError>((temp, fingerprint))
+    })
+    .await
+    .map_err(ApiError::internal)??;
     let file = temp.into_file();
     let size = file.metadata().map_err(ApiError::internal)?.len();
     Ok((
         [
-            (header::CONTENT_TYPE, "application/octet-stream".to_owned()),
+            (
+                header::CONTENT_TYPE,
+                if as_project {
+                    "application/zip"
+                } else {
+                    "application/octet-stream"
+                }
+                .to_owned(),
+            ),
             (header::CONTENT_DISPOSITION, "attachment".to_owned()),
             (header::CONTENT_LENGTH, size.to_string()),
             (header::CACHE_CONTROL, "no-store".to_owned()),
         ],
+        [("x-plot-fingerprint", fingerprint)],
         Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file))),
     )
         .into_response())
+}
+
+async fn read_export_part(mut part: Field<'_>, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    let mut data = Vec::new();
+    while let Some(chunk) = part
+        .chunk()
+        .await
+        .map_err(|error| ApiError::invalid(error.body_text()))?
+    {
+        if chunk.len() > max_bytes - data.len() {
+            return Err(ApiError::invalid("This export request part is too large."));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
 }
 
 async fn active_cloud(app: &App, id: u64) -> Result<Arc<Cloud>, ApiError> {
@@ -356,6 +446,18 @@ async fn groups(
         .map_err(ApiError::internal)?
         .ok_or_else(|| ApiError::missing("Instance field not found."))?;
     Ok(binary(groups))
+}
+
+async fn review_trees(
+    State(app): State<Arc<App>>,
+    Path((id, field)): Path<(u64, usize)>,
+) -> Result<Json<Vec<ReviewTree>>, ApiError> {
+    let cloud = active_cloud(&app, id).await?;
+    let trees = tokio::task::spawn_blocking(move || cloud.review_trees(field))
+        .await
+        .map_err(ApiError::internal)?
+        .ok_or_else(|| ApiError::missing("Instance field not found."))?;
+    Ok(Json(trees))
 }
 
 #[derive(Deserialize)]

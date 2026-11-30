@@ -9,15 +9,18 @@
 <body>
   <header class="topbar">
     <h1>Point Cloud Tool</h1>
-    <button id="open" type="button" class="primary">Open file</button>
-    <input id="file" type="file" accept=".las,.laz" hidden>
+    <div class="file-actions">
+      <button id="open" type="button" class="primary">Open file</button>
+      <button id="save-project" type="button" disabled>Save Project</button>
+    </div>
+    <input id="file" type="file" accept=".las,.laz,.pctproject" hidden>
   </header>
   <main class="workspace">
-    <section id="viewport" aria-label="3D point cloud">
+    <section id="viewport" aria-label="3D point cloud" tabindex="0">
       <div id="empty" class="empty">
-        <p>Open a LAS or LAZ file to inspect its points.</p>
+        <p>Open a project or a LAS/LAZ file.</p>
       </div>
-      <div id="pivot-crosshair" class="pivot-crosshair" aria-hidden="true" hidden></div>
+      <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
       <div id="frame-rate" class="frame-rate" hidden>
         <p id="frame-rate-label"></p>
         <div class="frame-rate-chart" aria-hidden="true">
@@ -66,6 +69,19 @@
         <p class="muted">Left-click vertices. Right-click to finish and select through depth.</p>
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>
         <p id="lasso-count" class="lasso-count" aria-live="polite">No points selected</p>
+      </section>
+      <section>
+        <h2>Tree review</h2>
+        <button id="start-review" type="button" disabled>Start review</button>
+        <p id="review-status" class="muted" role="status"></p>
+        <div id="review-queue" hidden>
+          <ol id="review-trees" class="review-trees" aria-label="Trees to review"></ol>
+          <div class="review-actions">
+            <button id="review-previous" type="button">Previous</button>
+            <button id="review-next" type="button">Next</button>
+          </div>
+          <button id="review-done" type="button" aria-keyshortcuts="Space">Mark reviewed → Next</button>
+        </div>
       </section>
       <section>
         <h2>Tree edits</h2>

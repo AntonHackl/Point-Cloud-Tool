@@ -1,9 +1,11 @@
 import {
-  BufferAttribute, BufferGeometry, CylinderGeometry, DynamicDrawUsage, GLSL3, Group, IntType, Matrix4, Mesh, MeshBasicMaterial, NoBlending,
+  Box3, BufferAttribute, BufferGeometry, CylinderGeometry, DynamicDrawUsage, GLSL3, Group, IntType, Matrix4,
+  Mesh, MeshBasicMaterial, NoBlending,
   PerspectiveCamera, Points, Quaternion, RawShaderMaterial, Scene, SRGBColorSpace,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, WebGLRenderTarget,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
+import { Crosshair } from './crosshair'
 import { rasterizeLasso, type LassoPoint } from './lasso'
 
 export type Bounds = [[number, number, number], [number, number, number]]
@@ -76,8 +78,8 @@ function createPivotMarker() {
   ]
   for (const { direction, color } of axes) {
     const arm = new Mesh(shaft, new MeshBasicMaterial({ color }))
+    // Rotate around the cylinder's center so both ends stay equidistant from the pivot.
     arm.quaternion.setFromUnitVectors(up, direction)
-    arm.position.copy(direction).multiplyScalar(0.2)
     marker.add(arm)
   }
   marker.add(new Mesh(new SphereGeometry(0.08, 12, 8), new MeshBasicMaterial({ color: 0xfff4d5 })))
@@ -97,6 +99,7 @@ export class Viewport {
   private readonly display = this.material(false)
   private readonly picking = this.material(true)
   private readonly drawingSize = new Vector2()
+  private readonly centerCrosshair: Crosshair
   private readonly pivotMarker = createPivotMarker()
   private geometry: BufferGeometry | undefined
   private motionGeometry: BufferGeometry | undefined
@@ -137,6 +140,7 @@ export class Viewport {
     this.renderer.setClearColor(0x0d171d)
     this.renderer.domElement.setAttribute('aria-label', 'Point cloud canvas')
     container.append(this.renderer.domElement)
+    this.centerCrosshair = new Crosshair(container.querySelector<HTMLCanvasElement>('#pivot-crosshair')!, 6, 1, '#fff4d5')
     this.scene.add(this.pivotMarker)
     this.camera.up.set(0, 0, 1)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
@@ -266,6 +270,8 @@ export class Viewport {
     this.renderer.setPixelRatio(ratio)
     this.renderer.setSize(width, height)
     this.renderer.getDrawingBufferSize(this.drawingSize)
+    const viewport = this.container.getBoundingClientRect()
+    this.centerCrosshair.place(viewport.width / 2, viewport.height / 2, viewport)
     this.display.uniforms.pointSize.value = 3 * ratio
     this.picking.uniforms.pointSize.value = 3 * ratio
     this.camera.aspect = width / height
@@ -324,6 +330,25 @@ export class Viewport {
   }
 
   reset() {
+    this.frame(new Vector3(), this.radius, new Vector3(1, -1, 0.8).normalize())
+  }
+
+  focusTree(group: number) {
+    if (!this.geometry) return
+    const groups = this.geometry.getAttribute('group').array
+    const positions = this.geometry.getAttribute('position').array
+    const bounds = new Box3()
+    const point = new Vector3()
+    for (let i = 0; i < groups.length; i++) {
+      if (groups[i] === group) bounds.expandByPoint(point.fromArray(positions, i * 3))
+    }
+    if (bounds.isEmpty()) return
+    const radius = Math.max(bounds.getSize(point).length() / 2, this.radius / 50)
+    const direction = this.syncViewCamera().getWorldDirection(new Vector3()).negate()
+    this.frame(bounds.getCenter(point), radius, direction)
+  }
+
+  private frame(center: Vector3, radius: number, direction: Vector3) {
     this.orbitRevision++
     this.viewRotation.identity()
     // Consume any remaining drag momentum before applying the reset pose.
@@ -331,15 +356,15 @@ export class Viewport {
     this.controls.update()
     this.controls.enableDamping = true
     const fov = Math.atan(Math.tan(this.camera.fov * Math.PI / 360) * Math.min(1, this.camera.aspect))
-    const distance = this.radius * 1.12 / Math.sin(fov)
-    this.camera.near = this.radius / 1000
+    const distance = radius * 1.12 / Math.sin(fov)
+    this.camera.near = radius / 1000
     this.camera.far = distance + this.radius * 150
     this.camera.updateProjectionMatrix()
     this.viewCamera.copy(this.camera)
-    this.controls.minDistance = this.radius / 80
+    this.controls.minDistance = radius / 80
     this.controls.maxDistance = this.radius * 100
-    this.controls.target.set(0, 0, 0)
-    this.camera.position.copy(new Vector3(1, -1, 0.8).normalize().multiplyScalar(distance))
+    this.controls.target.copy(center)
+    this.camera.position.copy(center).addScaledVector(direction, distance)
     this.controls.update()
     this.motionFrameRequested = false
     this.lastMotionFrame = undefined

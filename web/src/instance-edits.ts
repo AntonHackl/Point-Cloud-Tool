@@ -1,6 +1,7 @@
 import { applyPointChange, packPointChange, type PointChange } from './point-history'
 
 type Instance = { label: string; representative?: number; color?: number[] }
+type TreeChange = PointChange & { affected: Set<number> }
 
 function instanceColor(label: string) {
   let hash = BigInt.asUintN(64, BigInt(label) + 0x9e3779b97f4a7c15n)
@@ -13,8 +14,9 @@ function instanceColor(label: string) {
 export class InstanceEdits {
   readonly instances = new Map<number, Instance>()
   private original?: Uint32Array
-  private readonly undoStack: PointChange[] = []
-  private readonly redoStack: PointChange[] = []
+  private readonly undoStack: TreeChange[] = []
+  private readonly redoStack: TreeChange[] = []
+  affectedGroups: ReadonlySet<number> = new Set()
   private highestGroup?: number
   private unassignedLabel?: string
   lastSplitLabel?: string
@@ -23,6 +25,10 @@ export class InstanceEdits {
 
   get canUndo() { return this.undoStack.length > 0 }
   get canRedo() { return this.redoStack.length > 0 }
+  get hasChanges() {
+    const original = this.original
+    return !!original && this.canUndo && this.groups.some((group, index) => group !== original[index])
+  }
 
   count(group: number) {
     let count = 0
@@ -63,10 +69,13 @@ export class InstanceEdits {
     }
     this.original ??= this.groups.slice()
     const previous = points.map(point => this.groups[point])
-    const move = packPointChange(points, previous, destination)
+    const affected = new Set(previous)
+    affected.add(destination)
+    const move = { ...packPointChange(points, previous, destination), affected }
     for (const point of points) this.groups[point] = destination
     this.undoStack.push(move)
     this.redoStack.length = 0
+    this.affectedGroups = affected
     return points.length
   }
 
@@ -74,6 +83,7 @@ export class InstanceEdits {
     const move = this.undoStack.pop()
     if (!move) return 0
     applyPointChange(this.groups, move, 'before')
+    this.affectedGroups = move.affected
     this.redoStack.push(move)
     return move.count
   }
@@ -82,6 +92,7 @@ export class InstanceEdits {
     const move = this.redoStack.pop()
     if (!move) return 0
     applyPointChange(this.groups, move, 'after')
+    this.affectedGroups = move.affected
     this.undoStack.push(move)
     return move.count
   }

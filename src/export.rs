@@ -5,7 +5,7 @@ use std::{
 };
 
 use axum::body::Bytes;
-use las::{Builder, Header, point::Format, raw};
+use las::{Builder, Header, Vlr, point::Format, raw};
 use laz::{LasZipCompressor, LasZipDecompressor};
 use tempfile::NamedTempFile;
 
@@ -112,14 +112,17 @@ pub fn write_laz(
     source: &Path,
     header: Header,
     patches: Vec<FieldPatch<'_>>,
+    review_records: Vec<Vlr>,
 ) -> Result<NamedTempFile, String> {
-    rewrite(source, header, patches).map_err(|error| format!("Could not export LAZ: {error}"))
+    rewrite(source, header, patches, review_records)
+        .map_err(|error| format!("Could not export LAZ: {error}"))
 }
 
 fn rewrite(
     source: &Path,
     header: Header,
     patches: Vec<FieldPatch<'_>>,
+    review_records: Vec<Vlr>,
 ) -> ExportResult<NamedTempFile> {
     let format = *header.point_format();
     if format.has_waveform
@@ -160,6 +163,10 @@ fn rewrite(
     }
     builder.vlrs.retain(|vlr| !las::laz::is_laszip_vlr(vlr));
     builder.evlrs.retain(|vlr| !las::laz::is_laszip_vlr(vlr));
+    builder
+        .vlrs
+        .retain(|vlr| !crate::review::is_review_vlr(vlr));
+    builder.vlrs.extend(review_records);
     builder.point_format.is_compressed = true;
     let mut output_header = builder.into_header()?;
     output_header.add_laz_vlr()?;
