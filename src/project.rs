@@ -19,7 +19,16 @@ const MANIFEST_ENTRY: &str = "project.json";
 pub struct ProjectManifest {
     version: u8,
     selected_instance_field: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    mode: Option<EditMode>,
     pub review: Option<ReviewDocument>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+enum EditMode {
+    Semantic,
+    Instances,
 }
 
 impl ProjectManifest {

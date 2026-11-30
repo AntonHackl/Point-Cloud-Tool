@@ -92,6 +92,8 @@ h1 { margin: 0; font-weight: 650; font-size: 1.15rem; letter-spacing: -.02em; }
 aside { background: var(--panel); border-left: 1px solid var(--line); overflow: auto; }
 aside section { padding: 20px; border-bottom: 1px solid var(--line); }
 h2 { margin: 0 0 .75rem; font-size: .94rem; font-weight: 650; }
+h3 { margin: .7rem 0 .25rem; font-size: .85rem; }
+.class-swatch { display: inline-block; width: .65rem; height: .65rem; margin-right: .4rem; border-radius: 2px; }
 p { margin: 0; overflow-wrap: anywhere; }
 .muted { color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
 .muted:empty { display: none; }
@@ -116,7 +118,7 @@ select { width: 100%; color: inherit; background: #1a2930; border: 1px solid var
 .review-trees { list-style: none; padding: 0; margin: .6rem 0; max-height: 13rem; overflow: auto; }
 .review-trees li + li { margin-top: .25rem; }
 .review-trees button { display: flex; align-items: center; justify-content: space-between; gap: .5rem; width: 100%; text-align: left; padding: .35rem .5rem; overflow-wrap: anywhere; }
-.review-trees [aria-current="true"] { border-color: var(--accent); }
+.review-trees [aria-current="true"], .review-trees [aria-pressed="true"] { border-color: var(--accent); }
 .review-trees button .muted { flex-shrink: 0; }
 .review-actions { display: flex; gap: .5rem; margin: .5rem 0; }
 #viewport .lasso-overlay { z-index: 1; width: 100%; height: 100%; cursor: crosshair; }

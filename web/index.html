@@ -51,12 +51,21 @@
         </div>
       </section>
       <section>
-        <h2>Instance selection</h2>
-        <label for="instance-field">Instance field</label>
+        <h2>Segmentation</h2>
+        <label for="edit-mode">Editing mode</label>
+        <select id="edit-mode" disabled>
+          <option value="semantic">Semantic</option>
+          <option value="instances">Instances</option>
+        </select>
+        <label id="edit-field-label" for="instance-field">Edit field</label>
         <select id="instance-field" disabled></select>
         <div class="selection" aria-live="polite">
-          <p id="selected-label">No instance selected</p>
+          <p id="selected-label">No class selected</p>
           <p id="selected-count" class="muted"></p>
+        </div>
+        <div id="semantic-classes" hidden>
+          <h3>Destination class</h3>
+          <ul id="class-list" class="review-trees" aria-label="Destination classes"></ul>
         </div>
       </section>
       <section>
@@ -65,17 +74,17 @@
           <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
           <button id="clear-lasso" type="button" aria-keyshortcuts="C" disabled>Clear <kbd aria-hidden="true">C</kbd></button>
         </div>
-        <label class="lasso-filter"><input id="lasso-tree" type="checkbox" aria-keyshortcuts="A" disabled> Active tree only <kbd aria-hidden="true">A</kbd></label>
+        <label class="lasso-filter"><input id="lasso-tree" type="checkbox" aria-keyshortcuts="A" disabled> <span id="lasso-scope">Active class only</span> <kbd aria-hidden="true">A</kbd></label>
         <p class="muted">Left-click vertices. Right-click to finish and select through depth.</p>
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>
         <p id="lasso-count" class="lasso-count" aria-live="polite">No points selected</p>
       </section>
-      <section>
-        <h2>Tree review</h2>
+      <section id="instance-review" hidden>
+        <h2>Instance review</h2>
         <button id="start-review" type="button" disabled>Start review</button>
         <p id="review-status" class="muted" role="status"></p>
         <div id="review-queue" hidden>
-          <ol id="review-trees" class="review-trees" aria-label="Trees to review"></ol>
+          <ol id="review-trees" class="review-trees" aria-label="Instances to review"></ol>
           <div class="review-actions">
             <button id="review-previous" type="button">Previous</button>
             <button id="review-next" type="button">Next</button>
@@ -84,10 +93,11 @@
         </div>
       </section>
       <section>
-        <h2>Tree edits</h2>
-        <div class="tree-edit-actions">
-          <button id="move-points" type="button" disabled>Move to tree</button>
-          <button id="split-tree" type="button" disabled>Split into new tree</button>
+        <h2>Point edits</h2>
+        <button id="assign-class" type="button" disabled>Assign class</button>
+        <div id="instance-actions" class="tree-edit-actions" hidden>
+          <button id="move-points" type="button" disabled>Move to instance</button>
+          <button id="split-tree" type="button" disabled>Split into new instance</button>
           <button id="unassign-points" type="button" disabled>Unassign</button>
         </div>
         <div class="edit-history">

@@ -376,6 +376,7 @@ pub struct ReviewTree {
     group: u32,
     label: String,
     representative: usize,
+    color: [u8; 3],
 }
 
 pub struct Groups {
@@ -755,6 +756,7 @@ impl Cloud {
                     group: index as u32 + 1,
                     label: instance.label.label(),
                     representative: instance.representative,
+                    color: instance.label.color(),
                 })
                 .collect(),
         )
