@@ -14,7 +14,7 @@ export type ActionBarModel =
   /** A move waits for its destination. */
   | { kind: 'move'; count: number }
 
-export type Action = 'assign' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge'
+export type Action = 'assign' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others'
 
 const counts = new Intl.NumberFormat()
 
@@ -36,6 +36,13 @@ function button(label: string, action: Action, shortcut?: string, extra: Partial
   }
   Object.assign(element, extra)
   return element
+}
+
+function hideButtons() {
+  return [
+    button('Hide', 'hide', 'H', { title: 'Hide the selected points' }),
+    button('Hide others', 'hide-others', 'Shift+H', { title: 'Hide everything except the selection' }),
+  ]
 }
 
 function count(text: string) {
@@ -73,7 +80,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
         if (entry.key) element.setAttribute('aria-keyshortcuts', entry.key)
         items.push(element)
       }
-      items.push(separator(), button('Clear', 'clear', 'Esc'))
+      items.push(separator(), ...hideButtons(), button('Clear', 'clear', 'Esc'))
       break
     }
     case 'instances':
@@ -82,7 +89,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
         button('Move to…', 'move', 'M'),
         button('New instance', 'split', 'N', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
         button('Unassign', 'unassign', 'Del', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
-        separator(), button('Clear', 'clear', 'Esc'),
+        separator(), ...hideButtons(), button('Clear', 'clear', 'Esc'),
       )
       break
     case 'instance':

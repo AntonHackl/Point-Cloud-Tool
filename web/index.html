@@ -49,6 +49,7 @@
       <p id="selection" class="selection" aria-live="polite"></p>
       <section id="semantic-classes" class="panel-section">
         <div class="panel-head"><h2>Classes</h2><span class="muted">number keys assign</span></div>
+        <div class="class-visibility"><button type="button" data-classes="show">Show all</button><button type="button" data-classes="hide">Hide all</button></div>
         <ul id="class-list" class="list" aria-label="Classes"></ul>
         <button id="edit-classes" type="button">Edit classes…</button>
       </section>
@@ -67,6 +68,11 @@
           <ol id="review-trees" class="list" aria-label="Instances to review"></ol>
         </div>
       </section>
+      <section id="visible-classes" class="panel-section" hidden>
+        <div class="panel-head"><h2>Classes</h2><span id="visible-classes-field" class="muted"></span></div>
+        <div class="class-visibility"><button type="button" data-classes="show">Show all</button><button type="button" data-classes="hide">Hide all</button></div>
+        <ul id="class-toggles" class="list class-toggles" aria-label="Show or hide classes"></ul>
+      </section>
     </aside>
     <section id="viewport" aria-label="3D point cloud" tabindex="0">
       <div id="empty" class="empty">
@@ -76,7 +82,7 @@
       <div class="tools">
         <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>
-        <label class="tool-toggle"><input id="lasso-tree" type="checkbox" aria-keyshortcuts="A" disabled> <span id="lasso-scope">Selected class only</span> <kbd aria-hidden="true">A</kbd></label>
+        <button id="focus-mode" type="button" aria-pressed="false" aria-keyshortcuts="I" title="The selected instance with its neighbours, then alone, then everything (I)" disabled><span id="focus-label">Focus</span> <kbd aria-hidden="true">I</kbd></button>
       </div>
       <div class="view-tools">
         <label class="color-control" title="Press C to switch between labels and the other coloring">
@@ -87,10 +93,16 @@
           <option value="gradient">Gradient</option>
           <option value="categories">Categories</option>
         </select>
-        <button id="reset" type="button" disabled>Reset view</button>
+        <button id="view-top" type="button" title="Look straight down">Top</button>
+        <button id="view-side" type="button" title="Look horizontally from the current side">Side</button>
+        <button id="reset" type="button" title="Frame the whole plot. F frames the selection or the instance in focus." disabled>Reset view</button>
       </div>
       <div class="notices">
         <p id="gpu-warning" class="gpu-warning" role="alert" hidden></p>
+        <div id="hidden-chip" class="hidden-chip" role="status" hidden>
+          <span id="hidden-text"></span>
+          <button id="show-hidden" type="button">Show all</button>
+        </div>
         <div id="status" class="status" role="status"></div>
       </div>
       <div class="bottom">

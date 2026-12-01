@@ -100,12 +100,13 @@ kbd {
 .menu-list hr { width: 100%; border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
 
 /* Layout */
-.workspace { display: grid; grid-template-columns: 260px minmax(0, 1fr); height: calc(100dvh - var(--topbar)); }
+.workspace { display: grid; grid-template-columns: 280px minmax(0, 1fr); height: calc(100dvh - var(--topbar)); }
 
 /* Left panel */
-.panel { display: flex; flex-direction: column; gap: 14px; padding: 12px; overflow: auto; background: var(--panel); border-right: 1px solid var(--line); }
+.panel { display: flex; flex-direction: column; gap: 14px; padding: 12px; overflow-x: hidden; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); }
 .panel-section { display: grid; gap: 8px; }
-.panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; }
+.panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; min-width: 0; }
+.panel-head .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .selection { padding: .5rem .6rem; border-radius: 6px; background: #0d171d; color: var(--accent); font-variant-numeric: tabular-nums; }
 .selection:empty { display: none; }
 .list { list-style: none; padding: 0; margin: 0; display: grid; gap: 3px; }
@@ -113,6 +114,19 @@ kbd {
 .list [aria-current="true"] { border-color: var(--accent); background: #1f3a3a; }
 .list .class-name { display: flex; align-items: center; gap: .45rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
 .list .class-detail { display: flex; align-items: center; gap: .4rem; flex: none; }
+.class-row { display: flex; align-items: center; gap: 3px; min-width: 0; }
+.class-row .row-main, .class-row > .class-name { flex: 1; min-width: 0; overflow: hidden; }
+.class-row[data-hidden="true"] > :not(.eye) { opacity: .45; }
+.ellipsis { min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.class-toggles .class-name { padding-left: .25rem; }
+.list .eye { flex: none; width: 30px; height: 30px; padding: 0; justify-content: center; color: var(--muted); }
+.list .eye svg { width: 15px; height: 15px; fill: none; stroke: currentColor; stroke-width: 1.4; stroke-linecap: round; }
+.list .eye[aria-pressed="true"] { color: #ffb4a8; }
+.list .only { flex: none; width: auto; padding: .2rem .45rem; font-size: .78rem; color: var(--muted); display: none; }
+.class-row:hover .only, .class-row:focus-within .only { display: inline-flex; }
+.class-visibility { display: flex; gap: 6px; }
+.class-visibility button { flex: 1; padding: .25rem .5rem; font-size: .82rem; }
+.tools #focus-mode[aria-pressed="true"] { background: #21403e; border-color: var(--accent); color: var(--accent); }
 #review-trees { max-height: 40vh; overflow: auto; }
 .review-card { display: grid; gap: 7px; padding: 8px; border: 1px solid #3a5a58; border-radius: 8px; background: #17282d; margin-bottom: 8px; }
 .review-current { font-weight: 650; }
@@ -141,13 +155,14 @@ kbd {
 .tools { left: 10px; }
 .view-tools { right: 10px; }
 .tools [aria-pressed="true"] { background: var(--selection); border-color: var(--selection); color: #3a0b25; }
-.tool-toggle { display: flex; align-items: center; gap: .35rem; padding: 0 .4rem; color: var(--muted); font-size: .85rem; cursor: pointer; white-space: nowrap; }
 .color-control { display: flex; align-items: center; gap: .4rem; padding-left: .3rem; color: var(--muted); font-size: .85rem; }
 .color-control select { max-width: 11rem; }
 .notices { top: 60px; left: 50%; transform: translateX(-50%); display: grid; gap: 6px; width: min(34rem, calc(100% - 32px)); pointer-events: none; }
 .notices > * { pointer-events: auto; }
 .status, .gpu-warning { padding: .5rem .75rem; border-radius: 6px; background: #20303a; overflow-wrap: anywhere; }
 .status:empty { display: none; }
+.hidden-chip { justify-self: center; display: flex; align-items: center; gap: .6rem; padding: .3rem .35rem .3rem .75rem; border: 1px solid var(--line); border-radius: 999px; background: var(--raised); font-size: .88rem; font-variant-numeric: tabular-nums; }
+.hidden-chip button { padding: .15rem .6rem; border-radius: 999px; color: var(--accent); }
 .status[data-error="true"], .gpu-warning { background: var(--error-bg); color: var(--error); }
 .bottom { left: 50%; bottom: 34px; transform: translateX(-50%); display: grid; justify-items: center; gap: 8px; width: max-content; max-width: calc(100% - 24px); }
 .action-bar {

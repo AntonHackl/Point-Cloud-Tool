@@ -45,6 +45,8 @@ const vertex = /* glsl */ `
   uniform mat4 projectionMatrix;
   uniform float pointSize;
   in vec3 position;
+  // 255 visible, 0 hidden.
+  in float visibility;
   #ifdef PICKING
     flat out uint pointId;
   #else
@@ -63,7 +65,13 @@ const vertex = /* glsl */ `
     gl_PointSize = pointSize;
     #ifdef PICKING
       pointId = uint(gl_VertexID) + 1u;
+      // Hidden points can't be clicked and don't count for the orbit pivot.
+      if (visibility < 0.5) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     #else
+      if (visibility < 0.5) {
+        gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+        return;
+      }
       if (useLabels) {
         uint width = uint(${labelTextureWidth});
         pointColor = texelFetch(labelColors, ivec2(int(group % width), int(group / width)), 0).rgb;
@@ -348,6 +356,7 @@ export class Viewport {
     this.geometry.setAttribute('color', new BufferAttribute(colors ?? new Uint8Array(positions.length), 3, true))
     this.geometry.setAttribute('group', this.groupAttribute(new Uint32Array(count)))
     this.geometry.setAttribute('lassoSelected', new BufferAttribute(new Uint8Array(count), 1).setUsage(DynamicDrawUsage))
+    this.geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(255), 1).setUsage(DynamicDrawUsage))
     this.lassoPolygons = []
     this.lassoCount = 0
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
@@ -514,6 +523,67 @@ export class Viewport {
     this.draw()
   }
 
+  /**
+   * Sets per point whether it is visible (255) or hidden (0). Without states,
+   * every point is visible. The selection keeps only points that stay visible.
+   */
+  setVisibility(states?: Uint8Array) {
+    if (!this.geometry) return 0
+    const attribute = this.geometry.getAttribute('visibility')
+    const values = attribute.array as Uint8Array
+    if (states) values.set(states)
+    else values.fill(255)
+    attribute.needsUpdate = true
+    this.draw()
+    return this.lassoPolygons.length ? this.filterLasso() : this.lassoCount
+  }
+
+  get positions(): Float32Array | undefined {
+    return this.geometry?.getAttribute('position').array as Float32Array | undefined
+  }
+
+  /** Frames a box from the current viewing direction. */
+  frameBox(min: readonly number[], max: readonly number[]) {
+    const center = new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5)
+    const radius = Math.max(new Vector3(...max).sub(new Vector3(...min)).length() / 2, this.radius / 50)
+    const direction = this.syncViewCamera().getWorldDirection(new Vector3()).negate()
+    this.frame(center, radius, direction)
+  }
+
+  /** Looks straight down at the orbit target, or horizontally from the current side. */
+  viewFrom(side: 'top' | 'side') {
+    const target = this.controls.target.clone()
+    const offset = this.camera.position.clone().sub(target)
+    const distance = offset.length()
+    // Straight down needs a tiny tilt, since the camera's up direction is +z.
+    const direction = side === 'top' ? new Vector3(0, -0.001, 1) : new Vector3(offset.x, offset.y, 0)
+    if (direction.lengthSq() < 1e-12) direction.set(1, 0, 0)
+    direction.normalize()
+    this.orbitRevision++
+    this.viewRotation.identity()
+    this.camera.position.copy(target).addScaledVector(direction, distance)
+    this.controls.update()
+    this.draw()
+  }
+
+  /** The bounds of the selected points, if any. */
+  selectionBox() {
+    const mask = this.geometry?.getAttribute('lassoSelected').array
+    const xyz = this.positions
+    if (!mask || !xyz || !this.lassoCount) return
+    const min = [Infinity, Infinity, Infinity]
+    const max = [-Infinity, -Infinity, -Infinity]
+    for (let point = 0; point < mask.length; point++) {
+      if (mask[point] !== 1) continue
+      for (let axis = 0; axis < 3; axis++) {
+        const value = xyz[point * 3 + axis]
+        if (value < min[axis]) min[axis] = value
+        if (value > max[axis]) max[axis] = value
+      }
+    }
+    return { min, max }
+  }
+
   /** In the Lasso tool the middle button orbits, because left clicks place corners. */
   setLassoTool(active: boolean) {
     this.lassoTool = active
@@ -521,7 +591,7 @@ export class Viewport {
   }
 
   /** Changes the selection by a polygon in screen coordinates, through the depth of the view. */
-  applyLasso(path: readonly LassoPoint[], op: SelectionOp, activeTreeOnly: boolean) {
+  applyLasso(path: readonly LassoPoint[], op: SelectionOp) {
     const width = this.container.clientWidth
     const height = this.container.clientHeight
     const raster = this.lassoMask && rasterizeLasso(this.lassoMask, path, width, height)
@@ -534,23 +604,22 @@ export class Viewport {
     }
     if (op === 'replace') this.lassoPolygons = []
     this.lassoPolygons.push(polygon)
-    return this.filterLasso(activeTreeOnly)
+    return this.filterLasso()
   }
 
   clearLasso() {
     this.lassoPolygons = []
-    return this.filterLasso(false)
+    return this.filterLasso()
   }
 
-  /** Rebuilds the selection from its polygons, optionally only inside the highlighted group. */
-  filterLasso(activeTreeOnly: boolean) {
+  /** Rebuilds the selection from its polygons, keeping only visible points. */
+  filterLasso() {
     if (!this.geometry) return 0
     const attribute = this.geometry.getAttribute('lassoSelected')
     const selected = attribute.array as Uint8Array
     const xyz = this.geometry.getAttribute('position').array
-    const groups = this.geometry.getAttribute('group').array
-    const group = this.display.uniforms.selectedGroup.value
-    const allowed = (i: number) => !activeTreeOnly || (group !== 0 && groups[i] === group)
+    const visibility = this.geometry.getAttribute('visibility').array
+    const allowed = (i: number) => visibility[i] === 255
     let count = 0
     if (!this.lassoPolygons.length) {
       if (this.lassoCount) for (let i = 0; i < selected.length; i++) if (selected[i] === 1) selected[i] = 0

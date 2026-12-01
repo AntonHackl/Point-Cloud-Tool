@@ -30,7 +30,17 @@ The tabs at the top switch between **Semantic** mode (class fields such as `clas
 
 Press **X** or choose **Lasso** and left-click the corners of a polygon. It selects the points inside, through the depth of the view. To finish, right-click without dragging, press **Enter**, choose **Finish**, or click the first corner again; the cursor snaps to it when close. **Backspace** removes the last corner and **Esc** cancels the polygon. While a polygon is half drawn the view stays still, because its corners are fixed on screen. Between polygons the Lasso tool stays on: scroll zooms, right-drag pans, and middle-drag rotates. Hold **Shift** at the first corner to add to the selection, or **Ctrl** to remove from it; the outline turns green or orange. Shift+click or Ctrl+click also starts such a polygon from the normal view.
 
-Click a point first and turn on **Selected class only** or **Selected instance only** (**A**) to limit the selection to that class or instance; toggling it applies to the whole selection. The crosshair marks where the view looks for the orbit pivot. When both mouse buttons are held, the most recently pressed button controls navigation. **Esc** steps back: it cancels a polygon, then a move, leaves the Lasso tool, clears the selection, and then the selected class or instance.
+The crosshair marks where the view looks for the orbit pivot. When both mouse buttons are held, the most recently pressed button controls navigation. **Esc** steps back: it cancels a polygon, then a move, leaves the Lasso tool, clears the selection, ends the focus, shows hidden points again, and then deselects the class or instance.
+
+### Seeing what you edit
+
+The eye in front of each class hides or shows it. **Only**, which appears when you point at a class, shows just that class; click it again to show all. **Show all** and **Hide all** sit above the list. In Instances mode, the same controls appear under **Classes** in the left panel, for the class field last used in Semantic mode. Hidden points can't be clicked or selected, and the lasso drops them from the selection.
+
+**H** hides the selected points, for example a crown that covers a stem. **Shift+H** hides everything except the selection, which stays selected; for example, lasso one tree from above, press **Shift+H**, and edit its classes from any angle. Both buttons also appear in the bar at the bottom. While points are hidden this way, a chip at the top of the view shows how many, with **Show all** to bring them back; **Esc** does the same once nothing is selected.
+
+In Instances mode, **I** or **Focus** cycles the focus on the selected instance: **Neighbours** shows it together with every instance that has a point within 1 m of one of its points, shown whole, as in Segfix. Unassigned points within 1 m show too; **Isolated** shows only the instance; a third press shows everything again. The focus follows the instance you click, and review starts every instance in Neighbours. Hidden classes, hidden points, and the focus combine.
+
+**F** frames the selection, else the instance in focus or the selected class or instance. **Top** looks straight down and **Side** looks horizontally from the current side.
 
 A bar with the fixes for the selection appears at the bottom of the view:
 

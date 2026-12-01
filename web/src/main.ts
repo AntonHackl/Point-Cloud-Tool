@@ -6,6 +6,7 @@ import { openClassEditor } from './class-editor'
 import { hexColor, resolveClasses, type ClassDefinition, type ResolvedClass } from './class-schema'
 import { Commands, formatChord } from './commands'
 import { EditQueue } from './edit-sync'
+import { boxOf, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode } from './focus'
 import { InstanceEdits } from './instance-edits'
 import { Lasso } from './lasso'
 import type { SelectionOp } from './polygon'
@@ -31,7 +32,8 @@ const tabs = { semantic: element<HTMLButtonElement>('tab-semantic'), instances: 
 const classList = element('class-list')
 const lassoButton = element<HTMLButtonElement>('lasso')
 const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
-const lassoTree = element<HTMLInputElement>('lasso-tree')
+const focusButton = element<HTMLButtonElement>('focus-mode')
+const classToggles = element('class-toggles')
 const undoButton = element<HTMLButtonElement>('undo-move')
 const redoButton = element<HTMLButtonElement>('redo-move')
 const exportButton = element<HTMLButtonElement>('export-laz')
@@ -103,6 +105,16 @@ let moveSelection: Uint32Array | undefined
 let colorRequest = 0
 let groupRequest = 0
 let pickRequest = 0
+/** The class field paired with the edited instance field, for hiding classes in Instances mode. */
+let pair: { id: number; groups: Uint32Array; labels: LabelEntry[] } | undefined
+let focusMode: FocusMode = 'normal'
+/** The instance in focus, as a group of the instance field. */
+let focusTarget = 0
+/** Points hidden with H or Shift+H (1 = hidden), and how many. */
+let hiddenPoints: { mask: Uint8Array; count: number } | undefined
+/** Hidden class labels, by class field. */
+const hiddenClasses = new Map<number, Set<string>>()
+let instanceBoxes: Float32Array | undefined
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
 let baseColors = 'grey'
 /** What the per-point color buffer holds, so switching back needs no download. */
@@ -115,13 +127,20 @@ try {
   showGpu()
   lasso = new Lasso(viewportContainer, {
     canStart: () => !!cloud && !opening && !treeEditPending && !moveSelection,
-    finish: (path, op) => showLassoCount(viewport.applyLasso(path, op, lassoTree.checked)),
+    finish: (path, op) => showLassoCount(viewport.applyLasso(path, op)),
     change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
   })
   selection.subscribe(() => renderUi())
   lassoButton.addEventListener('click', () => setLassoActive(!lassoTool()))
   finishLassoButton.addEventListener('click', () => lasso.finish())
-  lassoTree.addEventListener('change', () => showLassoCount(viewport.filterLasso(lassoTree.checked)))
+  focusButton.addEventListener('click', cycleFocus)
+  element('show-hidden').addEventListener('click', showHiddenPoints)
+  element('view-top').addEventListener('click', () => viewport.viewFrom('top'))
+  element('view-side').addEventListener('click', () => viewport.viewFrom('side'))
+  classToggles.addEventListener('click', event => { classVisibilityClick(event) })
+  for (const button of document.querySelectorAll<HTMLButtonElement>('button[data-classes]')) {
+    button.addEventListener('click', () => setAllClasses(button.dataset.classes === 'show'))
+  }
   undoButton.addEventListener('click', () => changeHistory('undo'))
   redoButton.addEventListener('click', () => changeHistory('redo'))
   exportButton.addEventListener('click', () => { void downloadCloud('laz') })
@@ -136,6 +155,7 @@ try {
     sessionChanged()
   })
   classList.addEventListener('click', event => {
+    if (classVisibilityClick(event)) return
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
     if (row) chooseClass(Number(row.dataset.group))
   })
@@ -164,7 +184,7 @@ try {
   // Space keep working. Keyboard users still reach the controls with Tab.
   document.addEventListener('mousedown', event => {
     const target = event.target as Element
-    if (target.closest('button, input[type="checkbox"], .tool-toggle')) event.preventDefault()
+    if (target.closest('button, input[type="checkbox"]')) event.preventDefault()
     if (!menu.hidden && !target.closest('.menu')) closeMenu()
   })
   menuButton.addEventListener('click', () => menu.hidden ? openMenu() : closeMenu())
@@ -274,7 +294,10 @@ function renderUi() {
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
   lassoButton.disabled = busy || !cloud
-  lassoTree.disabled = busy || !activeGroup || !!moveSelection
+  focusButton.disabled = busy || !activeEdits
+  focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
+  element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
+  focusButton.hidden = mode !== 'instances'
   editClassesButton.disabled = busy || !activeEdits
   reviewControls()
   renderActionBar(actionBar, actionModel())
@@ -325,7 +348,7 @@ function renderHint() {
   } else {
     title = 'View'
     parts.push(['Drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['C', 'colors'])
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H / Shift+H', 'hide / keep selection'], ['I', 'focus'], ['F', 'frame'], ['C', 'colors'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
   const heading = document.createElement('b')
@@ -348,6 +371,8 @@ function runAction(action: Action, group: number) {
     case 'split': return void applyTreeEdit('split')
     case 'unassign': return void applyTreeEdit('unassign')
     case 'clear': return clearLasso()
+    case 'hide': return hideSelection(false)
+    case 'hide-others': return hideSelection(true)
     case 'cancel-move': return cancelMove()
   }
 }
@@ -369,17 +394,272 @@ function configureMode(next: EditMode, selected?: string) {
   const semantic = mode === 'semantic'
   tabs.semantic.setAttribute('aria-selected', String(semantic))
   tabs.instances.setAttribute('aria-selected', String(!semantic))
-  element('lasso-scope').textContent = semantic ? 'Selected class only' : 'Selected instance only'
   element('semantic-classes').hidden = !semantic
   element('instance-review').hidden = semantic
-  const fields = cloud?.fields.filter(field => isClassField(field) === semantic) ?? []
+  const fields = fieldsFor(mode)
   instanceField.replaceChildren(new Option(semantic ? 'No class field' : 'No instance field', ''))
   for (const field of fields) instanceField.add(new Option(field.name, String(field.id)))
-  const preferred = fields.find(field => field.name.toLowerCase() === (semantic ? 'classification' : 'instance_id'))
-    ?? (semantic ? fields[0] : fields.find(field => /instance/i.test(field.name)))
+  const preferred = preferredField(mode)
   const value = selected ?? modeFields.get(mode) ?? (preferred ? String(preferred.id) : '')
   instanceField.value = value === '' || fields.some(field => String(field.id) === value) ? value : ''
   renderUi()
+}
+
+function fieldsFor(target: EditMode) {
+  return cloud?.fields.filter(field => isClassField(field) === (target === 'semantic')) ?? []
+}
+
+function preferredField(target: EditMode) {
+  const fields = fieldsFor(target)
+  return fields.find(field => field.name.toLowerCase() === (target === 'semantic' ? 'classification' : 'instance_id'))
+    ?? (target === 'semantic' ? fields[0] : fields.find(field => /instance/i.test(field.name)))
+}
+
+/** The field of the other mode, as last chosen there or the preferred one. */
+function pairFieldId() {
+  const other: EditMode = mode === 'semantic' ? 'instances' : 'semantic'
+  const remembered = modeFields.get(other)
+  if (remembered !== undefined) return remembered === '' ? undefined : Number(remembered)
+  return preferredField(other)?.id
+}
+
+function classSource() {
+  if (mode === 'semantic') return activeEdits && activeField !== undefined
+    ? { field: activeField, groups: activeEdits.groups, labels: classCatalog } : undefined
+  return pair
+    ? { field: pair.id, groups: pair.groups, labels: pair.labels } : undefined
+}
+
+function instanceSource() {
+  return mode === 'instances' ? activeEdits?.groups : undefined
+}
+
+const instanceFocus = () => focusMode === 'neighbours' || focusMode === 'isolated'
+
+function hiddenSet() {
+  const source = classSource()
+  if (!source) return undefined
+  let hidden = hiddenClasses.get(source.field)
+  if (!hidden) hiddenClasses.set(source.field, hidden = new Set())
+  return hidden
+}
+
+function computeInstanceBoxes() {
+  const groups = instanceSource()
+  const positions = viewport.positions
+  if (!groups || !positions) {
+    instanceBoxes = undefined
+    return
+  }
+  let highest = 0
+  for (const group of groups) if (group > highest) highest = group
+  instanceBoxes = groupBoxes(groups, positions, highest + 1)
+}
+
+/** Recomputes which points are visible from the hidden classes, the hidden points, and the focus. */
+function updateVisibility() {
+  const hidden = hiddenSet()
+  const classes = classSource()
+  const instances = instanceSource()
+  const focusing = instanceFocus() && focusTarget > 0 && !!instances && !!instanceBoxes
+  const manual = hiddenPoints
+  renderHiddenChip()
+  if (!cloud || (!hidden?.size && !focusing && !manual)) {
+    showLassoCount(viewport.setVisibility())
+    renderUi()
+    return
+  }
+  const states = new Uint8Array(cloud.pointCount).fill(VISIBLE)
+  if (classes && hidden?.size) {
+    const hiddenGroups = new Uint8Array(classes.labels.reduce((highest, entry) => Math.max(highest, entry.group), 0) + 1)
+    for (const { group, label } of classes.labels) if (hidden.has(label)) hiddenGroups[group] = 1
+    for (let point = 0; point < states.length; point++) {
+      if (hiddenGroups[classes.groups[point]]) states[point] = HIDDEN
+    }
+  }
+  if (manual) {
+    for (let point = 0; point < states.length; point++) if (manual.mask[point]) states[point] = HIDDEN
+  }
+  if (focusing) {
+    const box = boxOf(instanceBoxes!, focusTarget)
+    const xyz = viewport.positions!
+    const touching = box && focusMode === 'neighbours'
+      ? neighbourhood(instances!, xyz, focusTarget, box, instanceBoxes!.length / 6) : undefined
+    for (let point = 0; point < states.length; point++) {
+      if (states[point] === HIDDEN) continue
+      const visible = focusVisible(focusMode, instances![point], focusTarget, touching?.shown, () => !!touching?.touches(point))
+      if (!visible) states[point] = HIDDEN
+    }
+  }
+  showLassoCount(viewport.setVisibility(states))
+  renderUi()
+}
+
+/** H hides the selected points; Shift+H (`others`) hides everything except them. The selection stays. */
+function hideSelection(others: boolean) {
+  if (!cloud || opening || !selectedCount()) return
+  const selected = viewport.lassoSelection()
+  const mask = hiddenPoints?.mask ?? new Uint8Array(cloud.pointCount)
+  if (others) {
+    const keep = new Uint8Array(cloud.pointCount)
+    for (const point of selected) keep[point] = 1
+    for (let point = 0; point < mask.length; point++) if (!keep[point]) mask[point] = 1
+  } else {
+    for (const point of selected) mask[point] = 1
+  }
+  let count = 0
+  for (const value of mask) count += value
+  hiddenPoints = { mask, count }
+  if (!others) clearLasso()
+  updateVisibility()
+}
+
+function showHiddenPoints() {
+  if (!hiddenPoints) return
+  hiddenPoints = undefined
+  updateVisibility()
+}
+
+/** The chip at the top of the view while points are hidden with H or Shift+H. */
+function renderHiddenChip() {
+  const chip = element('hidden-chip')
+  chip.hidden = !hiddenPoints
+  if (hiddenPoints) element('hidden-text').textContent = counts.format(hiddenPoints.count) + ' points hidden'
+}
+
+function setFocus(next: FocusMode, target = focusTarget) {
+  focusMode = target ? next : 'normal'
+  focusTarget = focusMode === 'normal' ? 0 : target
+  updateVisibility()
+}
+
+/** I, in Instances mode: the selected instance with its neighbours, then alone, then everything. */
+function cycleFocus() {
+  if (!activeEdits || opening || !cloud) return
+  if (mode !== 'instances') {
+    notify('Focus works on instances. To keep only a region, lasso it and press Shift+H.')
+    return
+  }
+  const target = focusMode === 'normal' ? activeGroup : focusTarget
+  if (!target) {
+    notify('Click an instance first.')
+    return
+  }
+  if (!instanceBoxes) computeInstanceBoxes()
+  setFocus(nextFocusMode(focusMode), target)
+}
+
+/** F: frames the selection, else the instance in focus or the selected class or instance. */
+function frameView() {
+  const box = viewport.selectionBox()
+  if (box) return viewport.frameBox(box.min, box.max)
+  const focused = focusTarget && instanceBoxes ? boxOf(instanceBoxes, focusTarget) : undefined
+  if (focused) return viewport.frameBox(focused.min, focused.max)
+  if (activeGroup) return viewport.focusTree(activeGroup)
+  viewport.reset()
+}
+
+/** Handles the eye and Only buttons of a class row. Ctrl+click on an eye works like Only. */
+function classVisibilityClick(event: MouseEvent) {
+  const target = event.target as HTMLElement
+  const eye = target.closest<HTMLButtonElement>('button[data-eye]')
+  if (eye) toggleClass(eye.dataset.eye!, event.ctrlKey || event.metaKey)
+  const only = target.closest<HTMLButtonElement>('button[data-only]')
+  if (only) toggleClass(only.dataset.only!, true)
+  return !!(eye || only)
+}
+
+/** Shows or hides every class of the class field. */
+function setAllClasses(show: boolean) {
+  const hidden = hiddenSet()
+  const classes = classSource()
+  if (!hidden || !classes) return
+  hidden.clear()
+  if (!show) for (const entry of classes.labels) hidden.add(entry.label)
+  if (mode === 'semantic' && activeEdits) renderClasses(activeEdits)
+  renderClassToggles()
+  updateVisibility()
+}
+
+/** Hides or shows a class. With `only`, shows only this class, or everything again. */
+function toggleClass(label: string, only: boolean) {
+  const hidden = hiddenSet()
+  const classes = classSource()
+  if (!hidden || !classes) return
+  if (only) {
+    const others = classes.labels.filter(entry => entry.label !== label)
+    const alone = !hidden.has(label) && others.every(entry => hidden.has(entry.label))
+    hidden.clear()
+    if (!alone) for (const entry of others) hidden.add(entry.label)
+  } else if (hidden.has(label)) {
+    hidden.delete(label)
+  } else {
+    hidden.add(label)
+  }
+  if (mode === 'semantic' && activeEdits) renderClasses(activeEdits)
+  renderClassToggles()
+  updateVisibility()
+}
+
+/** Text that ends in "…" when the row is too narrow. */
+function ellipsis(text: string) {
+  const span = document.createElement('span')
+  span.className = 'ellipsis'
+  span.textContent = text
+  span.title = text
+  return span
+}
+
+/** A button that shows only this class. It appears when the row is hovered or focused. */
+function onlyButton(label: string, name: string) {
+  const only = document.createElement('button')
+  only.type = 'button'
+  only.className = 'only'
+  only.dataset.only = label
+  only.textContent = 'Only'
+  only.setAttribute('aria-label', 'Show only ' + name)
+  only.title = 'Show only this class. Click again to show all.'
+  return only
+}
+
+function eyeButton(label: string, name: string, hidden: boolean) {
+  const eye = document.createElement('button')
+  eye.type = 'button'
+  eye.className = 'eye'
+  eye.dataset.eye = label
+  eye.setAttribute('aria-pressed', String(hidden))
+  eye.setAttribute('aria-label', (hidden ? 'Show ' : 'Hide ') + name)
+  eye.title = (hidden ? 'Show' : 'Hide') + ' this class'
+
+  eye.innerHTML = '<svg viewBox="0 0 16 16" aria-hidden="true"><path d="M1.5 8S4 3.5 8 3.5 14.5 8 14.5 8 12 12.5 8 12.5 1.5 8 1.5 8z"/><circle cx="8" cy="8" r="2"/>'
+    + (hidden ? '<path d="M2.5 13.5 13.5 2.5"/>' : '') + '</svg>'
+  return eye
+}
+
+/** In Instances mode, the classes of the paired class field with show/hide toggles. */
+function renderClassToggles() {
+  const section = element('visible-classes')
+  const field = mode === 'instances' && pair ? cloud?.fields.find(entry => entry.id === pair!.id) : undefined
+  section.hidden = !field
+  if (!field || !pair) return
+  const hidden = hiddenSet()
+  const classes = resolveClasses(field.name, pair.labels.map(({ label, color }) => ({ label, color })), classLists.get(field.name))
+    .filter(entry => entry.present)
+  element('visible-classes-field').textContent = field.name
+  classToggles.replaceChildren(...classes.map(entry => {
+    const item = document.createElement('li')
+    const name = document.createElement('span')
+    const swatch = document.createElement('span')
+    swatch.className = 'class-swatch'
+    swatch.style.backgroundColor = hexColor(entry.color)
+    name.className = 'class-name'
+    name.append(swatch, ellipsis(entry.name))
+    const isHidden = !!hidden?.has(entry.value)
+    if (isHidden) item.dataset.hidden = 'true'
+    item.className = 'class-row'
+    item.append(eyeButton(entry.value, entry.name, isHidden), name, onlyButton(entry.value, entry.name))
+    return item
+  }))
 }
 
 function activeFieldInfo() {
@@ -432,7 +712,7 @@ function renderClasses(edits: InstanceEdits) {
     swatch.style.backgroundColor = hexColor(entry?.color ?? GREY)
     swatch.setAttribute('aria-hidden', 'true')
     text.className = 'class-name'
-    text.append(swatch, className(label))
+    text.append(swatch, ellipsis(className(label)))
     detail.className = 'muted class-detail'
     detail.append(counts.format(totals[group]))
     if (entry?.key) {
@@ -442,7 +722,11 @@ function renderClasses(edits: InstanceEdits) {
       detail.append(key)
     }
     button.append(text, detail)
-    item.append(button)
+    const isHidden = !!hiddenSet()?.has(label)
+    if (isHidden) item.dataset.hidden = 'true'
+    item.className = 'class-row'
+    button.classList.add('row-main')
+    item.append(eyeButton(label, className(label), isHidden), button, onlyButton(label, className(label)))
     items.append(item)
   }
   classList.replaceChildren(items)
@@ -629,6 +913,8 @@ function focusReviewTree(group: number) {
   clearLasso()
   viewport.focusTree(group)
   showInstance(activeEdits, group)
+  if (!instanceBoxes) computeInstanceBoxes()
+  setFocus(focusMode === 'isolated' ? 'isolated' : 'neighbours', group)
 }
 
 function stepReview(direction: -1 | 1) {
@@ -865,6 +1151,8 @@ function refreshEditedField(edits: InstanceEdits) {
   if (mode === 'semantic') renderClasses(edits)
   viewport.setGroups(edits.groups)
   refreshLabelColors()
+  if (mode === 'instances' && instanceBoxes) computeInstanceBoxes()
+  if (focusMode !== 'normal' || hiddenSet()?.size) updateVisibility()
   if (activeGroup) showInstance(edits, activeGroup)
   else renderReview()
   renderUi()
@@ -900,6 +1188,7 @@ function showInstance(edits: InstanceEdits, group: number) {
       button.setAttribute('aria-current', String(Number(button.dataset.group) === group))
     }
   }
+  if (mode === 'instances' && instanceFocus() && group !== focusTarget) setFocus(focusMode, group)
   if (reviewProgress) {
     if (reviewProgress.current !== instance.label) sessionChanged()
     reviewProgress.current = instance.label
@@ -932,8 +1221,8 @@ function clearLasso() {
 
 function clearSelection(label = '') {
   activeGroup = 0
-  lassoTree.checked = false
   clearLasso()
+  if (mode === 'instances' && instanceFocus()) setFocus('normal')
   viewport.highlight(0)
   selectionInfo.textContent = label
   for (const button of classList.querySelectorAll<HTMLButtonElement>('button[aria-current="true"]')) {
@@ -1044,6 +1333,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     editedFields.clear()
     reviewByField.clear()
     classLists.clear()
+    hiddenPoints = undefined
     const session = dataset.session ?? undefined
     for (const field of dataset.fields) {
       const embedded = session?.review?.fields[field.id]
@@ -1146,6 +1436,12 @@ async function updateInstanceField(keepStatus = false) {
   pickRequest++
   activeField = undefined
   activeEdits = undefined
+  pair = undefined
+  instanceBoxes = undefined
+  focusMode = 'normal'
+  focusTarget = 0
+  updateVisibility()
+  element('visible-classes').hidden = true
   viewport.showLabels(false)
   resetReview()
   classCatalog = []
@@ -1188,6 +1484,9 @@ async function updateInstanceField(keepStatus = false) {
     if (preferLabels) color.value = 'labels'
     refreshLabelColors()
     await updateColors()
+    await loadPair(dataset, serial)
+    if (serial === groupRequest) updateVisibility()
+    if (serial !== groupRequest) return
     renderUi()
     if (!opening) status(note, noteIsError)
     const progress = reviewByField.get(activeField)
@@ -1199,6 +1498,28 @@ async function updateInstanceField(keepStatus = false) {
     if (serial !== groupRequest) return
     instanceField.value = ''
     if (!opening) report(error)
+  }
+}
+
+/** Loads the class field paired with the instance field, to hide classes in Instances mode. */
+async function loadPair(dataset: Cloud, serial: number) {
+  if (mode !== 'instances') return
+  const id = pairFieldId()
+  if (id === undefined || !dataset.fields.some(field => field.id === id)) return
+  try {
+    const url = cloudUrl(dataset) + '/fields/' + id
+    const edited = editedFields.get(id)
+    const [groups, table] = await Promise.all([
+      edited ? edited.groups : buffer(url + '/groups', dataset.pointCount * 4).then(bytes => new Uint32Array(bytes)),
+      request(url + '/labels').then(response => response.json() as Promise<LabelTable>),
+    ])
+    if (serial !== groupRequest || cloud !== dataset) return
+    pair = { id, groups, labels: table.labels }
+    renderClassToggles()
+    if (hiddenSet()?.size) updateVisibility()
+  } catch (error) {
+    if (serial === groupRequest) warn('Could not load the classes for hiding: '
+      + (error instanceof Error ? error.message : error))
   }
 }
 
@@ -1254,6 +1575,8 @@ function stepBack() {
   else if (moveSelection) cancelMove()
   else if (lassoTool()) setLassoActive(false)
   else if (selectedCount() > 0) clearLasso()
+  else if (focusMode !== 'normal') setFocus('normal')
+  else if (hiddenPoints) showHiddenPoints()
   else if (activeGroup) clearSelection()
 }
 
@@ -1264,7 +1587,8 @@ function registerCommands() {
     {
       id: 'back',
       keys: ['Escape'],
-      enabled: () => !menu.hidden || drafting() || !!moveSelection || lassoTool() || selectedCount() > 0 || !!activeGroup,
+      enabled: () => !menu.hidden || drafting() || !!moveSelection || lassoTool() || selectedCount() > 0
+        || focusMode !== 'normal' || !!hiddenPoints || !!activeGroup,
       run: stepBack,
     },
     { id: 'finish-polygon', keys: ['Enter'], enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
@@ -1275,7 +1599,10 @@ function registerCommands() {
     { id: 'undo', keys: ['Mod+z'], enabled: () => !undoButton.disabled, run: () => changeHistory('undo') },
     { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], enabled: () => !redoButton.disabled, run: () => changeHistory('redo') },
     { id: 'lasso', keys: ['x'], enabled: () => !lassoButton.disabled, run: () => setLassoActive(!lassoTool()) },
-    { id: 'active-only', keys: ['a'], enabled: () => !lassoTree.disabled, run: () => lassoTree.click() },
+    { id: 'focus', keys: ['i'], enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
+    { id: 'hide', keys: ['h'], enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(false) },
+    { id: 'hide-others', keys: ['Shift+h'], enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
+    { id: 'frame', keys: ['f'], enabled: () => !!cloud && !opening && !drafting(), run: frameView },
     { id: 'colors', keys: ['c'], enabled: () => !!cloud && !opening, run: toggleColors },
     {
       id: 'move',
