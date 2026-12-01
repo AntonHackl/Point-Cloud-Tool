@@ -1,6 +1,6 @@
 import {
-  Box3, BufferAttribute, BufferGeometry, CylinderGeometry, DynamicDrawUsage, GLSL3, Group, IntType, Matrix4,
-  Mesh, MeshBasicMaterial, NoBlending,
+  Box3, BufferAttribute, BufferGeometry, CylinderGeometry, DataTexture, DynamicDrawUsage, GLSL3, Group, IntType, Matrix4,
+  Mesh, MeshBasicMaterial, NoBlending, RGBAFormat, UnsignedByteType,
   PerspectiveCamera, Points, Quaternion, RawShaderMaterial, Scene, SRGBColorSpace,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, WebGLRenderTarget,
 } from 'three'
@@ -10,6 +10,9 @@ import { describeGpu, type GpuInfo } from './gpu'
 import { rasterizeLasso, type LassoPoint } from './lasso'
 
 export type Bounds = [[number, number, number], [number, number, number]]
+
+/** Width of the label color texture. Group `g` sits at column `g % width`, row `g / width`. */
+const labelTextureWidth = 4096
 type OrbitMouseStart = Pick<MouseEvent, 'button' | 'clientX' | 'clientY' | 'ctrlKey' | 'metaKey' | 'shiftKey'>
 
 // Clouds above this size get a sample of this many points to draw while the view
@@ -25,7 +28,7 @@ const forceSubsampling = switches.has('subsample')
 /** How long after the first move of a drag its frames count as the drag start. */
 const dragStartWindowMs = 400
 
-const vertex = `
+const vertex = /* glsl */ `
   precision highp float;
   precision highp int;
   uniform mat4 modelViewMatrix;
@@ -39,7 +42,10 @@ const vertex = `
     in uint group;
     in float lassoSelected;
     uniform bool useColors;
+    uniform bool useLabels;
+    uniform sampler2D labelColors;
     uniform uint selectedGroup;
+    uniform float flash;
     out vec3 pointColor;
   #endif
   void main() {
@@ -48,11 +54,19 @@ const vertex = `
     #ifdef PICKING
       pointId = uint(gl_VertexID) + 1u;
     #else
-      pointColor = useColors ? color : vec3(0.55, 0.59, 0.62);
-      if (selectedGroup != 0u) {
-        pointColor = group == selectedGroup ? vec3(1.0, 0.83, 0.37) : pointColor * 0.40;
+      if (useLabels) {
+        uint width = uint(${labelTextureWidth});
+        pointColor = texelFetch(labelColors, ivec2(int(group % width), int(group / width)), 0).rgb;
+      } else {
+        pointColor = useColors ? color : vec3(0.55, 0.59, 0.62);
       }
-      if (lassoSelected > 0.5) pointColor = vec3(1.0, 0.42, 0.72);
+      if (selectedGroup != 0u) {
+        // Label colors already tell instances apart, so the selected one keeps its color.
+        vec3 selected = useLabels ? pointColor : vec3(1.0, 0.83, 0.37);
+        pointColor = group == selectedGroup ? selected : pointColor * 0.40;
+      }
+      if (lassoSelected > 1.5) pointColor = mix(pointColor, vec3(1.0), flash);
+      else if (lassoSelected > 0.5) pointColor = vec3(1.0, 0.42, 0.72);
     #endif
   }
 `
@@ -123,6 +137,7 @@ export class Viewport {
     height: number
   }
   private lassoCount = 0
+  private flashRevision = 0
   private motionTimer: number | undefined
   private orbitRevision = 0
   private points: Points | undefined
@@ -288,7 +303,10 @@ export class Viewport {
       uniforms: {
         pointSize: { value: 3 },
         useColors: { value: false },
+        useLabels: { value: false },
+        labelColors: { value: null as DataTexture | null },
         selectedGroup: { value: 0 },
+        flash: { value: 0 },
       },
     })
   }
@@ -409,6 +427,56 @@ export class Viewport {
     this.draw()
   }
 
+  /**
+   * Sets the color of each group as RGBA bytes, starting at group 0, and shows
+   * points in their group's color. The colors follow every later `setGroups`.
+   */
+  setLabelColors(colors: Uint8Array) {
+    const groups = Math.max(1, colors.length / 4)
+    const width = Math.min(groups, labelTextureWidth)
+    const height = Math.ceil(groups / labelTextureWidth)
+    const data = new Uint8Array(width * height * 4)
+    data.set(colors)
+    const previous = this.display.uniforms.labelColors.value
+    const texture = new DataTexture(data, width, height, RGBAFormat, UnsignedByteType)
+    texture.needsUpdate = true
+    this.display.uniforms.labelColors.value = texture
+    previous?.dispose()
+    this.draw()
+  }
+
+  /** Switches between label colors and the per-point colors from `setColors`. */
+  showLabels(show: boolean) {
+    const usable = show && this.display.uniforms.labelColors.value !== null
+    if (this.display.uniforms.useLabels.value === usable) return
+    this.display.uniforms.useLabels.value = usable
+    this.draw()
+  }
+
+  /** Briefly brightens the points, for example after an edit changed them. */
+  flash(points: Uint32Array) {
+    if (!this.geometry || !points.length) return
+    const attribute = this.geometry.getAttribute('lassoSelected')
+    const marks = attribute.array
+    for (const point of points) if (!marks[point]) marks[point] = 2
+    attribute.needsUpdate = true
+    const flash = ++this.flashRevision
+    const start = performance.now()
+    const step = () => {
+      if (flash !== this.flashRevision) return
+      const progress = (performance.now() - start) / 600
+      this.display.uniforms.flash.value = Math.max(0, 0.85 * (1 - progress))
+      if (progress < 1) {
+        requestAnimationFrame(step)
+      } else {
+        for (const point of points) if (marks[point] === 2) marks[point] = 0
+        attribute.needsUpdate = true
+      }
+      this.draw()
+    }
+    step()
+  }
+
   setColors(colors?: Uint8Array) {
     if (colors && this.geometry) {
       const attribute = this.geometry.getAttribute('color')
@@ -508,7 +576,7 @@ export class Viewport {
     if (!mask) return points
     let selected = 0
     for (let point = 0; point < mask.length; point++) {
-      if (mask[point]) points[selected++] = point
+      if (mask[point] === 1) points[selected++] = point
     }
     return points
   }

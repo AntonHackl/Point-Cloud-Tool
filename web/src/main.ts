@@ -1,4 +1,5 @@
 import './style.css'
+import { renderActionBar, type Action, type ActionBarModel } from './action-bar'
 import { buffer, cloudUrl, request } from './api'
 import { Autosaver } from './autosave'
 import { openClassEditor } from './class-editor'
@@ -7,6 +8,7 @@ import { Commands, formatChord } from './commands'
 import { EditQueue } from './edit-sync'
 import { InstanceEdits } from './instance-edits'
 import { Lasso } from './lasso'
+import { Toasts } from './toasts'
 import { compareTreeIds, loadReview, type ReviewProgress, type ReviewTree } from './tree-review'
 import type {
   Cloud, EditKind, EditMode, EditTarget, Field, FreeLabels, LabelEntry, LabelTable, PlotList, ProjectManifest,
@@ -14,6 +16,7 @@ import type {
 import { Viewport } from './viewport'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
+const GREY: [number, number, number] = [133, 144, 153]
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
 const input = element<HTMLInputElement>('file')
@@ -22,20 +25,18 @@ const reset = element<HTMLButtonElement>('reset')
 const color = element<HTMLSelectElement>('color')
 const scale = element<HTMLSelectElement>('scale')
 const instanceField = element<HTMLSelectElement>('instance-field')
-const editMode = element<HTMLSelectElement>('edit-mode')
+const tabs = { semantic: element<HTMLButtonElement>('tab-semantic'), instances: element<HTMLButtonElement>('tab-instances') }
 const classList = element('class-list')
-const assignClass = element<HTMLButtonElement>('assign-class')
 const lassoButton = element<HTMLButtonElement>('lasso')
-const clearLassoButton = element<HTMLButtonElement>('clear-lasso')
 const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
 const lassoTree = element<HTMLInputElement>('lasso-tree')
-const moveButton = element<HTMLButtonElement>('move-points')
-const splitButton = element<HTMLButtonElement>('split-tree')
-const unassignButton = element<HTMLButtonElement>('unassign-points')
 const undoButton = element<HTMLButtonElement>('undo-move')
 const redoButton = element<HTMLButtonElement>('redo-move')
 const exportButton = element<HTMLButtonElement>('export-laz')
 const saveProjectButton = element<HTMLButtonElement>('save-project')
+const discardButton = element<HTMLButtonElement>('discard-edits')
+const menuButton = element<HTMLButtonElement>('menu-button')
+const menu = element('menu')
 const startReviewButton = element<HTMLButtonElement>('start-review')
 const previousTreeButton = element<HTMLButtonElement>('review-previous')
 const nextTreeButton = element<HTMLButtonElement>('review-next')
@@ -45,10 +46,13 @@ const pivotCrosshair = element('pivot-crosshair')
 const editClassesButton = element<HTMLButtonElement>('edit-classes')
 const saveState = element('save-state')
 const plotPicker = element<HTMLSelectElement>('plot-picker')
-const discardButton = element<HTMLButtonElement>('discard-edits')
+const actionBar = element('action-bar')
+const hint = element('hint')
+const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
 const counts = new Intl.NumberFormat()
 const commands = new Commands()
+const toasts = new Toasts(element('toasts'))
 /** Stores the session (mode, field, review progress, class lists) a moment after it changes. */
 const autosaver = new Autosaver(() => saveSession())
 /** Sends every edit to the server as it happens. */
@@ -63,11 +67,11 @@ let opening = false
 let downloading: 'project' | 'laz' | undefined
 let treeEditPending = false
 let activeField: number | undefined
+/** The class or instance selected in the view, or 0. */
 let activeGroup = 0
 let mode: EditMode = 'semantic'
 const modeFields = new Map<EditMode, string>()
 let classCatalog: LabelEntry[] = []
-let classTarget = 0
 /** Class lists that were configured or loaded, by field name. Only these are saved. */
 const classLists = new Map<string, ClassDefinition[]>()
 /** The classes of the active semantic field, by label value. */
@@ -79,12 +83,17 @@ let reviewRows: ReviewTree[] = []
 let reviewRequest = 0
 let reviewLoading = false
 const editedFields = new Map<number, InstanceEdits>()
-let scalarColors: { field: number; source: Uint8Array; categorical: boolean } | undefined
 let lassoPointCount = 0
 let moveSelection: Uint32Array | undefined
 let colorRequest = 0
 let groupRequest = 0
 let pickRequest = 0
+/** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
+let baseColors = 'grey'
+/** What the per-point color buffer holds, so switching back needs no download. */
+let loadedColors = ''
+/** Whether the view should show label colors once the edited field has loaded. */
+let preferLabels = true
 
 try {
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y) => { void selectPoint(x, y) })
@@ -99,43 +108,29 @@ try {
     }
   })
   lassoButton.addEventListener('click', () => setLassoActive(!lassoActive))
-  clearLassoButton.addEventListener('click', clearLasso)
   finishLassoButton.addEventListener('click', () => lasso.finish())
   lassoTree.addEventListener('change', () => showLassoCount(viewport.filterLasso(lassoTree.checked)))
-  moveButton.addEventListener('click', () => moveSelection ? cancelMove() : startMove())
-  splitButton.addEventListener('click', () => { void applyTreeEdit('split') })
-  unassignButton.addEventListener('click', () => { void applyTreeEdit('unassign') })
   undoButton.addEventListener('click', () => changeHistory('undo'))
   redoButton.addEventListener('click', () => changeHistory('redo'))
   exportButton.addEventListener('click', () => { void downloadCloud('laz') })
   saveProjectButton.addEventListener('click', () => { void downloadCloud('project') })
-  editMode.addEventListener('change', () => {
-    modeFields.set(mode, instanceField.value)
-    configureMode(editMode.value === 'semantic' ? 'semantic' : 'instances')
+  discardButton.addEventListener('click', () => { void discardEdits() })
+  open.addEventListener('click', () => input.click())
+  for (const next of ['semantic', 'instances'] as const) {
+    tabs[next].addEventListener('click', () => switchMode(next))
+  }
+  instanceField.addEventListener('change', () => {
     void updateInstanceField()
     sessionChanged()
   })
   classList.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
-    if (row) selectClassTarget(Number(row.dataset.group))
+    if (row) chooseClass(Number(row.dataset.group))
   })
   editClassesButton.addEventListener('click', editClasses)
-  assignClass.addEventListener('click', () => {
-    const edits = activeEdits
-    if (mode !== 'semantic' || !edits || activeField === undefined || !classTarget) return
-    const selection = viewport.lassoSelection()
-    const changed = edits.move(selection, classTarget)
-    if (!changed) {
-      editStatus('The selected points already have this class.')
-      return
-    }
-    recordEdit(activeField, 'assign', selection, { label: edits.instances.get(classTarget)!.label })
-    editedFields.set(activeField, edits)
-    pickRequest++
-    setLassoActive(false)
-    clearLasso()
-    refreshEditedField(edits)
-    editStatus('Assigned ' + counts.format(changed) + ' points to ' + className(edits.instances.get(classTarget)!.label) + '.')
+  actionBar.addEventListener('click', event => {
+    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
+    if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group))
   })
   startReviewButton.addEventListener('click', () => { void startReview() })
   previousTreeButton.addEventListener('click', () => stepReview(-1))
@@ -153,12 +148,16 @@ try {
   viewportContainer.addEventListener('blur', () => {
     viewportContainer.removeAttribute('data-pointer-focus')
   })
-  // Clicking a panel control keeps keyboard focus where it was, so shortcuts such as
+  // Clicking a control keeps keyboard focus where it was, so shortcuts such as
   // Space keep working. Keyboard users still reach the controls with Tab.
   document.addEventListener('mousedown', event => {
-    if ((event.target as Element).closest('aside button, aside input[type="checkbox"], .topbar button')) {
-      event.preventDefault()
-    }
+    const target = event.target as Element
+    if (target.closest('button, input[type="checkbox"], .tool-toggle')) event.preventDefault()
+    if (!menu.hidden && !target.closest('.menu')) closeMenu()
+  })
+  menuButton.addEventListener('click', () => menu.hidden ? openMenu() : closeMenu())
+  menu.addEventListener('click', event => {
+    if ((event.target as Element).closest('button')) closeMenu()
   })
   registerCommands()
   window.addEventListener('keydown', event => { commands.handle(event) })
@@ -175,8 +174,6 @@ try {
   plotPicker.addEventListener('change', () => {
     if (plotPicker.value && plotPicker.value !== cloud?.id) void openPlot(plotPicker.value)
   })
-  discardButton.addEventListener('click', () => { void discardEdits() })
-  open.addEventListener('click', () => input.click())
   reset.addEventListener('click', () => {
     lasso.cancelDraft()
     viewport.reset()
@@ -188,15 +185,11 @@ try {
   })
   color.addEventListener('change', () => {
     const field = cloud?.fields.find(field => String(field.id) === color.value)
-    element('scale-control').hidden = !field
     if (field) scale.value = field.categorical ? 'categories' : 'gradient'
+    preferLabels = color.value === 'labels'
     void updateColors()
   })
   scale.addEventListener('change', () => { void updateColors() })
-  instanceField.addEventListener('change', () => {
-    void updateInstanceField()
-    sessionChanged()
-  })
   void openStartPlot()
 } catch {
   open.disabled = true
@@ -228,52 +221,143 @@ function report(error: unknown) {
   status(error instanceof Error ? error.message : 'Something went wrong.', true)
 }
 
-function controls() {
-  open.disabled = plotPicker.disabled = opening
-  reset.disabled = color.disabled = scale.disabled = instanceField.disabled = !cloud || opening
-  editMode.disabled = !cloud || opening
-  pivotCrosshair.hidden = !cloud || opening || lassoActive
-  editControls()
+function notify(message: string) {
+  toasts.show(message)
 }
 
-function editControls() {
+function warn(message: string) {
+  toasts.show(message, { error: true })
+}
+
+/** Confirms an edit and offers to undo it. Only the latest edit keeps its Undo button. */
+function confirmEdit(message: string) {
+  toasts.show(message, { kind: 'edit', action: { label: 'Undo', run: () => changeHistory('undo') } })
+}
+
+function openMenu() {
+  menu.hidden = false
+  menuButton.setAttribute('aria-expanded', 'true')
+}
+
+function closeMenu() {
+  menu.hidden = true
+  menuButton.setAttribute('aria-expanded', 'false')
+}
+
+/** Updates every control from the current state. */
+function renderUi() {
   const busy = opening || treeEditPending
-  moveButton.textContent = moveSelection ? 'Cancel move' : 'Move to instance'
-  assignClass.disabled = busy || !activeEdits || !classTarget || !lassoPointCount
-  moveButton.disabled = busy || !activeEdits || (!moveSelection && lassoPointCount === 0)
-  const supportsTreeEdits = cloud?.fields.find(field => field.id === activeField)?.treeEdits
-  splitButton.disabled = unassignButton.disabled = busy || !supportsTreeEdits || !!moveSelection || !lassoPointCount
+  const loaded = !!cloud && !opening
+  open.disabled = plotPicker.disabled = opening
+  reset.disabled = color.disabled = scale.disabled = instanceField.disabled = !loaded
+  tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
+  tabs.instances.disabled = !loaded
+  pivotCrosshair.hidden = !loaded || lassoActive
   undoButton.disabled = busy || !activeEdits?.canUndo
   redoButton.disabled = busy || !activeEdits?.canRedo
   exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = busy || !!downloading || !cloud
-  saveProjectButton.textContent = downloading === 'project' ? 'Saving…' : 'Save Project'
-  exportButton.textContent = downloading === 'laz' ? 'Exporting…' : 'Export LAZ'
+  saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
+  exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
   lassoButton.disabled = busy || !cloud
-  clearLassoButton.disabled = busy || !lassoHasOutline
   lassoTree.disabled = busy || !activeGroup || !!moveSelection
+  editClassesButton.disabled = busy || !activeEdits
   reviewControls()
+  renderActionBar(actionBar, actionModel())
+  renderHint()
+}
+
+function actionModel(): ActionBarModel {
+  const edits = activeEdits
+  if (!edits || opening || treeEditPending) return { kind: 'hidden' }
+  if (moveSelection) return { kind: 'move', count: moveSelection.length }
+  if (lassoPointCount > 0) {
+    if (mode === 'semantic') {
+      const classes = classCatalog.map(({ group, label }) => {
+        const entry = activeClasses.get(label)
+        return { group, name: entry?.name ?? 'Class ' + label, color: entry?.color ?? GREY, key: entry?.key }
+      })
+      return { kind: 'classes', count: lassoPointCount, classes }
+    }
+    return { kind: 'instances', count: lassoPointCount, labels: !!activeFieldInfo()?.treeEdits }
+  }
+  if (mode === 'instances' && activeGroup) {
+    const label = edits.instances.get(activeGroup)?.label
+    if (label !== undefined) return { kind: 'instance', label, count: groupCount(edits, activeGroup) }
+  }
+  return { kind: 'hidden' }
+}
+
+/** One line at the bottom of the view with what the mouse and keys do right now. */
+function renderHint() {
+  const parts: [string, string][] = []
+  let title = ''
+  if (!cloud || opening) {
+    hint.replaceChildren()
+    return
+  }
+  if (moveSelection) {
+    title = 'Move'
+    parts.push(['Click', 'the destination instance'], ['Esc', 'cancel'])
+  } else if (lassoActive) {
+    title = 'Lasso'
+    parts.push(['Click', 'add a corner'], ['Right-click', 'finish'], ['X / Esc', 'back to view'])
+  } else {
+    title = 'View'
+    parts.push(['Drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['C', 'colors'])
+    if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
+  }
+  const heading = document.createElement('b')
+  heading.textContent = title
+  hint.dataset.mode = moveSelection ? 'move' : lassoActive ? 'lasso' : 'view'
+  hint.replaceChildren(heading, ...parts.map(([keys, meaning]) => {
+    const item = document.createElement('span')
+    const key = document.createElement('kbd')
+    key.textContent = keys
+    item.append(key, ' ' + meaning)
+    return item
+  }))
+}
+
+function runAction(action: Action, group: number) {
+  switch (action) {
+    case 'assign': return assignClass(group)
+    case 'move': return startMove()
+    case 'merge': return startMerge()
+    case 'split': return void applyTreeEdit('split')
+    case 'unassign': return void applyTreeEdit('unassign')
+    case 'clear': return clearLasso()
+    case 'cancel-move': return cancelMove()
+  }
 }
 
 function isClassField(field: Field) {
   return /(^|[^a-z])(?:class(?:ification)?|semantic)(?:[^a-z]|$)|^classification/i.test(field.name)
 }
 
+function switchMode(next: EditMode) {
+  if (next === mode || opening) return
+  modeFields.set(mode, instanceField.value)
+  configureMode(next)
+  void updateInstanceField()
+  sessionChanged()
+}
+
 function configureMode(next: EditMode, selected?: string) {
   mode = next
   const semantic = mode === 'semantic'
-  editMode.value = mode
-  editMode.options[0].disabled = !cloud?.fields.some(isClassField)
-  element('edit-field-label').textContent = semantic ? 'Class field' : 'Instance field'
-  element('lasso-scope').textContent = semantic ? 'Active class only' : 'Active instance only'
-  element('semantic-classes').hidden = assignClass.hidden = !semantic
-  element('instance-actions').hidden = element('instance-review').hidden = semantic
+  tabs.semantic.setAttribute('aria-selected', String(semantic))
+  tabs.instances.setAttribute('aria-selected', String(!semantic))
+  element('lasso-scope').textContent = semantic ? 'Selected class only' : 'Selected instance only'
+  element('semantic-classes').hidden = !semantic
+  element('instance-review').hidden = semantic
   const fields = cloud?.fields.filter(field => isClassField(field) === semantic) ?? []
-  instanceField.replaceChildren(new Option('None', ''))
+  instanceField.replaceChildren(new Option(semantic ? 'No class field' : 'No instance field', ''))
   for (const field of fields) instanceField.add(new Option(field.name, String(field.id)))
   const preferred = fields.find(field => field.name.toLowerCase() === (semantic ? 'classification' : 'instance_id'))
     ?? (semantic ? fields[0] : fields.find(field => /instance/i.test(field.name)))
   const value = selected ?? modeFields.get(mode) ?? (preferred ? String(preferred.id) : '')
   instanceField.value = value === '' || fields.some(field => String(field.id) === value) ? value : ''
+  renderUi()
 }
 
 function activeFieldInfo() {
@@ -282,6 +366,15 @@ function activeFieldInfo() {
 
 function className(label: string) {
   return activeClasses.get(label)?.name ?? 'Class ' + label
+}
+
+function groupName(edits: InstanceEdits, group: number) {
+  const label = edits.instances.get(group)?.label ?? ''
+  return mode === 'semantic' ? className(label) : 'instance ' + label
+}
+
+function groupCount(edits: InstanceEdits, group: number) {
+  return reviewRows.find(row => row.group === group)?.pointCount ?? edits.count(group)
 }
 
 function resolveActiveClasses() {
@@ -310,14 +403,14 @@ function renderClasses(edits: InstanceEdits) {
     button.type = 'button'
     button.dataset.group = String(group)
     button.dataset.label = label
-    button.setAttribute('aria-pressed', String(group === classTarget))
+    button.setAttribute('aria-current', String(group === activeGroup))
     if (entry?.key) button.setAttribute('aria-keyshortcuts', entry.key)
+    button.title = 'Value ' + label + '. With a selection, assigns this class; otherwise shows it.'
     swatch.className = 'class-swatch'
-    swatch.style.backgroundColor = hexColor(entry?.color ?? [133, 144, 153])
+    swatch.style.backgroundColor = hexColor(entry?.color ?? GREY)
     swatch.setAttribute('aria-hidden', 'true')
     text.className = 'class-name'
     text.append(swatch, className(label))
-    text.title = 'Value ' + label
     detail.className = 'muted class-detail'
     detail.append(counts.format(totals[group]))
     if (entry?.key) {
@@ -333,37 +426,35 @@ function renderClasses(edits: InstanceEdits) {
   classList.replaceChildren(items)
 }
 
-function selectClassTarget(group: number) {
+/** Assigns the class to the lassoed points, or selects the class in the view without a lasso. */
+function chooseClass(group: number) {
   if (!activeEdits || opening || !classCatalog.some(entry => entry.group === group)) return
-  classTarget = group
-  for (const button of classList.querySelectorAll<HTMLButtonElement>('button')) {
-    button.setAttribute('aria-pressed', String(Number(button.dataset.group) === classTarget))
-  }
-  editControls()
+  if (lassoPointCount > 0) assignClass(group)
+  else showInstance(activeEdits, group)
 }
 
-/** Colors each point by the class list of the active semantic field. */
-function classColors(edits: InstanceEdits) {
-  const table = new Uint8Array((classCatalog.length + 1) * 3).fill(133)
-  for (const { group, label } of classCatalog) {
-    const color = activeClasses.get(label)?.color
-    if (color) table.set(color, group * 3)
+/** Sends each group's color to the GPU: class colors in Semantic mode, label colors otherwise. */
+function refreshLabelColors() {
+  const edits = activeEdits
+  if (!edits) return
+  let highest = 0
+  for (const group of edits.instances.keys()) highest = Math.max(highest, group)
+  const table = new Uint8Array((highest + 1) * 4)
+  for (let group = 0; group <= highest; group++) {
+    const label = edits.instances.get(group)?.label
+    const rgb = group === 0 || label === undefined ? GREY
+      : (mode === 'semantic' ? activeClasses.get(label)?.color : edits.instances.get(group)?.color) ?? GREY
+    table.set([rgb[0], rgb[1], rgb[2], 255], group * 4)
   }
-  const colors = new Uint8Array(edits.groups.length * 3)
-  for (let point = 0; point < edits.groups.length; point++) {
-    const from = edits.groups[point] * 3
-    const to = point * 3
-    colors[to] = table[from]
-    colors[to + 1] = table[from + 1]
-    colors[to + 2] = table[from + 2]
-  }
-  return colors
+  viewport.setLabelColors(table)
+  viewport.showLabels(showsLabels())
 }
 
-/** True when the view shows the active semantic field's classes, which the viewer colors itself. */
-function colorsShowClasses() {
-  return mode === 'semantic' && !!activeEdits && activeField !== undefined
-    && color.value === String(activeField) && scale.value === 'categories'
+/** True when the chosen coloring is the edited field's labels. */
+function showsLabels() {
+  if (!activeEdits) return false
+  if (color.value === 'labels') return true
+  return color.value === String(activeField) && scale.value === 'categories'
 }
 
 function editClasses() {
@@ -391,8 +482,9 @@ function applyClassLists() {
   if (!activeEdits || mode !== 'semantic') return
   resolveActiveClasses()
   renderClasses(activeEdits)
-  if (colorsShowClasses()) void updateColors()
+  refreshLabelColors()
   if (activeGroup) showInstance(activeEdits, activeGroup)
+  renderUi()
   sessionChanged()
 }
 
@@ -414,6 +506,7 @@ function resetReview() {
   startReviewButton.hidden = false
   element('review-queue').hidden = true
   element('review-status').textContent = ''
+  element('review-progress').hidden = true
 }
 
 async function startReview(saved?: ReviewProgress) {
@@ -435,12 +528,10 @@ async function startReview(saved?: ReviewProgress) {
     const next = current ?? reviewRows.find(row => !reviewProgress?.reviewed.has(row.label))
     if (next && !opening) focusReviewTree(next.group)
     else renderReview()
-  } catch (error) {
-    if (serial === reviewRequest) element('review-status').textContent = error instanceof Error ? error.message : 'Could not start review.'
   } finally {
     if (serial === reviewRequest) {
       reviewLoading = false
-      reviewControls()
+      renderUi()
     }
   }
 }
@@ -460,7 +551,7 @@ function updateReviewRows(edits: InstanceEdits) {
 function renderReview() {
   const progress = reviewProgress
   if (!progress) {
-    reviewControls()
+    renderUi()
     return
   }
   const focused = (document.activeElement as HTMLElement)?.closest<HTMLButtonElement>('button[data-group]')?.dataset.group
@@ -478,11 +569,11 @@ function renderReview() {
     button.dataset.group = String(tree.group)
     button.dataset.label = tree.label
     button.setAttribute('aria-current', String(tree.group === activeGroup))
-    button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, ' + (done ? 'reviewed' : 'unreviewed'))
+    button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, ' + (done ? 'reviewed' : 'not reviewed'))
     if (tree.group === activeGroup) selected = button
-    label.textContent = 'Instance ' + tree.label
+    label.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
     detail.className = 'muted'
-    detail.textContent = (done ? '✓ ' : '') + counts.format(tree.pointCount)
+    detail.textContent = counts.format(tree.pointCount)
     button.append(label, detail)
     item.append(button)
     items.append(item)
@@ -497,8 +588,16 @@ function renderReview() {
     else if (rowBox.bottom > listBox.bottom) reviewList.scrollTop += rowBox.bottom - listBox.bottom
     if (focused) selected.focus({ preventScroll: true })
   }
-  element('review-status').textContent = counts.format(reviewed) + ' of ' + counts.format(reviewRows.length) + ' instances reviewed.'
-  reviewControls()
+  const total = reviewRows.length
+  const current = reviewRows.find(row => row.group === activeGroup)
+  element('review-status').textContent = counts.format(total - reviewed) + ' to go'
+  element('review-current').textContent = current
+    ? 'Instance ' + current.label + ' · ' + counts.format(current.pointCount) + ' points'
+    : reviewed === total ? 'All instances reviewed ✓' : 'Pick an instance from the list.'
+  element('review-progress').hidden = false
+  element('review-progress-text').textContent = counts.format(reviewed) + ' / ' + counts.format(total) + ' reviewed'
+  element('review-progress-bar').style.width = (total ? reviewed / total * 100 : 0) + '%'
+  renderUi()
 }
 
 function focusReviewTree(group: number) {
@@ -528,50 +627,79 @@ function markReviewed() {
   else {
     progress.current = undefined
     renderReview()
+    notify('All instances are reviewed.')
   }
+}
+
+/** Shared ending of every edit: updates the view, flashes the changed points, and offers Undo. */
+function finishEdit(edits: InstanceEdits, points: Uint32Array, message: string) {
+  if (activeField !== undefined) editedFields.set(activeField, edits)
+  pickRequest++
+  setLassoActive(false)
+  clearLasso()
+  refreshEditedField(edits)
+  viewport.flash(points)
+  confirmEdit(message)
+}
+
+function assignClass(group: number) {
+  const edits = activeEdits
+  if (mode !== 'semantic' || !edits || activeField === undefined || opening || !lassoPointCount) return
+  const selection = viewport.lassoSelection()
+  const changed = edits.move(selection, group)
+  const name = className(edits.instances.get(group)!.label)
+  if (!changed) {
+    notify('The selected points are already ' + name + '.')
+    return
+  }
+  recordEdit(activeField, 'assign', selection, { label: edits.instances.get(group)!.label })
+  finishEdit(edits, selection, counts.format(changed) + ' points → ' + name)
 }
 
 async function applyTreeEdit(operation: 'split' | 'unassign') {
   const dataset = cloud
   const field = activeField
   const edits = activeEdits
-  if (!dataset || field === undefined || !edits || treeEditPending) return
+  if (!dataset || field === undefined || !edits || treeEditPending || mode !== 'instances') return
+  if (!activeFieldInfo()?.treeEdits) {
+    warn('New instances and Unassign need an integer LAS Extra Bytes field.')
+    return
+  }
   const selection = viewport.lassoSelection()
   if (!selection.length) return
   setLassoActive(false)
   pickRequest++
   treeEditPending = true
-  editControls()
+  renderUi()
   try {
     // The server picks a free label from the labels it knows, so earlier edits must arrive first.
     if (!await editQueue.flush()) throw Error('Earlier edits are not stored on the server yet. Try again in a moment.')
     const response = await request(cloudUrl(dataset) + '/fields/' + field + '/free-label')
     const labels: FreeLabels = await response.json()
     if (cloud !== dataset || activeEdits !== edits || opening) return
+    treeEditPending = false
     if (operation === 'split') {
       if (labels.next === null) throw Error('This field has no free instance IDs.')
       const split = edits.split(selection, labels.next)
-      if (split.count) recordEdit(field, 'assign', selection, { label: labels.next })
+      if (!split.count) return
+      recordEdit(field, 'assign', selection, { label: labels.next })
       activeGroup = split.group
-      editStatus('Split ' + counts.format(split.count) + ' points into instance ' + labels.next + '.')
+      finishEdit(edits, selection, counts.format(split.count) + ' points → new instance ' + labels.next)
     } else {
       if (labels.unassigned === null) throw Error('This field has no free value for unassigned points.')
       const changed = edits.unassign(selection)
       if (!changed) {
-        editStatus('The selection is already unassigned.')
+        notify('The selection is already unassigned.')
         return
       }
       recordEdit(field, 'assign', selection, 'unassigned')
-      editStatus('Unassigned ' + counts.format(changed) + ' points.')
+      finishEdit(edits, selection, counts.format(changed) + ' points unassigned')
     }
-    editedFields.set(field, edits)
-    clearLasso()
-    refreshEditedField(edits)
   } catch (error) {
-    if (cloud === dataset && activeEdits === edits) editStatus(error instanceof Error ? error.message : 'Could not edit instance assignments.')
+    if (cloud === dataset && activeEdits === edits) warn(error instanceof Error ? error.message : 'Could not edit instance assignments.')
   } finally {
     treeEditPending = false
-    editControls()
+    renderUi()
   }
 }
 
@@ -590,7 +718,7 @@ function buildManifest(): ProjectManifest {
   return manifest
 }
 
-/** Schedules an autosave after a change to edits, review progress, classes, or the editing setup. */
+/** Schedules a session save after a change to review progress, classes, or the editing setup. */
 function sessionChanged() {
   if (cloud && !opening) autosaver.markDirty()
 }
@@ -635,10 +763,8 @@ async function downloadCloud(kind: 'project' | 'laz') {
   const dataset = cloud
   if (!dataset || downloading) return
   const project = kind === 'project'
-  const feedback = project ? status : editStatus
   downloading = kind
-  editControls()
-  feedback(project ? 'Saving project…' : 'Exporting LAZ…')
+  renderUi()
   try {
     if (!await editQueue.flush()) throw Error('Some edits are not stored on the server yet. Try again in a moment.')
     await autosaver.flush()
@@ -650,14 +776,12 @@ async function downloadCloud(kind: 'project' | 'laz') {
     download.href = URL.createObjectURL(file)
     download.click()
     setTimeout(() => URL.revokeObjectURL(download.href), 30_000)
-    if (cloud === dataset) {
-      feedback('Downloaded ' + download.download + '.')
-    }
+    if (cloud === dataset) notify('Downloaded ' + download.download + '.')
   } catch (error) {
-    if (cloud === dataset) feedback(error instanceof Error ? error.message : 'Could not download the file.', true)
+    if (cloud === dataset) warn(error instanceof Error ? error.message : 'Could not download the file.')
   } finally {
     downloading = undefined
-    editControls()
+    renderUi()
   }
 }
 
@@ -674,26 +798,36 @@ async function discardEdits() {
   }
 }
 
-function editStatus(message = '', _error = false) {
-  element('edit-status').textContent = message
-}
-
+/** Waits for a click on the destination instance of the lassoed points. */
 function startMove() {
   const selected = viewport.lassoSelection()
-  if (!activeEdits || !selected.length) return
+  if (!activeEdits || !selected.length || mode !== 'instances') return
   setLassoActive(false)
   pickRequest++
   moveSelection = selected
-  editStatus('Click a destination instance in the view.')
-  editControls()
+  renderUi()
+}
+
+/** Waits for a click on the instance that takes over every point of the selected instance. */
+function startMerge() {
+  const edits = activeEdits
+  if (!edits || !activeGroup || mode !== 'instances') return
+  const points = new Uint32Array(edits.count(activeGroup))
+  let count = 0
+  for (let point = 0; point < edits.groups.length; point++) {
+    if (edits.groups[point] === activeGroup) points[count++] = point
+  }
+  setLassoActive(false)
+  pickRequest++
+  moveSelection = points.subarray(0, count)
+  renderUi()
 }
 
 function cancelMove() {
   if (!moveSelection) return
   moveSelection = undefined
   pickRequest++
-  editStatus()
-  editControls()
+  renderUi()
 }
 
 function refreshEditedField(edits: InstanceEdits) {
@@ -709,13 +843,10 @@ function refreshEditedField(edits: InstanceEdits) {
   if (reviewProgress) updateReviewRows(edits)
   if (mode === 'semantic') renderClasses(edits)
   viewport.setGroups(edits.groups)
-  if (colorsShowClasses()) viewport.setColors(classColors(edits))
-  else if (scalarColors && scalarColors.field === activeField) {
-    viewport.setColors(edits.colors(scalarColors.source))
-  }
+  refreshLabelColors()
   if (activeGroup) showInstance(edits, activeGroup)
   else renderReview()
-  editControls()
+  renderUi()
   sessionChanged()
 }
 
@@ -725,14 +856,15 @@ function changeHistory(direction: 'undo' | 'redo') {
   const changed = edits[direction]()
   if (!changed) return
   if (activeField !== undefined) recordEdit(activeField, direction)
+  toasts.clear('edit')
   pickRequest++
   clearLasso()
   refreshEditedField(edits)
-  editStatus((direction === 'undo' ? 'Undid' : 'Redid') + ' assignment changes for ' + counts.format(changed) + ' points.')
+  notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + counts.format(changed) + ' points')
 }
 
 function showInstance(edits: InstanceEdits, group: number) {
-  const count = reviewRows.find(row => row.group === group)?.pointCount ?? edits.count(group)
+  const count = groupCount(edits, group)
   if (!count) {
     clearSelection()
     return
@@ -740,21 +872,25 @@ function showInstance(edits: InstanceEdits, group: number) {
   const instance = edits.instances.get(group)!
   activeGroup = group
   viewport.highlight(group)
-  element('selected-label').textContent = mode === 'semantic' ? className(instance.label) : 'Instance ' + instance.label
-  element('selected-count').textContent = counts.format(count) + ' points'
+  selectionInfo.textContent = (mode === 'semantic' ? className(instance.label) : 'Instance ' + instance.label)
+    + ' · ' + counts.format(count) + ' points'
+  if (mode === 'semantic') {
+    for (const button of classList.querySelectorAll<HTMLButtonElement>('button[data-group]')) {
+      button.setAttribute('aria-current', String(Number(button.dataset.group) === group))
+    }
+  }
   if (reviewProgress) {
     if (reviewProgress.current !== instance.label) sessionChanged()
     reviewProgress.current = instance.label
     renderReview()
   }
-  editControls()
+  renderUi()
 }
 
 function setLassoActive(active: boolean) {
   if (active === lassoActive) return
   lassoActive = active
   finishLassoButton.hidden = !active
-  pivotCrosshair.hidden = !cloud || opening || active
   if (active) {
     cancelMove()
     pickRequest++
@@ -762,12 +898,12 @@ function setLassoActive(active: boolean) {
   lassoButton.setAttribute('aria-pressed', String(active))
   lasso.setActive(active)
   viewport.setLassoActive(active)
+  renderUi()
 }
 
 function showLassoCount(count: number) {
   lassoPointCount = count
-  element('lasso-count').textContent = count > 0 ? counts.format(count) + ' points selected' : 'No points selected'
-  editControls()
+  renderUi()
 }
 
 function clearLasso() {
@@ -777,15 +913,17 @@ function clearLasso() {
   showLassoCount(viewport.previewLasso([], false))
 }
 
-function clearSelection(label = mode === 'semantic' ? 'No class selected' : 'No instance selected') {
+function clearSelection(label = '') {
   activeGroup = 0
   lassoTree.checked = false
-  lassoTree.disabled = true
   clearLasso()
   viewport.highlight(0)
-  element('selected-label').textContent = label
-  element('selected-count').textContent = ''
+  selectionInfo.textContent = label
+  for (const button of classList.querySelectorAll<HTMLButtonElement>('button[aria-current="true"]')) {
+    button.setAttribute('aria-current', 'false')
+  }
   if (reviewProgress) renderReview()
+  renderUi()
 }
 
 function openFile(file: File) {
@@ -830,15 +968,22 @@ async function refreshPlots(): Promise<PlotList> {
   return list
 }
 
+function fillColorOptions(dataset: Cloud) {
+  color.replaceChildren(new Option('Labels of the edited field', 'labels'), new Option('Solid grey', 'grey'))
+  if (dataset.hasRgb) color.add(new Option('RGB', 'rgb'))
+  for (const field of dataset.fields) color.add(new Option(field.name, String(field.id)))
+}
+
 async function loadCloud(message: string, getDataset: () => Promise<Cloud | undefined>, note?: string, noteIsError = true) {
   if (opening) return
   const start = performance.now()
   let loaded = false
   opening = true
+  closeMenu()
   cancelMove()
   setLassoActive(false)
   pickRequest++
-  controls()
+  renderUi()
   status(message)
   try {
     // Store the last changes to the current plot before opening another one.
@@ -866,10 +1011,12 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     ])
     colorRequest++
     groupRequest++
+    viewport.showLabels(false)
     viewport.setCloud(new Float32Array(positions), dataset.bounds, colors && new Uint8Array(colors))
     cloud = dataset
     autosaver.reset()
     editQueue.reset(url + '/edits', dataset.editSeq)
+    toasts.clear()
     try {
       localStorage.setItem(LAST_PLOT, dataset.id)
     } catch {
@@ -890,74 +1037,84 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     }
     for (const [name, classes] of Object.entries(session?.classes ?? {})) if (classes) classLists.set(name, classes)
     resetReview()
-    scalarColors = intensity && colors
-      ? { field: intensity.id, source: new Uint8Array(colors), categorical: false } : undefined
-    editStatus()
-    color.replaceChildren(new Option('Solid grey', 'grey'))
-    if (dataset.hasRgb) color.add(new Option('RGB', 'rgb'))
-    for (const field of dataset.fields) {
-      color.add(new Option(field.name, String(field.id)))
-    }
+    fillColorOptions(dataset)
+    baseColors = loadedColors = intensity ? String(intensity.id) : dataset.hasRgb ? 'rgb' : 'grey'
+    color.value = baseColors
+    scale.value = 'gradient'
+    scale.hidden = true
+    preferLabels = true
     const savedField = dataset.fields.find(field => field.id === session?.selectedInstanceField)
     const preferredMode = session?.mode
       ?? (session ? savedField && isClassField(savedField) ? 'semantic' : 'instances'
         : dataset.fields.some(isClassField) ? 'semantic' : 'instances')
     modeFields.clear()
     classCatalog = []
-    classTarget = 0
     classList.replaceChildren()
     configureMode(preferredMode, session ? savedField ? String(savedField.id) : '' : undefined)
-    color.value = intensity ? String(intensity.id) : dataset.hasRgb ? 'rgb' : 'grey'
-    scale.value = 'gradient'
-    element('scale-control').hidden = !intensity
-    element('dataset').textContent = dataset.name
     element('point-count').textContent = counts.format(dataset.pointCount) + ' points'
     element('empty').hidden = true
     clearSelection()
     status(note ?? (dataset.resumed ? 'Opened your earlier work on ' + dataset.name
-      + '. Use Discard all edits to start from the original file.' : ''), !!note && noteIsError)
+      + '. Use ⋯ → Discard all edits to start from the original file.' : ''), !!note && noteIsError)
     loaded = true
     requestAnimationFrame(() => performance.measure('cloud-open-to-first-view', { start, end: performance.now() }))
   } catch (error) {
     report(error)
   } finally {
     opening = false
-    controls()
+    renderUi()
   }
   if (loaded) void refreshPlots().catch(report)
   if (loaded && instanceField.value) await updateInstanceField(true)
+}
+
+/** Switches C between the label colors and the other coloring last chosen. */
+function toggleColors() {
+  const labels = color.value !== 'labels' && !color.querySelector<HTMLOptionElement>('option[value="labels"]')?.disabled
+  color.value = labels ? 'labels' : baseColors
+  preferLabels = labels
+  const field = cloud?.fields.find(field => String(field.id) === color.value)
+  if (field) scale.value = field.categorical ? 'categories' : 'gradient'
+  void updateColors()
 }
 
 async function updateColors() {
   const dataset = cloud
   if (!dataset || opening) return
   const serial = ++colorRequest
-  const mode = color.value
-  if (mode === 'grey') {
-    scalarColors = undefined
-    viewport.setColors()
+  const choice = color.value
+  const field = dataset.fields.find(field => String(field.id) === choice)
+  scale.hidden = !field
+  const categorical = !!field && scale.value === 'categories'
+  // The edited field in categories is what the label colors show, and they follow edits right away.
+  if (choice === 'labels' || showsLabels()) {
+    viewport.showLabels(showsLabels())
     status()
     return
   }
-  if (colorsShowClasses() && activeEdits) {
-    const source = classColors(activeEdits)
-    scalarColors = { field: activeField!, source, categorical: true }
-    viewport.setColors(source)
+  viewport.showLabels(false)
+  baseColors = choice
+  const key = choice + (field ? ':' + scale.value : '')
+  if (key === loadedColors) {
+    status()
+    return
+  }
+  if (choice === 'grey') {
+    loadedColors = key
+    viewport.setColors()
     status()
     return
   }
   status('Loading colors…')
   try {
+    // Categorical colors come from the server's labels, which must include the latest edits.
+    if (categorical) await editQueue.flush()
     const url = cloudUrl(dataset)
-    const endpoint = mode === 'rgb'
-      ? url + '/rgb'
-      : url + '/fields/' + mode + '/colors?categorical=' + (scale.value === 'categories')
+    const endpoint = choice === 'rgb' ? url + '/rgb' : url + '/fields/' + choice + '/colors?categorical=' + categorical
     const bytes = await buffer(endpoint, dataset.pointCount * 3)
     if (serial !== colorRequest) return
-    const source = new Uint8Array(bytes)
-    scalarColors = mode === 'rgb' ? undefined : { field: Number(mode), source, categorical: scale.value === 'categories' }
-    const edits = scalarColors && editedFields.get(scalarColors.field)
-    viewport.setColors(edits ? edits.colors(source) : source)
+    loadedColors = key
+    viewport.setColors(new Uint8Array(bytes))
     if (!opening) status()
   } catch (error) {
     if (serial === colorRequest && !opening) report(error)
@@ -972,14 +1129,19 @@ async function updateInstanceField(keepStatus = false) {
   pickRequest++
   activeField = undefined
   activeEdits = undefined
+  viewport.showLabels(false)
   resetReview()
   classCatalog = []
-  classTarget = 0
   classList.replaceChildren()
+  const labelsOption = color.querySelector<HTMLOptionElement>('option[value="labels"]')
+  if (labelsOption) labelsOption.disabled = true
   const field = instanceField.value
   clearSelection()
-  editStatus()
   if (!field) {
+    if (color.value === 'labels') {
+      color.value = baseColors
+      void updateColors()
+    }
     status()
     return
   }
@@ -1004,9 +1166,12 @@ async function updateInstanceField(keepStatus = false) {
       classCatalog = table.labels.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }))
       resolveActiveClasses()
       renderClasses(edits)
-      if (colorsShowClasses()) void updateColors()
     }
-    editControls()
+    if (labelsOption) labelsOption.disabled = false
+    if (preferLabels) color.value = 'labels'
+    refreshLabelColors()
+    await updateColors()
+    renderUi()
     if (!opening) status(note, noteIsError)
     const progress = reviewByField.get(activeField)
     if (!semantic && progress) {
@@ -1032,8 +1197,8 @@ async function selectPoint(x: number, y: number) {
     if (serial !== pickRequest) return
     const group = point === undefined ? 0 : edits.groups[point]
     if (point === undefined || !group) {
-      if (moveSelection) editStatus('Click a point that belongs to a destination instance.')
-      else clearSelection(point === undefined ? undefined : 'This point is unassigned')
+      if (moveSelection) notify('Click a point that belongs to an instance.')
+      else clearSelection(point === undefined ? '' : 'This point has no ' + (mode === 'semantic' ? 'class' : 'instance') + '.')
       return
     }
     if (!edits.instances.has(group)) throw Error('This point has a label the viewer does not know. Reload the plot.')
@@ -1041,15 +1206,13 @@ async function selectPoint(x: number, y: number) {
       const selection = moveSelection
       const changed = edits.move(selection, group)
       if (!changed) {
-        editStatus('The selection already belongs to this instance. Choose another instance.')
+        notify('These points already belong to instance ' + edits.instances.get(group)!.label + '. Click another instance.')
         return
       }
       recordEdit(field, 'assign', selection, { label: edits.instances.get(group)!.label })
-      editedFields.set(field, edits)
-      clearLasso()
+      moveSelection = undefined
       activeGroup = group
-      refreshEditedField(edits)
-      editStatus('Moved ' + counts.format(changed) + ' points to instance ' + edits.instances.get(group)!.label + '.')
+      finishEdit(edits, selection, counts.format(changed) + ' points → ' + groupName(edits, group))
       return
     }
     if (activeGroup !== group) clearLasso()
@@ -1060,7 +1223,6 @@ async function selectPoint(x: number, y: number) {
   }
 }
 
-
 function classForKey(key: string) {
   if (mode !== 'semantic' || !activeEdits) return
   for (const { group, label } of classCatalog) {
@@ -1068,36 +1230,56 @@ function classForKey(key: string) {
   }
 }
 
+/** Escape steps back one level: menu, pending move, lasso tool, selection, selected instance. */
+function stepBack() {
+  if (!menu.hidden) closeMenu()
+  else if (moveSelection) cancelMove()
+  else if (lassoActive) setLassoActive(false)
+  else if (lassoPointCount > 0 || lassoHasOutline) clearLasso()
+  else if (activeGroup) clearSelection()
+}
+
 function registerCommands() {
+  const editing = () => !!activeEdits && !opening && !treeEditPending
+  const instances = () => editing() && mode === 'instances'
   commands.register(
     {
-      id: 'cancel',
+      id: 'back',
       keys: ['Escape'],
-      enabled: () => lassoActive || !!moveSelection,
-      run: () => moveSelection ? cancelMove() : setLassoActive(false),
+      enabled: () => !menu.hidden || !!moveSelection || lassoActive || lassoPointCount > 0 || lassoHasOutline || !!activeGroup,
+      run: stepBack,
     },
-    {
-      id: 'mark-reviewed',
-      keys: ['Space'],
-      enabled: () => !lassoActive && !markReviewedButton.disabled,
-      run: markReviewed,
-    },
+    { id: 'mark-reviewed', keys: ['Space'], enabled: () => !lassoActive && !markReviewedButton.disabled, run: markReviewed },
+    { id: 'review-previous', keys: ['ArrowLeft'], enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
+    { id: 'review-next', keys: ['ArrowRight'], enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
     { id: 'undo', keys: ['Mod+z'], enabled: () => !undoButton.disabled, run: () => changeHistory('undo') },
     { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], enabled: () => !redoButton.disabled, run: () => changeHistory('redo') },
-    { id: 'lasso', keys: ['x'], enabled: () => !lassoButton.disabled, run: () => lassoButton.click() },
-    { id: 'clear-selection', keys: ['c'], enabled: () => !clearLassoButton.disabled, run: clearLasso },
+    { id: 'lasso', keys: ['x'], enabled: () => !lassoButton.disabled, run: () => setLassoActive(!lassoActive) },
     { id: 'active-only', keys: ['a'], enabled: () => !lassoTree.disabled, run: () => lassoTree.click() },
+    { id: 'colors', keys: ['c'], enabled: () => !!cloud && !opening, run: toggleColors },
+    {
+      id: 'move',
+      keys: ['m'],
+      enabled: () => instances() && (!!moveSelection || lassoPointCount > 0 || !!activeGroup),
+      run: () => moveSelection ? cancelMove() : lassoPointCount > 0 ? startMove() : startMerge(),
+    },
+    { id: 'split', keys: ['n'], enabled: () => instances() && lassoPointCount > 0 && !moveSelection, run: () => void applyTreeEdit('split') },
+    {
+      id: 'unassign',
+      keys: ['Delete', 'Backspace'],
+      enabled: () => instances() && lassoPointCount > 0 && !moveSelection,
+      run: () => void applyTreeEdit('unassign'),
+    },
     ...['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map(key => ({
       id: 'class-' + key,
       keys: [key],
-      enabled: () => !opening && classForKey(key) !== undefined,
-      run: () => selectClassTarget(classForKey(key)!),
+      enabled: () => editing() && classForKey(key) !== undefined,
+      run: () => chooseClass(classForKey(key)!),
     })),
   )
-  const hint = (button: HTMLButtonElement, id: string) => {
-    button.title = button.textContent!.trim() + ' (' + commands.keys(id).map(key => formatChord(key)).join(' or ') + ')'
+  const withShortcut = (button: HTMLButtonElement, id: string, label: string) => {
+    button.title = label + ' (' + commands.keys(id).map(key => formatChord(key)).join(' or ') + ')'
   }
-  hint(undoButton, 'undo')
-  hint(redoButton, 'redo')
-  hint(markReviewedButton, 'mark-reviewed')
+  withShortcut(undoButton, 'undo', 'Undo')
+  withShortcut(redoButton, 'redo', 'Redo')
 }

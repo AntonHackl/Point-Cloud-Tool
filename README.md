@@ -12,7 +12,7 @@ npm.cmd run build --prefix web
 cargo run --release
 ```
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in a browser with WebGL 2. Use **Open file** to import LAS/LAZ or a `.pctproject`, or pick an earlier plot from the list next to it. Use **Color by** to inspect a scalar field and **Instance field** to select groups by label. Drag to orbit, right-drag to pan, and scroll to zoom.
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in a browser with WebGL 2. Pick a plot from the list at the top left, or choose **⋯ → Open file…** to import LAS/LAZ or a `.pctproject`. Drag to orbit, right-drag to pan, and scroll to zoom. The line at the bottom of the view shows what the mouse and keys do at the moment.
 
 After building, you can also double-click target/release/point-cloud-tool.exe in Explorer. Keep its terminal open while using the viewer.
 
@@ -20,25 +20,38 @@ After building, you can also double-click target/release/point-cloud-tool.exe in
 
 The viewer draws in the browser, so the browser's GPU sets the speed, not the server's. Add `?debug` to the URL, such as `http://127.0.0.1:3000/?debug`, to show the GPU in use and the frame rate while the view moves. The viewer asks for the faster GPU, but on laptops with two GPUs browsers often keep using the integrated one. To use the dedicated GPU on Windows, open **Settings → System → Display → Graphics**, add the browser, choose **Options**, select **High performance**, and restart the browser. In Chrome and Edge, `chrome://gpu` and `edge://gpu` show the GPU as well. When the browser draws without hardware acceleration, the viewer shows a warning: turn on **Use graphics acceleration when available** in the browser's system settings.
 
-The server keeps each plot in a workspace on the server, in `%LOCALAPPDATA%\point-cloud-tool\plots` (set `POINT_CLOUD_DATA_DIR` to use another folder). A workspace holds the original file, the editing session, and a log of every edit. Edits are stored on the server as you make them, so a refresh, a closed tab, or a server restart loses nothing. Importing the same file again opens its workspace with your earlier work; use **Discard all edits…** to return to the original labels. The top bar shows whether all changes are saved, and the browser asks before leaving the page while one is still on its way. See [docs/api.md](docs/api.md) for the API.
+The server keeps each plot in a workspace on the server, in `%LOCALAPPDATA%\point-cloud-tool\plots` (set `POINT_CLOUD_DATA_DIR` to use another folder). A workspace holds the original file, the editing session, and a log of every edit. Edits are stored on the server as you make them, so a refresh, a closed tab, or a server restart loses nothing. Importing the same file again opens its workspace with your earlier work; use **⋯ → Discard all edits…** to return to the original labels. The top bar shows whether all changes are saved, and the browser asks before leaving the page while one is still on its way. See [docs/api.md](docs/api.md) for the API.
 
-On startup, the server imports `Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz` from your Windows user profile as the default plot if the file exists. This is the working copy of `plot_22_annotated.laz`. Set `POINT_CLOUD_DEFAULT_FILE` before starting the server to use a different LAS/LAZ or project file. The viewer opens the plot you used last in this browser, or the default plot, and starts with **Color by** set to intensity and **Color scale** set to **Gradient**.
+On startup, the server imports `Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz` from your Windows user profile as the default plot if the file exists. This is the working copy of `plot_22_annotated.laz`. Set `POINT_CLOUD_DEFAULT_FILE` before starting the server to use a different LAS/LAZ or project file. The viewer opens the plot you used last in this browser, or the default plot.
 
-Turn on **Lasso** and left-click to place at least three vertices. The shaded area follows the cursor as you draw. Right-click or use **Finish** to select the points through the depth of the view. To limit the selection, click a point and enable **Active class only** or **Active instance only** in the corresponding mode. Turn off Lasso after finishing to orbit with the selection still visible, or use **Clear** to remove it.
+### Editing
 
-Press **X** to toggle Lasso, **C** to clear the selection, or **A** to restrict the selection to the active class or instance. The crosshair in navigation mode marks where the viewer looks for the orbit pivot. When both mouse buttons are held, the most recently pressed button controls navigation.
+The tabs at the top switch between **Semantic** mode (class fields such as `classification`) and **Instances** mode (instance fields such as `instance_id`); the list next to them picks the field. Points are colored by the labels of that field, so every edit shows right away. **Colors** at the top right of the view picks another coloring, such as intensity or RGB, and **C** switches between it and the labels.
 
-The viewer opens recognized class fields in **Semantic** mode, using `classification` first when present. Choose a destination class from the list, finish a lasso, and click **Assign class**. Switch to **Instances** to edit an instance field such as `instance_id`. With a finished lasso selection, choose **Move to instance**, then click an existing destination instance in the view. **Undo** and **Redo** apply to the current edit field. You can also press **Ctrl+Z** and **Ctrl+Y** or **Ctrl+Shift+Z** (use **Command** in place of **Ctrl** on macOS).
+Press **X** or choose **Lasso**, left-click at least three corners, and right-click or choose **Finish** to select the points inside, through the depth of the view. Click a point first and turn on **Selected class only** or **Selected instance only** (**A**) to limit the lasso to that class or instance. The crosshair marks where the view looks for the orbit pivot. When both mouse buttons are held, the most recently pressed button controls navigation. **Esc** steps back: it cancels a move, leaves the lasso, clears the selection, and then the selected class or instance.
 
-Choose **Edit classes…** in Semantic mode to name the classes of the current field, pick their colors, and give them number keys. Press a class key to choose that class as the destination. The viewer suggests standard LAS names for `classification` and keys 1–9 and 0 in label order until you save a list. Class lists belong to the field name, are stored in the project file, and can be exported as JSON and imported into other projects or plots. When **Color by** shows the edited class field with **Categories**, the view uses the class colors and updates right after each edit.
+A bar with the fixes for the selection appears at the bottom of the view:
 
-If one instance contains two objects, select it, enable **Active instance only**, and lasso the points of the second object. Choose **Split into new instance** to give those points their own ID. Use **Unassign** for points that belong to no instance. Both actions support undo, redo, and LAZ export for integer LAS Extra Bytes instance fields.
+| Mode | With a lasso selection | Keys |
+|---|---|---|
+| Semantic | Assign one of the classes | the class's number key, or click the class in the bar or in the list |
+| Instances | **Move to…**, then click the destination instance | **M** |
+| Instances | **New instance** for the selected points | **N** |
+| Instances | **Unassign** the selected points | **Delete** or **Backspace** |
 
-Choose **Save Project** to download a `.pctproject` containing the edited point cloud, editing mode, selected edit field, instance review progress, and class lists. The project is a ZIP with a complete `cloud.laz` stored without additional compression and a versioned `project.json`. Use it to move work to another server or share it. Undo and redo in the viewer cover the edits since the plot was opened.
+In Instances mode, click an instance without a lasso and choose **Merge into…** (**M**) to move all its points to the instance you click next. New instance and Unassign need an integer LAS Extra Bytes field. After each edit, the changed points flash and a message offers **Undo**. The undo and redo buttons in the top bar, **Ctrl+Z**, and **Ctrl+Y** or **Ctrl+Shift+Z** work too (use **Command** in place of **Ctrl** on macOS).
 
-Choose **Export LAZ** to download a regular `*_edited.laz` with the current assignments. The viewer writes each download to a new file. Waveform and COPC point edits are currently outside the export format support.
+Choose **Edit classes…** in Semantic mode to name the classes of the current field, pick their colors, and give them number keys. Without a selection, a class key or a click on a class shows that class in the view. The viewer suggests standard LAS names for `classification` and keys 1–9 and 0 in label order until you save a list. Class lists belong to the field name, are stored in the project file, and can be exported as JSON and imported into other projects or plots.
 
-In Instances mode, choose **Start review** to open the queue for the selected instance field. Click a row to frame the instance. **Previous** and **Next** browse the queue, and **Mark reviewed → Next** advances to the next unfinished instance. Press **Space** to do the same, unless a text field or a button you reached with Tab has focus. Edits and history actions return affected instances to the unfinished queue. Review progress is saved on the server and stored in projects. Earlier LAZ exports with embedded review progress can still be opened.
+### Files
+
+Choose **⋯ → Save project** to download a `.pctproject` containing the edited point cloud, editing mode, selected edit field, instance review progress, and class lists. The project is a ZIP with a complete `cloud.laz` stored without additional compression and a versioned `project.json`. Use it to move work to another server or share it. Undo and redo in the viewer cover the edits since the plot was opened.
+
+Choose **⋯ → Export LAZ** to download a regular `*_edited.laz` with the current assignments. The viewer writes each download to a new file. Waveform and COPC point edits are currently outside the export format support.
+
+### Review
+
+In Instances mode, choose **Start review** to open the queue for the selected instance field. Click a row to frame the instance. **Back** and **Skip** (**←** and **→**) browse the queue, and **Done → next** (**Space**) marks the instance reviewed and moves to the next unfinished one. Space works unless a text field or a button you reached with Tab has focus. The top bar shows how many instances are reviewed. Edits and history actions return affected instances to the unfinished queue. Review progress is saved on the server and stored in projects. Earlier LAZ exports with embedded review progress can still be opened.
 
 The server binds to loopback and keeps one plot in memory; opening another plot replaces it. Points retain their original LAS record index. The viewer centers coordinates for rendering. Instance labels remain exact, including 64-bit integers, and points with a declared missing label cannot be selected as an instance.
 

@@ -8,22 +8,96 @@
 </head>
 <body>
   <header class="topbar">
-    <h1>Point Cloud Tool</h1>
-    <div class="file-actions">
+    <div class="plot">
+      <select id="plot-picker" class="plot-picker" aria-label="Plot" disabled></select>
+      <span id="point-count" class="muted"></span>
+    </div>
+    <div class="mode">
+      <div class="mode-tabs" role="tablist" aria-label="Editing mode">
+        <button id="tab-semantic" type="button" role="tab" aria-selected="true" disabled>Semantic</button>
+        <button id="tab-instances" type="button" role="tab" aria-selected="false" disabled>Instances</button>
+      </div>
+      <select id="instance-field" aria-label="Field to edit" disabled></select>
+    </div>
+    <div class="top-status">
+      <span id="review-progress" class="review-progress" hidden>
+        <span id="review-progress-text"></span>
+        <span class="progress-bar" aria-hidden="true"><span id="review-progress-bar"></span></span>
+      </span>
+      <button id="undo-move" class="icon-button" type="button" aria-label="Undo" aria-keyshortcuts="Control+Z Meta+Z" disabled>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M5 3 2 6l3 3"/><path d="M2.5 6H10a4 4 0 0 1 0 8H7"/></svg>
+      </button>
+      <button id="redo-move" class="icon-button" type="button" aria-label="Redo" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled>
+        <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3l3 3-3 3"/><path d="M13.5 6H6a4 4 0 0 0 0 8h3"/></svg>
+      </button>
       <span id="save-state" class="save-state" role="status" aria-live="polite"></span>
-      <select id="plot-picker" class="plot-picker" aria-label="Open a plot" disabled></select>
-      <button id="open" type="button" class="primary">Open file</button>
-      <button id="save-project" type="button" disabled>Save Project</button>
+      <div class="menu">
+        <button id="menu-button" class="icon-button" type="button" aria-label="File" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">⋯</button>
+        <div id="menu" class="menu-list" role="menu" hidden>
+          <button id="open" type="button" role="menuitem">Open file…</button>
+          <button id="save-project" type="button" role="menuitem" disabled>Save project</button>
+          <button id="export-laz" type="button" role="menuitem" disabled>Export LAZ</button>
+          <hr>
+          <button id="discard-edits" type="button" role="menuitem" disabled>Discard all edits…</button>
+        </div>
+      </div>
     </div>
     <input id="file" type="file" accept=".las,.laz,.pctproject" hidden>
   </header>
   <main class="workspace">
+    <aside class="panel" aria-label="Editing panel">
+      <p id="selection" class="selection" aria-live="polite"></p>
+      <section id="semantic-classes" class="panel-section">
+        <div class="panel-head"><h2>Classes</h2><span class="muted">number keys assign</span></div>
+        <ul id="class-list" class="list" aria-label="Classes"></ul>
+        <button id="edit-classes" type="button">Edit classes…</button>
+      </section>
+      <section id="instance-review" class="panel-section" hidden>
+        <div class="panel-head"><h2>Review</h2><span id="review-status" class="muted" role="status"></span></div>
+        <button id="start-review" type="button" disabled>Start review</button>
+        <div id="review-queue" hidden>
+          <div class="review-card">
+            <p id="review-current" class="review-current"></p>
+            <button id="review-done" class="primary" type="button" aria-keyshortcuts="Space">Done → next <kbd aria-hidden="true">Space</kbd></button>
+            <div class="review-actions">
+              <button id="review-previous" type="button" aria-keyshortcuts="ArrowLeft">◀ Back <kbd aria-hidden="true">←</kbd></button>
+              <button id="review-next" type="button" aria-keyshortcuts="ArrowRight">Skip <kbd aria-hidden="true">→</kbd></button>
+            </div>
+          </div>
+          <ol id="review-trees" class="list" aria-label="Instances to review"></ol>
+        </div>
+      </section>
+    </aside>
     <section id="viewport" aria-label="3D point cloud" tabindex="0">
       <div id="empty" class="empty">
         <p>Open a project or a LAS/LAZ file.</p>
       </div>
       <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
-      <p id="gpu-warning" class="gpu-warning" role="alert" hidden></p>
+      <div class="tools">
+        <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
+        <button id="finish-lasso" type="button" hidden disabled>Finish</button>
+        <label class="tool-toggle"><input id="lasso-tree" type="checkbox" aria-keyshortcuts="A" disabled> <span id="lasso-scope">Selected class only</span> <kbd aria-hidden="true">A</kbd></label>
+      </div>
+      <div class="view-tools">
+        <label class="color-control" title="Press C to switch between labels and the other coloring">
+          <span>Colors <kbd aria-hidden="true">C</kbd></span>
+          <select id="color" disabled></select>
+        </label>
+        <select id="scale" aria-label="Color scale" hidden>
+          <option value="gradient">Gradient</option>
+          <option value="categories">Categories</option>
+        </select>
+        <button id="reset" type="button" disabled>Reset view</button>
+      </div>
+      <div class="notices">
+        <p id="gpu-warning" class="gpu-warning" role="alert" hidden></p>
+        <div id="status" class="status" role="status"></div>
+      </div>
+      <div class="bottom">
+        <div id="toasts" class="toasts" aria-live="polite"></div>
+        <div id="action-bar" class="action-bar" role="toolbar" aria-label="Edit the selection" hidden></div>
+      </div>
+      <p id="hint" class="hint"></p>
       <div id="frame-rate" class="frame-rate" hidden>
         <p id="gpu-name" class="gpu-name"></p>
         <p id="frame-rate-label"></p>
@@ -35,89 +109,7 @@
           <span>0</span>
         </div>
       </div>
-      <button id="reset" class="reset" type="button" disabled>Reset view</button>
-      <div id="status" class="status" role="status"></div>
     </section>
-    <aside aria-label="Plot controls">
-      <section>
-        <h2>Point cloud</h2>
-        <p id="dataset" class="dataset">No file open</p>
-        <p id="point-count" class="muted"></p>
-      </section>
-      <section>
-        <h2>Display</h2>
-        <label for="color">Color by</label>
-        <select id="color" disabled></select>
-        <div id="scale-control" hidden>
-          <label for="scale">Color scale</label>
-          <select id="scale">
-            <option value="gradient">Gradient</option>
-            <option value="categories">Categories</option>
-          </select>
-        </div>
-      </section>
-      <section>
-        <h2>Segmentation</h2>
-        <label for="edit-mode">Editing mode</label>
-        <select id="edit-mode" disabled>
-          <option value="semantic">Semantic</option>
-          <option value="instances">Instances</option>
-        </select>
-        <label id="edit-field-label" for="instance-field">Edit field</label>
-        <select id="instance-field" disabled></select>
-        <div class="selection" aria-live="polite">
-          <p id="selected-label">No class selected</p>
-          <p id="selected-count" class="muted"></p>
-        </div>
-        <div id="semantic-classes" hidden>
-          <h3>Destination class</h3>
-          <ul id="class-list" class="review-trees" aria-label="Destination classes"></ul>
-          <button id="edit-classes" type="button">Edit classes…</button>
-        </div>
-      </section>
-      <section>
-        <h2>Point selection</h2>
-        <div class="lasso-actions">
-          <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
-          <button id="clear-lasso" type="button" aria-keyshortcuts="C" disabled>Clear <kbd aria-hidden="true">C</kbd></button>
-        </div>
-        <label class="lasso-filter"><input id="lasso-tree" type="checkbox" aria-keyshortcuts="A" disabled> <span id="lasso-scope">Active class only</span> <kbd aria-hidden="true">A</kbd></label>
-        <p class="muted">Left-click vertices. Right-click to finish and select through depth.</p>
-        <button id="finish-lasso" type="button" hidden disabled>Finish</button>
-        <p id="lasso-count" class="lasso-count" aria-live="polite">No points selected</p>
-      </section>
-      <section id="instance-review" hidden>
-        <h2>Instance review</h2>
-        <button id="start-review" type="button" disabled>Start review</button>
-        <p id="review-status" class="muted" role="status"></p>
-        <div id="review-queue" hidden>
-          <ol id="review-trees" class="review-trees" aria-label="Instances to review"></ol>
-          <div class="review-actions">
-            <button id="review-previous" type="button">Previous</button>
-            <button id="review-next" type="button">Next</button>
-          </div>
-          <button id="review-done" type="button" aria-keyshortcuts="Space">Mark reviewed → Next</button>
-        </div>
-      </section>
-      <section>
-        <h2>Point edits</h2>
-        <button id="assign-class" type="button" disabled>Assign class</button>
-        <div id="instance-actions" class="tree-edit-actions" hidden>
-          <button id="move-points" type="button" disabled>Move to instance</button>
-          <button id="split-tree" type="button" disabled>Split into new instance</button>
-          <button id="unassign-points" type="button" disabled>Unassign</button>
-        </div>
-        <div class="edit-history">
-          <button id="undo-move" type="button" aria-keyshortcuts="Control+Z Meta+Z" disabled>Undo</button>
-          <button id="redo-move" type="button" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled>Redo</button>
-        </div>
-        <div class="file-edits">
-          <button id="export-laz" type="button" disabled>Export LAZ</button>
-          <button id="discard-edits" type="button" disabled>Discard all edits…</button>
-        </div>
-        <p id="edit-status" class="muted" role="status"></p>
-      </section>
-    </aside>
   </main>
   <script type="module" src="/src/main.ts"></script>
 </body>

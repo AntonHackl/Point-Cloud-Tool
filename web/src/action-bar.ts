@@ -1,0 +1,102 @@
+import { hexColor, type Rgb } from './class-schema'
+
+export type ActionClass = { group: number; name: string; color: Rgb; key?: string }
+
+/** What the bar offers, derived from the current selection. */
+export type ActionBarModel =
+  | { kind: 'hidden' }
+  /** Points are lassoed in Semantic mode. */
+  | { kind: 'classes'; count: number; classes: ActionClass[] }
+  /** Points are lassoed in Instances mode. `labels` is false for fields that can't create or clear labels. */
+  | { kind: 'instances'; count: number; labels: boolean }
+  /** An instance is selected in the view, without a lasso. */
+  | { kind: 'instance'; label: string; count: number }
+  /** A move waits for its destination. */
+  | { kind: 'move'; count: number }
+
+export type Action = 'assign' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge'
+
+const counts = new Intl.NumberFormat()
+
+function key(value: string) {
+  const element = document.createElement('kbd')
+  element.textContent = value
+  element.setAttribute('aria-hidden', 'true')
+  return element
+}
+
+function button(label: string, action: Action, shortcut?: string, extra: Partial<HTMLButtonElement> = {}) {
+  const element = document.createElement('button')
+  element.type = 'button'
+  element.dataset.action = action
+  element.append(label)
+  if (shortcut) {
+    element.append(key(shortcut))
+    element.setAttribute('aria-keyshortcuts', shortcut === 'Del' ? 'Delete' : shortcut)
+  }
+  Object.assign(element, extra)
+  return element
+}
+
+function count(text: string) {
+  const element = document.createElement('span')
+  element.className = 'action-count'
+  element.textContent = text
+  return element
+}
+
+/**
+ * Renders the floating bar with the fixes that apply to the selection. Buttons
+ * carry `data-action` (and `data-group` for classes); the caller handles clicks.
+ */
+export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
+  bar.hidden = model.kind === 'hidden'
+  const items: Node[] = []
+  const separator = () => Object.assign(document.createElement('span'), { className: 'action-separator' })
+  switch (model.kind) {
+    case 'hidden':
+      break
+    case 'classes': {
+      items.push(count(counts.format(model.count) + ' selected'), separator())
+      const label = document.createElement('span')
+      label.className = 'action-label'
+      label.textContent = 'Assign'
+      items.push(label)
+      for (const entry of model.classes) {
+        const element = button('', 'assign', undefined, { title: entry.name + (entry.key ? ' (' + entry.key + ')' : '') })
+        element.dataset.group = String(entry.group)
+        element.className = 'action-class'
+        const swatch = document.createElement('span')
+        swatch.className = 'class-swatch'
+        swatch.style.backgroundColor = hexColor(entry.color)
+        element.replaceChildren(...(entry.key ? [key(entry.key)] : []), swatch, entry.name)
+        if (entry.key) element.setAttribute('aria-keyshortcuts', entry.key)
+        items.push(element)
+      }
+      items.push(separator(), button('Clear', 'clear', 'Esc'))
+      break
+    }
+    case 'instances':
+      items.push(
+        count(counts.format(model.count) + ' selected'), separator(),
+        button('Move to…', 'move', 'M'),
+        button('New instance', 'split', 'N', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
+        button('Unassign', 'unassign', 'Del', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
+        separator(), button('Clear', 'clear', 'Esc'),
+      )
+      break
+    case 'instance':
+      items.push(
+        count('Instance ' + model.label + ' · ' + counts.format(model.count) + ' points'), separator(),
+        button('Merge into…', 'merge', 'M', { title: 'Move all points of this instance to another instance' }),
+      )
+      break
+    case 'move':
+      items.push(
+        count('Click the instance that gets the ' + counts.format(model.count) + ' points'), separator(),
+        button('Cancel', 'cancel-move', 'Esc'),
+      )
+      break
+  }
+  bar.replaceChildren(...items)
+}

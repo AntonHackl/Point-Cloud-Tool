@@ -94,17 +94,4 @@ export class InstanceEdits {
     this.undoStack.push(move)
     return move.count
   }
-
-  /** Updates per-point colors loaded at the start of the session for the points changed since. */
-  colors(source: Uint8Array) {
-    if (!this.original || !this.canUndo) return source
-    const colors = source.slice()
-    for (let point = 0; point < this.groups.length; point++) {
-      const group = this.groups[point]
-      if (group === this.original[point]) continue
-      const color = group === 0 ? [133, 144, 153] : this.instances.get(group)?.color
-      if (color) colors.set(color, 3 * point)
-    }
-    return colors
-  }
 }
