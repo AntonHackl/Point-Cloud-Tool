@@ -1,66 +1,87 @@
 mod cloud;
+mod edits;
 mod export;
 mod project;
 mod review;
+mod workspace;
 
-use std::collections::HashSet;
 use std::path::{Path as FilePath, PathBuf};
-use std::sync::{
-    Arc,
-    atomic::{AtomicU64, Ordering},
-};
+use std::sync::Arc;
 
 use axum::{
     Json, Router,
     body::{Body, Bytes},
     extract::{DefaultBodyLimit, Multipart, Path, Query, State, multipart::Field},
-    http::{StatusCode, header},
+    http::{HeaderValue, StatusCode, header},
     response::{IntoResponse, Response},
-    routing::{get, post},
+    routing::{get, post, put},
 };
-use cloud::{Cloud, FieldEdits, Metadata, ReviewTree, TreeLabels, fingerprint};
+use edits::{EditError, EditOperation};
 use serde::{Deserialize, Serialize};
-use tokio::{io::AsyncWriteExt, sync::RwLock};
+use tokio::{io::AsyncWriteExt, sync::Mutex};
 use tokio_util::io::ReaderStream;
-use tower_http::services::ServeDir;
-
-struct PreloadedCloud {
-    cloud: Arc<Cloud>,
-    intensity_gradient: Option<(usize, Bytes)>,
-}
+use tower_http::{CompressionLevel, compression::CompressionLayer, services::ServeDir};
+use ts_rs::TS;
+use workspace::{Import, Plot, PlotList, Workspaces};
 
 struct App {
-    preloaded: Option<PreloadedCloud>,
-    current: RwLock<Option<Arc<Cloud>>>,
-    next_id: AtomicU64,
+    workspaces: Workspaces,
+    default_plot: Option<String>,
+    /// The one plot kept in memory. Opening another plot replaces it.
+    loaded: Mutex<Option<Arc<Plot>>>,
 }
 
-struct ApiError(StatusCode, String);
+struct ApiError(StatusCode, String, Option<u64>);
 
 impl ApiError {
     fn invalid(message: impl Into<String>) -> Self {
-        Self(StatusCode::BAD_REQUEST, message.into())
+        Self(StatusCode::BAD_REQUEST, message.into(), None)
     }
     fn missing(message: &str) -> Self {
-        Self(StatusCode::NOT_FOUND, message.into())
+        Self(StatusCode::NOT_FOUND, message.into(), None)
     }
     fn internal(error: impl std::fmt::Display) -> Self {
         eprintln!("{error}");
         Self(
             StatusCode::INTERNAL_SERVER_ERROR,
-            "The local server could not complete the request.".into(),
+            "The server could not complete the request.".into(),
+            None,
         )
     }
 }
 
-#[derive(Serialize)]
+impl From<EditError> for ApiError {
+    fn from(error: EditError) -> Self {
+        match error {
+            EditError::OutOfOrder(expected) => Self(
+                StatusCode::CONFLICT,
+                format!("The server expected edit {expected}."),
+                Some(expected),
+            ),
+            EditError::Invalid(message) => Self::invalid(message),
+        }
+    }
+}
+
+/// The body of every error response.
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
 struct ErrorBody {
     error: String,
+    /// For 409 responses to edits: the `seq` the server expects next.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    expected_seq: Option<u64>,
 }
 
 impl IntoResponse for ApiError {
     fn into_response(self) -> Response {
-        (self.0, Json(ErrorBody { error: self.1 })).into_response()
+        let body = ErrorBody {
+            error: self.1,
+            expected_seq: self.2,
+        };
+        (self.0, Json(body)).into_response()
     }
 }
 
@@ -75,7 +96,19 @@ fn frontend_dir(executable: &FilePath) -> Option<PathBuf> {
         .find(|directory| directory.join("index.html").is_file())
 }
 
-fn preload_cloud() -> Option<PreloadedCloud> {
+fn import_kind(name: &str) -> Option<Import> {
+    let extension = FilePath::new(name).extension()?.to_str()?;
+    if extension.eq_ignore_ascii_case("pctproject") {
+        Some(Import::Project)
+    } else if extension.eq_ignore_ascii_case("las") || extension.eq_ignore_ascii_case("laz") {
+        Some(Import::Cloud)
+    } else {
+        None
+    }
+}
+
+/// Imports the default plot into its workspace. Returns its plot ID.
+fn import_default(workspaces: &Workspaces) -> Option<String> {
     let path = std::env::var_os("POINT_CLOUD_DEFAULT_FILE")
         .map(PathBuf::from)
         .or_else(|| {
@@ -84,85 +117,100 @@ fn preload_cloud() -> Option<PreloadedCloud> {
             path.is_file().then_some(path)
         })?;
     let name = path.file_name()?.to_string_lossy().into_owned();
-    println!("Preloading {}…", path.display());
-    let opened = if is_project_file(&path) {
-        Cloud::from_project(&path, 1, name)
-    } else {
-        Cloud::read(&path, 1, name)
+    let kind = import_kind(&name)?;
+    let imported = match kind {
+        // Skip copying when the workspace already exists.
+        Import::Cloud => Workspaces::id_for(&path).and_then(|id| {
+            if workspaces.exists(&id) {
+                Ok((id, true))
+            } else {
+                workspaces.import(&path, name, kind)
+            }
+        }),
+        Import::Project => workspaces.import(&path, name, kind),
     };
-    let cloud = match opened {
-        Ok(cloud) => cloud,
+    match imported {
+        Ok((id, _)) => Some(id),
         Err(error) => {
-            eprintln!("Could not preload {}: {error}", path.display());
-            return None;
+            eprintln!(
+                "Could not import the default plot {}: {error}",
+                path.display()
+            );
+            None
         }
-    };
-    let intensity_gradient = cloud
-        .meta
-        .fields
-        .iter()
-        .find(|field| field.name.eq_ignore_ascii_case("intensity"))
-        .and_then(|field| {
-            cloud
-                .colors(field.id, false)
-                .map(|colors| (field.id, Bytes::from(colors)))
-        });
-    println!(
-        "Preloaded {} ({} points)",
-        cloud.meta.name, cloud.meta.point_count
-    );
-    Some(PreloadedCloud {
-        cloud: Arc::new(cloud),
-        intensity_gradient,
-    })
+    }
 }
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let port = std::env::var("POINT_CLOUD_PORT").map_or(Ok(3000), |value| value.parse::<u16>())?;
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
-    let preloaded = tokio::task::spawn_blocking(preload_cloud).await?;
-    let next_id = AtomicU64::new(preloaded.as_ref().map_or(0, |plot| plot.cloud.meta.id));
-    let app = Router::new()
+    let workspaces = Workspaces::from_env()?;
+    println!("Storing plots in {}", workspaces.root().display());
+    let (workspaces, default_plot, loaded) = tokio::task::spawn_blocking(move || {
+        let default_plot = import_default(&workspaces);
+        // Load the default plot now so the first page load is fast.
+        let loaded = default_plot
+            .as_ref()
+            .and_then(|id| match workspaces.open(id) {
+                Ok(plot) => {
+                    println!(
+                        "Loaded {} ({} points)",
+                        plot.name(),
+                        plot.cloud.meta.point_count
+                    );
+                    Some(Arc::new(plot))
+                }
+                Err(error) => {
+                    eprintln!("Could not load the default plot: {error}");
+                    None
+                }
+            });
+        (workspaces, default_plot, loaded)
+    })
+    .await?;
+
+    let api = Router::new()
         .route(
-            "/api/clouds",
-            post(open_cloud).layer(DefaultBodyLimit::disable()),
+            "/api/plots",
+            get(list_plots)
+                .post(import_plot)
+                .layer(DefaultBodyLimit::disable()),
         )
-        .route("/api/clouds/default", get(default_cloud))
-        .route("/api/clouds/{id}/positions", get(positions))
-        .route("/api/clouds/{id}/rgb", get(rgb))
+        .route("/api/plots/{id}", get(plot_details).delete(delete_plot))
+        .route("/api/plots/{id}/positions", get(positions))
+        .route("/api/plots/{id}/rgb", get(rgb))
+        .route("/api/plots/{id}/fields/{field}/colors", get(colors))
+        .route("/api/plots/{id}/fields/{field}/labels", get(labels))
+        .route("/api/plots/{id}/fields/{field}/groups", get(groups))
+        .route("/api/plots/{id}/fields/{field}/free-label", get(free_label))
         .route(
-            "/api/clouds/{id}/export",
-            post(export_cloud).layer(DefaultBodyLimit::disable()),
+            "/api/plots/{id}/edits",
+            post(edit)
+                .delete(discard_edits)
+                .layer(DefaultBodyLimit::disable()),
         )
         .route(
-            "/api/clouds/{id}/project",
-            post(save_project).layer(DefaultBodyLimit::disable()),
+            "/api/plots/{id}/session",
+            put(put_session).layer(DefaultBodyLimit::max(project::MAX_MANIFEST_BYTES)),
         )
-        .route("/api/clouds/{id}/fields/{field}/colors", get(colors))
-        .route("/api/clouds/{id}/fields/{field}/groups", get(groups))
-        .route(
-            "/api/clouds/{id}/fields/{field}/review-trees",
-            get(review_trees),
-        )
-        .route(
-            "/api/clouds/{id}/fields/{field}/tree-labels",
-            get(tree_labels),
-        )
-        .route(
-            "/api/clouds/{id}/fields/{field}/points/{point}",
-            get(instance),
+        .route("/api/plots/{id}/export.laz", get(export_laz))
+        .route("/api/plots/{id}/project.pctproject", get(export_project))
+        .layer(
+            CompressionLayer::new()
+                .no_br()
+                .quality(CompressionLevel::Fastest),
         )
         .with_state(Arc::new(App {
-            preloaded,
-            current: RwLock::new(None),
-            next_id,
+            workspaces,
+            default_plot,
+            loaded: Mutex::new(loaded),
         }));
     let app = match frontend_dir(&std::env::current_exe()?) {
-        Some(directory) => app.fallback_service(ServeDir::new(directory)),
+        Some(directory) => api.fallback_service(ServeDir::new(directory)),
         None => {
             eprintln!("{FRONTEND_BUILD_HINT}");
-            app.route(
+            api.route(
                 "/",
                 get(|| async { (StatusCode::SERVICE_UNAVAILABLE, FRONTEND_BUILD_HINT) }),
             )
@@ -177,18 +225,75 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     Ok(())
 }
 
-async fn default_cloud(State(app): State<Arc<App>>) -> Response {
-    let response = match &app.preloaded {
-        Some(plot) => Json(&plot.cloud.meta).into_response(),
-        None => StatusCode::NO_CONTENT.into_response(),
+/// Returns the plot, loading it into memory in place of the previous one.
+async fn plot(app: &Arc<App>, id: &str) -> Result<Arc<Plot>, ApiError> {
+    let mut loaded = app.loaded.lock().await;
+    if let Some(plot) = loaded.as_ref().filter(|plot| plot.id == id) {
+        return Ok(Arc::clone(plot));
+    }
+    if !app.workspaces.exists(id) {
+        return Err(ApiError::missing("This plot does not exist."));
+    }
+    // Release the previous plot first so only one is in memory.
+    *loaded = None;
+    let state = Arc::clone(app);
+    let id = id.to_owned();
+    let plot = tokio::task::spawn_blocking(move || state.workspaces.open(&id))
+        .await
+        .map_err(ApiError::internal)?
+        .map_err(ApiError::internal)?;
+    let plot = Arc::new(plot);
+    *loaded = Some(Arc::clone(&plot));
+    Ok(plot)
+}
+
+async fn blocking<T: Send + 'static>(
+    task: impl FnOnce() -> Result<T, ApiError> + Send + 'static,
+) -> Result<T, ApiError> {
+    tokio::task::spawn_blocking(task)
+        .await
+        .map_err(ApiError::internal)?
+}
+
+enum Cache {
+    /// The URL always returns the same bytes: data derived from the original file.
+    Immutable,
+    /// Changes with every edit.
+    None,
+}
+
+fn binary(bytes: impl Into<Bytes>, cache: Cache) -> Response {
+    let control = match cache {
+        Cache::Immutable => "private, max-age=31536000, immutable",
+        Cache::None => "no-store",
     };
+    (
+        [
+            (header::CONTENT_TYPE, "application/octet-stream"),
+            (header::CACHE_CONTROL, control),
+        ],
+        bytes.into(),
+    )
+        .into_response()
+}
+
+fn no_store(response: impl IntoResponse) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
-async fn open_cloud(
+async fn list_plots(State(app): State<Arc<App>>) -> Result<Response, ApiError> {
+    let state = Arc::clone(&app);
+    let plots = blocking(move || Ok(state.workspaces.list())).await?;
+    Ok(no_store(Json(PlotList {
+        default_plot: app.default_plot.clone(),
+        plots,
+    })))
+}
+
+async fn import_plot(
     State(app): State<Arc<App>>,
     mut form: Multipart,
-) -> Result<Json<Metadata>, ApiError> {
+) -> Result<Response, ApiError> {
     const CHOOSE_FILE: &str = "Choose a .las, .laz or .pctproject file.";
     let mut file = form
         .next_field()
@@ -199,16 +304,9 @@ async fn open_cloud(
         return Err(ApiError::invalid(CHOOSE_FILE));
     }
     let name = file.file_name().unwrap_or_default().to_owned();
-    let extension = std::path::Path::new(&name)
-        .extension()
-        .and_then(|value| value.to_str())
-        .unwrap_or_default();
-    let project = extension.eq_ignore_ascii_case("pctproject");
-    if !project && !extension.eq_ignore_ascii_case("las") && !extension.eq_ignore_ascii_case("laz")
-    {
-        return Err(ApiError::invalid(CHOOSE_FILE));
-    }
-    let temp = tempfile::NamedTempFile::new().map_err(ApiError::internal)?;
+    let kind = import_kind(&name).ok_or_else(|| ApiError::invalid(CHOOSE_FILE))?;
+    let temp =
+        tempfile::NamedTempFile::new_in(app.workspaces.root()).map_err(ApiError::internal)?;
     let mut output = tokio::fs::File::from_std(temp.reopen().map_err(ApiError::internal)?);
     while let Some(chunk) = file
         .chunk()
@@ -220,193 +318,56 @@ async fn open_cloud(
     output.flush().await.map_err(ApiError::internal)?;
     drop(output);
 
-    let id = app.next_id.fetch_add(1, Ordering::Relaxed) + 1;
-    let cloud = tokio::task::spawn_blocking(move || {
-        if project {
-            Cloud::from_project(temp.path(), id, name)
-        } else {
-            Cloud::from_source(temp, id, name)
-        }
+    let state = Arc::clone(&app);
+    let (id, resumed) = blocking(move || {
+        state
+            .workspaces
+            .import(temp.path(), name, kind)
+            .map_err(ApiError::invalid)
     })
-    .await
-    .map_err(ApiError::internal)?
-    .map_err(ApiError::invalid)?;
-    let metadata = cloud.meta.clone();
-    *app.current.write().await = Some(Arc::new(cloud));
-    Ok(Json(metadata))
+    .await?;
+    let plot = plot(&app, &id).await?;
+    Ok(no_store(Json(plot.details(resumed))))
 }
 
-fn is_project_file(path: &FilePath) -> bool {
-    path.extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("pctproject"))
-}
-
-async fn export_cloud(
+async fn plot_details(
     State(app): State<Arc<App>>,
-    Path(id): Path<u64>,
-    form: Multipart,
+    Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    download_cloud(&app, id, form, false).await
+    Ok(no_store(Json(plot(&app, &id).await?.details(false))))
 }
 
-async fn save_project(
+async fn delete_plot(
     State(app): State<Arc<App>>,
-    Path(id): Path<u64>,
-    form: Multipart,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let mut loaded = app.loaded.lock().await;
+    if loaded.as_ref().is_some_and(|plot| plot.id == id) {
+        *loaded = None;
+    }
+    if !app.workspaces.exists(&id) {
+        return Err(ApiError::missing("This plot does not exist."));
+    }
+    app.workspaces.delete(&id).map_err(ApiError::internal)?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn positions(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    download_cloud(&app, id, form, true).await
+    Ok(binary(
+        plot(&app, &id).await?.cloud.positions.clone(),
+        Cache::Immutable,
+    ))
 }
 
-async fn download_cloud(
-    app: &App,
-    id: u64,
-    mut form: Multipart,
-    as_project: bool,
-) -> Result<Response, ApiError> {
-    let cloud = active_cloud(app, id).await?;
-    let mut seen = HashSet::new();
-    let mut edits = Vec::new();
-    let mut review = None;
-    let mut manifest = None;
-    while let Some(part) = form
-        .next_field()
-        .await
-        .map_err(|error| ApiError::invalid(error.body_text()))?
-    {
-        let name = part
-            .name()
-            .ok_or_else(|| ApiError::invalid("An edited field has no name."))?;
-        if name == "project" && as_project {
-            if manifest.is_some() {
-                return Err(ApiError::invalid(
-                    "The project manifest appears more than once.",
-                ));
-            }
-            let data = read_export_part(part, project::MAX_MANIFEST_BYTES).await?;
-            manifest = Some(project::ProjectManifest::decode(&data).map_err(ApiError::invalid)?);
-            continue;
-        }
-        if name == "review" && !as_project {
-            if review.is_some() {
-                return Err(ApiError::invalid(
-                    "Tree review progress appears more than once.",
-                ));
-            }
-            let data = read_export_part(part, review::MAX_REVIEW_BYTES).await?;
-            review = Some(review::ReviewDocument::decode(&data).map_err(ApiError::invalid)?);
-            continue;
-        }
-        let literal = name.starts_with("labels:");
-        let field = name
-            .strip_prefix("labels:")
-            .unwrap_or(name)
-            .parse::<usize>()
-            .ok()
-            .filter(|field| *field < cloud.meta.fields.len())
-            .ok_or_else(|| ApiError::invalid("An edited field does not exist."))?;
-        if !seen.insert(field) {
-            return Err(ApiError::invalid("An edited field appears more than once."));
-        }
-        let max_bytes = cloud
-            .meta
-            .point_count
-            .saturating_mul(if literal { 12 } else { 8 });
-        let data = read_export_part(part, max_bytes).await?;
-        edits.push(FieldEdits {
-            id: field,
-            literal,
-            assignments: data.into(),
-        });
-    }
-    if as_project && manifest.is_none() {
-        return Err(ApiError::invalid("The project manifest is missing."));
-    }
-    let (temp, fingerprint) = tokio::task::spawn_blocking(move || {
-        let temp = match manifest {
-            Some(manifest) => cloud.save_project(edits, &manifest),
-            None => cloud.export_laz(edits, review),
-        }
-        .map_err(ApiError::invalid)?;
-        let fingerprint = fingerprint(temp.path()).map_err(ApiError::internal)?;
-        Ok::<_, ApiError>((temp, fingerprint))
-    })
-    .await
-    .map_err(ApiError::internal)??;
-    let file = temp.into_file();
-    let size = file.metadata().map_err(ApiError::internal)?.len();
-    Ok((
-        [
-            (
-                header::CONTENT_TYPE,
-                if as_project {
-                    "application/zip"
-                } else {
-                    "application/octet-stream"
-                }
-                .to_owned(),
-            ),
-            (header::CONTENT_DISPOSITION, "attachment".to_owned()),
-            (header::CONTENT_LENGTH, size.to_string()),
-            (header::CACHE_CONTROL, "no-store".to_owned()),
-        ],
-        [("x-plot-fingerprint", fingerprint)],
-        Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file))),
-    )
-        .into_response())
-}
-
-async fn read_export_part(mut part: Field<'_>, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
-    let mut data = Vec::new();
-    while let Some(chunk) = part
-        .chunk()
-        .await
-        .map_err(|error| ApiError::invalid(error.body_text()))?
-    {
-        if chunk.len() > max_bytes - data.len() {
-            return Err(ApiError::invalid("This export request part is too large."));
-        }
-        data.extend_from_slice(&chunk);
-    }
-    Ok(data)
-}
-
-async fn active_cloud(app: &App, id: u64) -> Result<Arc<Cloud>, ApiError> {
-    if let Some(plot) = &app.preloaded
-        && plot.cloud.meta.id == id
-    {
-        return Ok(Arc::clone(&plot.cloud));
-    }
-    app.current
-        .read()
-        .await
-        .as_ref()
-        .filter(|cloud| cloud.meta.id == id)
-        .cloned()
-        .ok_or_else(|| ApiError::missing("This plot is no longer open."))
-}
-
-fn binary(bytes: Bytes) -> Response {
-    (
-        [
-            (header::CONTENT_TYPE, "application/octet-stream"),
-            (header::CACHE_CONTROL, "no-store"),
-        ],
-        bytes,
-    )
-        .into_response()
-}
-
-async fn positions(State(app): State<Arc<App>>, Path(id): Path<u64>) -> Result<Response, ApiError> {
-    Ok(binary(active_cloud(&app, id).await?.positions.clone()))
-}
-
-async fn rgb(State(app): State<Arc<App>>, Path(id): Path<u64>) -> Result<Response, ApiError> {
-    let cloud = active_cloud(&app, id).await?;
-    cloud
+async fn rgb(State(app): State<Arc<App>>, Path(id): Path<String>) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    plot.cloud
         .rgb
         .clone()
-        .map(binary)
+        .map(|bytes| binary(bytes, Cache::Immutable))
         .ok_or_else(|| ApiError::missing("This plot has no RGB colors."))
 }
 
@@ -415,99 +376,230 @@ struct ColorQuery {
     categorical: bool,
 }
 
+/// Gradient colors come from the original values and never change. Categorical
+/// colors follow the current labels, including edits.
 async fn colors(
     State(app): State<Arc<App>>,
-    Path((id, field)): Path<(u64, usize)>,
+    Path((id, field)): Path<(String, usize)>,
     Query(query): Query<ColorQuery>,
 ) -> Result<Response, ApiError> {
-    if !query.categorical
-        && let Some(plot) = &app.preloaded
-        && plot.cloud.meta.id == id
-        && let Some((gradient_field, bytes)) = &plot.intensity_gradient
-        && *gradient_field == field
-    {
-        return Ok(binary(bytes.clone()));
-    }
-    let cloud = active_cloud(&app, id).await?;
-    let colors = tokio::task::spawn_blocking(move || cloud.colors(field, query.categorical))
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::missing("Scalar field not found."))?;
-    Ok(binary(colors.into()))
+    let plot = plot(&app, &id).await?;
+    let categorical = query.categorical;
+    let colors = blocking(move || {
+        Ok(if categorical {
+            plot.label_colors(field)
+        } else {
+            plot.cloud.colors(field, false)
+        })
+    })
+    .await?
+    .ok_or_else(|| ApiError::missing("Scalar field not found."))?;
+    Ok(binary(
+        colors,
+        if categorical {
+            Cache::None
+        } else {
+            Cache::Immutable
+        },
+    ))
+}
+
+async fn labels(
+    State(app): State<Arc<App>>,
+    Path((id, field)): Path<(String, usize)>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let (_, table) = blocking(move || {
+        plot.labels(field)
+            .ok_or_else(|| ApiError::missing("Field not found."))
+    })
+    .await?;
+    Ok(no_store(Json(table)))
 }
 
 async fn groups(
     State(app): State<Arc<App>>,
-    Path((id, field)): Path<(u64, usize)>,
+    Path((id, field)): Path<(String, usize)>,
 ) -> Result<Response, ApiError> {
-    let cloud = active_cloud(&app, id).await?;
-    let groups = tokio::task::spawn_blocking(move || cloud.group_indexes(field))
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::missing("Instance field not found."))?;
-    Ok(binary(groups))
+    let plot = plot(&app, &id).await?;
+    let (bytes, table) = blocking(move || {
+        plot.labels(field)
+            .ok_or_else(|| ApiError::missing("Field not found."))
+    })
+    .await?;
+    let mut response = binary(bytes, Cache::None);
+    response
+        .headers_mut()
+        .insert("x-edit-seq", HeaderValue::from(table.seq));
+    Ok(response)
 }
 
-async fn review_trees(
+async fn free_label(
     State(app): State<Arc<App>>,
-    Path((id, field)): Path<(u64, usize)>,
-) -> Result<Json<Vec<ReviewTree>>, ApiError> {
-    let cloud = active_cloud(&app, id).await?;
-    let trees = tokio::task::spawn_blocking(move || cloud.review_trees(field))
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| ApiError::missing("Instance field not found."))?;
-    Ok(Json(trees))
-}
-
-#[derive(Deserialize)]
-struct TreeLabelQuery {
-    after: Option<String>,
-}
-
-async fn tree_labels(
-    State(app): State<Arc<App>>,
-    Path((id, field)): Path<(u64, usize)>,
-    Query(query): Query<TreeLabelQuery>,
-) -> Result<Json<TreeLabels>, ApiError> {
-    let after = query
-        .after
-        .map(|label| label.parse::<i128>())
-        .transpose()
-        .map_err(|_| ApiError::invalid("The last tree ID is invalid."))?;
-    let cloud = active_cloud(&app, id).await?;
-    let labels = tokio::task::spawn_blocking(move || cloud.tree_labels(field, after))
-        .await
-        .map_err(ApiError::internal)?
-        .ok_or_else(|| {
+    Path((id, field)): Path<(String, usize)>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let labels = blocking(move || {
+        plot.free_labels(field).ok_or_else(|| {
             ApiError::invalid("Split and Unassign need an integer LAS Extra Bytes field.")
-        })?;
-    Ok(Json(labels))
+        })
+    })
+    .await?;
+    Ok(no_store(Json(labels)))
 }
 
-#[derive(Serialize)]
+/// The response to an accepted edit.
+#[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
-struct Selection {
-    point: usize,
-    group: u32,
-    label: Option<String>,
-    point_count: u32,
+#[ts(export)]
+struct EditAccepted {
+    /// The `seq` of the last edit the server applied.
+    #[ts(type = "number")]
+    seq: u64,
 }
 
-async fn instance(
+async fn read_part(mut part: Field<'_>, max_bytes: usize) -> Result<Vec<u8>, ApiError> {
+    let mut data = Vec::new();
+    while let Some(chunk) = part
+        .chunk()
+        .await
+        .map_err(|error| ApiError::invalid(error.body_text()))?
+    {
+        if chunk.len() > max_bytes - data.len() {
+            return Err(ApiError::invalid("This request part is too large."));
+        }
+        data.extend_from_slice(&chunk);
+    }
+    Ok(data)
+}
+
+/// Accepts one edit: an `op` part with the operation JSON and, for assignments,
+/// a `points` part with sorted little-endian `u32` point indices.
+async fn edit(
     State(app): State<Arc<App>>,
-    Path((id, field, point)): Path<(u64, usize, usize)>,
-) -> Result<Json<Selection>, ApiError> {
-    let cloud = active_cloud(&app, id).await?;
-    let (group, label, point_count) =
-        tokio::task::spawn_blocking(move || cloud.instance(field, point))
-            .await
-            .map_err(ApiError::internal)?
-            .ok_or_else(|| ApiError::missing("Point or instance field not found."))?;
-    Ok(Json(Selection {
-        point,
-        group,
-        label,
-        point_count,
-    }))
+    Path(id): Path<String>,
+    mut form: Multipart,
+) -> Result<Json<EditAccepted>, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let mut op = None;
+    let mut points = Vec::new();
+    while let Some(part) = form
+        .next_field()
+        .await
+        .map_err(|error| ApiError::invalid(error.body_text()))?
+    {
+        match part.name() {
+            Some("op") => {
+                let data = read_part(part, 4096).await?;
+                op = Some(
+                    serde_json::from_slice::<EditOperation>(&data)
+                        .map_err(|error| ApiError::invalid(format!("Invalid edit: {error}")))?,
+                );
+            }
+            Some("points") => {
+                let data = read_part(part, plot.cloud.meta.point_count.saturating_mul(4)).await?;
+                points = edits::decode_points(&data)?;
+            }
+            _ => return Err(ApiError::invalid("Unknown part in the edit request.")),
+        }
+    }
+    let op = op.ok_or_else(|| ApiError::invalid("The edit is missing."))?;
+    let seq = blocking(move || plot.edit(&op, &points).map_err(ApiError::from)).await?;
+    Ok(Json(EditAccepted { seq }))
+}
+
+async fn discard_edits(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    blocking(move || plot.discard_edits().map_err(ApiError::internal)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn put_session(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let session = project::ProjectManifest::decode(&body).map_err(ApiError::invalid)?;
+    blocking(move || plot.set_session(session).map_err(ApiError::invalid)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// A download name made of safe characters, for the Content-Disposition header.
+fn download_name(plot: &Plot, suffix: &str) -> String {
+    let name = plot.name();
+    let stem = name
+        .rsplit_once('.')
+        .map_or(name, |(stem, _)| stem)
+        .chars()
+        .map(|c| {
+            if c.is_ascii_alphanumeric() || "-_.".contains(c) {
+                c
+            } else {
+                '_'
+            }
+        })
+        .collect::<String>();
+    stem + suffix
+}
+
+async fn download(app: Arc<App>, id: String, project: bool) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let name = download_name(
+        &plot,
+        if project {
+            ".pctproject"
+        } else {
+            "_edited.laz"
+        },
+    );
+    let temp = blocking(move || {
+        if project {
+            plot.export_project()
+        } else {
+            plot.export_laz()
+        }
+        .map_err(ApiError::invalid)
+    })
+    .await?;
+    let file = temp.into_file();
+    let size = file.metadata().map_err(ApiError::internal)?.len();
+    Ok((
+        [
+            (
+                header::CONTENT_TYPE,
+                if project {
+                    "application/zip"
+                } else {
+                    "application/octet-stream"
+                }
+                .to_owned(),
+            ),
+            (
+                header::CONTENT_DISPOSITION,
+                format!("attachment; filename=\"{name}\""),
+            ),
+            (header::CONTENT_LENGTH, size.to_string()),
+            (header::CACHE_CONTROL, "no-store".to_owned()),
+        ],
+        Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file))),
+    )
+        .into_response())
+}
+
+async fn export_laz(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    download(app, id, false).await
+}
+
+async fn export_project(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    download(app, id, true).await
 }

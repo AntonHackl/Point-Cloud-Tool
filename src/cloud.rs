@@ -1,7 +1,7 @@
 use std::{
     collections::{HashMap, HashSet},
     io::{BufReader, Read},
-    path::Path,
+    path::{Path, PathBuf},
     sync::{Arc, Mutex},
 };
 
@@ -171,9 +171,11 @@ impl Value {
     }
 }
 
-#[derive(Clone, Serialize)]
+#[derive(Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct FieldInfo {
+    #[ts(type = "number")]
     pub id: usize,
     pub name: String,
     pub categorical: bool,
@@ -371,14 +373,6 @@ struct Instance {
     representative: usize,
 }
 
-#[derive(Serialize)]
-pub struct ReviewTree {
-    group: u32,
-    label: String,
-    representative: usize,
-    color: [u8; 3],
-}
-
 pub struct Groups {
     bytes: axum::body::Bytes,
     instances: Vec<Instance>,
@@ -390,14 +384,52 @@ pub struct Cloud {
     pub rgb: Option<axum::body::Bytes>,
     fields: Vec<Field>,
     groups: Mutex<Option<(usize, Arc<Groups>)>>,
-    source: tempfile::NamedTempFile,
+    source: PathBuf,
+    /// Keeps a temporary source file alive for as long as the cloud.
+    _temp: Option<tempfile::NamedTempFile>,
+}
+
+/// One label of a field, as the plot stores it.
+pub struct LabelInfo {
+    pub text: String,
+    pub value: Option<i128>,
+    pub representative: usize,
+    pub color: [u8; 3],
+}
+
+/// What a field accepts besides its existing labels.
+#[derive(Clone, Copy)]
+pub struct LabelRules {
+    /// Range of integer labels the field can store directly. Only LAS Extra Bytes
+    /// integer fields can take labels that don't occur in the plot yet.
+    pub direct: Option<(i128, i128)>,
+    /// The value written for points that belong to no instance.
+    pub unassigned: Option<i128>,
+}
+
+impl LabelRules {
+    pub fn accepts_new(&self, value: i128) -> bool {
+        self.direct
+            .is_some_and(|(min, max)| (min..=max).contains(&value))
+            && Some(value) != self.unassigned
+    }
+
+    /// The same color the plot uses for existing labels with this value.
+    pub fn color(&self, value: i128) -> [u8; 3] {
+        let signed = self.direct.is_some_and(|(min, _)| min < 0);
+        if signed {
+            Value::Signed(value as i64).color()
+        } else {
+            Value::Unsigned(value as u64).color()
+        }
+    }
 }
 
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct TreeLabels {
-    next_tree: Option<String>,
-    unassigned: Option<String>,
+    pub next_tree: Option<String>,
+    pub unassigned: Option<String>,
 }
 
 pub struct FieldEdits {
@@ -407,6 +439,7 @@ pub struct FieldEdits {
 }
 
 impl Cloud {
+    #[cfg(test)]
     pub fn read(path: &Path, id: u64, name: String) -> Result<Self, String> {
         let mut source = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
         std::io::copy(
@@ -417,12 +450,20 @@ impl Cloud {
         Self::from_source(source, id, name)
     }
 
+    #[cfg(test)]
     pub fn from_source(
         source: tempfile::NamedTempFile,
         id: u64,
         name: String,
     ) -> Result<Self, String> {
-        let mut reader = Reader::from_path(source.path())
+        let mut cloud = Self::open(source.path().to_path_buf(), id, name)?;
+        cloud._temp = Some(source);
+        Ok(cloud)
+    }
+
+    /// Reads a LAS/LAZ file in place. The file must not change while the cloud exists.
+    pub fn open(source: PathBuf, id: u64, name: String) -> Result<Self, String> {
+        let mut reader = Reader::from_path(&source)
             .map_err(|error| format!("Could not open LAS/LAZ: {error}"))?;
         let header = reader.header();
         let review = crate::review::ReviewDocument::from_header(header);
@@ -541,7 +582,7 @@ impl Cloud {
         fields.extend(extras.into_iter().map(|extra| extra.field));
         let meta = Metadata {
             id,
-            fingerprint: fingerprint(source.path()).map_err(|error| error.to_string())?,
+            fingerprint: fingerprint(&source).map_err(|error| error.to_string())?,
             name,
             point_count,
             bounds,
@@ -558,11 +599,13 @@ impl Cloud {
             fields,
             groups: Mutex::new(None),
             source,
+            _temp: None,
         })
     }
 
+    #[cfg(test)]
     pub fn from_project(source: &Path, id: u64, name: String) -> Result<Self, String> {
-        let (manifest, laz) = crate::project::read(source)?;
+        let (manifest, laz) = crate::project::read(source, &std::env::temp_dir())?;
         let mut cloud = Self::from_source(laz, id, name)?;
         manifest.validate_fields(cloud.fields.len())?;
         cloud.meta.project = Some(manifest);
@@ -604,9 +647,17 @@ impl Cloud {
         Some((used, unassigned))
     }
 
-    pub fn tree_labels(&self, id: usize, after: Option<i128>) -> Option<TreeLabels> {
+    /// The next free label after `after` (or after the largest label in use) and the
+    /// unassigned value. `extra` holds labels in use that the file doesn't contain yet.
+    pub fn tree_labels(
+        &self,
+        id: usize,
+        after: Option<i128>,
+        extra: &[i128],
+    ) -> Option<TreeLabels> {
         let (_, max) = self.fields.get(id)?.kind.integer_range()?;
-        let (used, unassigned) = self.reserved_tree_values(id)?;
+        let (mut used, unassigned) = self.reserved_tree_values(id)?;
+        used.extend(extra);
         let is_free = |value: &i128| Some(*value) != unassigned && !used.contains(value);
         let start = after.map_or_else(
             || used.iter().copied().max().unwrap_or(0).max(0),
@@ -627,12 +678,81 @@ impl Cloud {
         })
     }
 
+    /// Validates edits for one field. Returns the direct-label descriptor and the value
+    /// that marks unassigned points when the field has no declared missing value.
+    #[allow(clippy::type_complexity)]
+    pub fn check_assignments(
+        &self,
+        edit: &FieldEdits,
+    ) -> Result<(Option<(usize, Option<i128>)>, Option<[u8; 8]>), String> {
+        let FieldEdits {
+            id,
+            literal,
+            assignments: data,
+        } = edit;
+        let (id, literal) = (*id, *literal);
+        let field = self
+            .fields
+            .get(id)
+            .ok_or("The edited field does not exist.")?;
+        let literal_field = if literal {
+            let descriptor = field
+                .scalar_descriptor
+                .ok_or("Direct labels need an integer LAS Extra Bytes field.")?;
+            Some((
+                descriptor,
+                self.reserved_tree_values(id)
+                    .ok_or("This field has no tree labels.")?
+                    .1,
+            ))
+        } else {
+            None
+        };
+        let mut entries = data.chunks_exact(if literal { 12 } else { 8 });
+        if !entries.remainder().is_empty() || data.is_empty() {
+            return Err("An edit field has incomplete point assignments.".into());
+        }
+        let mut previous = None;
+        let mut no_data = None;
+        for entry in &mut entries {
+            let point = u32::from_le_bytes(entry[..4].try_into().unwrap());
+            if point as usize >= self.meta.point_count || previous.is_some_and(|last| point <= last)
+            {
+                return Err("Invalid or unordered point assignments.".into());
+            }
+            previous = Some(point);
+            if let Some((_, unassigned)) = literal_field {
+                let bytes = entry[4..].try_into().unwrap();
+                let value = field
+                    .kind
+                    .literal(bytes)
+                    .ok_or("A tree label is out of range for its field.")?;
+                if Some(value) == unassigned && field.no_data.is_none() {
+                    no_data = Some(bytes);
+                }
+                continue;
+            }
+            let target = u32::from_le_bytes(entry[4..].try_into().unwrap()) as usize;
+            if target >= self.meta.point_count {
+                return Err("Invalid destination point.".into());
+            }
+            let start = target * field.kind.width();
+            let value = field
+                .kind
+                .read(&field.data[start..start + field.kind.width()]);
+            if value.is_none() || value == field.no_data {
+                return Err("A destination tree has no label.".into());
+            }
+        }
+        Ok((literal_field, no_data))
+    }
+
     pub fn export_laz(
         &self,
         edits: Vec<FieldEdits>,
         review: Option<crate::review::ReviewDocument>,
     ) -> Result<tempfile::NamedTempFile, String> {
-        let header = Reader::from_path(self.source.path())
+        let header = Reader::from_path(&self.source)
             .map_err(|e| e.to_string())?
             .header()
             .clone();
@@ -642,7 +762,8 @@ impl Cloud {
             && !header.vlrs().iter().any(crate::review::is_review_vlr)
         {
             let mut output = tempfile::NamedTempFile::new().map_err(|error| error.to_string())?;
-            let mut source = self.source.reopen().map_err(|error| error.to_string())?;
+            let mut source =
+                std::fs::File::open(&self.source).map_err(|error| error.to_string())?;
             std::io::Seek::rewind(&mut source).map_err(|error| error.to_string())?;
             std::io::copy(&mut source, output.as_file_mut()).map_err(|error| error.to_string())?;
             std::io::Seek::rewind(output.as_file_mut()).map_err(|error| error.to_string())?;
@@ -650,72 +771,16 @@ impl Cloud {
         }
         let format = *header.point_format();
         let mut patches = Vec::with_capacity(edits.len());
-        for FieldEdits {
-            id,
-            literal,
-            assignments: data,
-        } in edits
-        {
-            let field = self
-                .fields
-                .get(id)
-                .ok_or("The edited field does not exist.")?;
+        for edit in edits {
+            let (literal_field, no_data) = self.check_assignments(&edit)?;
+            let field = &self.fields[edit.id];
             let slot = crate::export::PointSlot::new(
                 &field.info.name,
                 field.extra_offset,
                 field.kind.width(),
                 &format,
             )?;
-            let literal_field = if literal {
-                let descriptor = field
-                    .scalar_descriptor
-                    .ok_or("Direct labels need an integer LAS Extra Bytes field.")?;
-                Some((
-                    descriptor,
-                    self.reserved_tree_values(id)
-                        .ok_or("This field has no tree labels.")?
-                        .1,
-                ))
-            } else {
-                None
-            };
-            let mut entries = data.chunks_exact(if literal { 12 } else { 8 });
-            if !entries.remainder().is_empty() || data.is_empty() {
-                return Err("An edit field has incomplete point assignments.".into());
-            }
-            let mut previous = None;
-            let mut no_data = None;
-            for entry in &mut entries {
-                let point = u32::from_le_bytes(entry[..4].try_into().unwrap());
-                if point as usize >= self.meta.point_count
-                    || previous.is_some_and(|last| point <= last)
-                {
-                    return Err("Invalid or unordered point assignments.".into());
-                }
-                previous = Some(point);
-                if let Some((_, unassigned)) = literal_field {
-                    let bytes = entry[4..].try_into().unwrap();
-                    let value = field
-                        .kind
-                        .literal(bytes)
-                        .ok_or("A tree label is out of range for its field.")?;
-                    if Some(value) == unassigned && field.no_data.is_none() {
-                        no_data = Some(bytes);
-                    }
-                    continue;
-                }
-                let target = u32::from_le_bytes(entry[4..].try_into().unwrap()) as usize;
-                if target >= self.meta.point_count {
-                    return Err("Invalid destination point.".into());
-                }
-                let start = target * field.kind.width();
-                let value = field
-                    .kind
-                    .read(&field.data[start..start + field.kind.width()]);
-                if value.is_none() || value == field.no_data {
-                    return Err("A destination tree has no label.".into());
-                }
-            }
+            let data = edit.assignments;
             patches.push(crate::export::FieldPatch {
                 slot,
                 values: &field.data,
@@ -735,33 +800,48 @@ impl Cloud {
             .map(|document| document.to_vlrs())
             .transpose()?
             .unwrap_or_default();
-        crate::export::write_laz(self.source.path(), header, patches, review_records)
+        crate::export::write_laz(&self.source, header, patches, review_records)
     }
 
     pub fn colors(&self, field: usize, categorical: bool) -> Option<Vec<u8>> {
         Some(self.fields.get(field)?.colors(categorical))
     }
 
+    pub fn field_count(&self) -> usize {
+        self.fields.len()
+    }
+
+    /// Group per point (0 for points without a label) and the labels in group order, starting at group 1.
+    pub fn labels(&self, field: usize) -> Option<(axum::body::Bytes, Vec<LabelInfo>)> {
+        let groups = self.grouping(field)?;
+        let labels = groups
+            .instances
+            .iter()
+            .map(|instance| LabelInfo {
+                text: instance.label.label(),
+                value: instance.label.integer(),
+                representative: instance.representative,
+                color: instance.label.color(),
+            })
+            .collect();
+        Some((groups.bytes.clone(), labels))
+    }
+
+    pub fn label_rules(&self, field: usize) -> Option<LabelRules> {
+        let data = self.fields.get(field)?;
+        let direct = data
+            .scalar_descriptor
+            .and_then(|_| data.kind.integer_range());
+        let unassigned = direct.and_then(|_| self.reserved_tree_values(field)?.1);
+        Some(LabelRules { direct, unassigned })
+    }
+
+    #[cfg(test)]
     pub fn group_indexes(&self, field: usize) -> Option<axum::body::Bytes> {
         Some(self.grouping(field)?.bytes.clone())
     }
 
-    pub fn review_trees(&self, field: usize) -> Option<Vec<ReviewTree>> {
-        Some(
-            self.grouping(field)?
-                .instances
-                .iter()
-                .enumerate()
-                .map(|(index, instance)| ReviewTree {
-                    group: index as u32 + 1,
-                    label: instance.label.label(),
-                    representative: instance.representative,
-                    color: instance.label.color(),
-                })
-                .collect(),
-        )
-    }
-
+    #[cfg(test)]
     pub fn instance(&self, field: usize, point: usize) -> Option<(u32, Option<String>, u32)> {
         let start = point.checked_mul(4)?;
         let groups = self.grouping(field)?;
@@ -977,12 +1057,12 @@ mod tests {
             .find(|field| field.name == "instance_id")
             .unwrap()
             .id;
-        let labels = cloud.tree_labels(field, None).unwrap();
+        let labels = cloud.tree_labels(field, None, &[]).unwrap();
         assert_eq!(labels.next_tree.as_deref(), Some("1"));
         assert_eq!(labels.unassigned.as_deref(), Some("254"));
         assert_eq!(
             cloud
-                .tree_labels(field, Some(1))
+                .tree_labels(field, Some(1), &[])
                 .unwrap()
                 .next_tree
                 .as_deref(),

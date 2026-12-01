@@ -10,6 +10,8 @@
   <header class="topbar">
     <h1>Point Cloud Tool</h1>
     <div class="file-actions">
+      <span id="save-state" class="save-state" role="status" aria-live="polite"></span>
+      <select id="plot-picker" class="plot-picker" aria-label="Open a plot" disabled></select>
       <button id="open" type="button" class="primary">Open file</button>
       <button id="save-project" type="button" disabled>Save Project</button>
     </div>
@@ -66,6 +68,7 @@
         <div id="semantic-classes" hidden>
           <h3>Destination class</h3>
           <ul id="class-list" class="review-trees" aria-label="Destination classes"></ul>
+          <button id="edit-classes" type="button">Edit classes…</button>
         </div>
       </section>
       <section>
@@ -104,7 +107,10 @@
           <button id="undo-move" type="button" aria-keyshortcuts="Control+Z Meta+Z" disabled>Undo</button>
           <button id="redo-move" type="button" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled>Redo</button>
         </div>
-        <button id="export-laz" type="button" disabled>Export LAZ</button>
+        <div class="file-edits">
+          <button id="export-laz" type="button" disabled>Export LAZ</button>
+          <button id="discard-edits" type="button" disabled>Discard all edits…</button>
+        </div>
         <p id="edit-status" class="muted" role="status"></p>
       </section>
     </aside>

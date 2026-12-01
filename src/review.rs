@@ -7,19 +7,25 @@ pub const MAX_REVIEW_BYTES: usize = 16 * 1024 * 1024;
 const USER_ID: &str = "PointCloudTool";
 const RECORD_ID: u16 = 1;
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
+#[ts(export)]
 pub struct ReviewDocument {
+    #[ts(type = "1")]
     version: u8,
+    #[ts(as = "BTreeMap<u32, FieldReview>")]
     pub fields: BTreeMap<usize, FieldReview>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
     pub active_field: Option<usize>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
+#[ts(export)]
 pub struct FieldReview {
     reviewed: Vec<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
     current: Option<String>,
 }
 

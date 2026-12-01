@@ -1,1 +1,5 @@
 Do not subsample when zoomed in --> subsampled points might be points of interest
+
+Why does it use the internal GPU and not the NVIDIA GPU?
+
+Is the frontend-backend communication designed well?

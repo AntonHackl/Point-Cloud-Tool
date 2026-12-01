@@ -19,17 +19,6 @@ export function loadReview(fingerprint: string, field: number): ReviewProgress |
   }
 }
 
-export function saveReview(fingerprint: string, field: number, progress: ReviewProgress) {
-  try {
-    localStorage.setItem(storageKey(fingerprint, field), JSON.stringify({
-      reviewed: [...progress.reviewed], current: progress.current,
-    }))
-    return true
-  } catch {
-    return false
-  }
-}
-
 export function compareTreeIds(left: ReviewTree, right: ReviewTree) {
   if (/^-?\d+$/.test(left.label) && /^-?\d+$/.test(right.label)) {
     const a = BigInt(left.label)
