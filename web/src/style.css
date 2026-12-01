@@ -177,3 +177,17 @@ dialog p { margin-bottom: .75rem; }
 .form-error:empty { display: none; }
 .plot-picker { width: auto; max-width: 16rem; padding: .45rem .5rem; }
 .file-edits { display: flex; flex-wrap: wrap; gap: .5rem; }
+
+.gpu-name { color: var(--muted); max-width: 22rem; overflow-wrap: anywhere; margin-bottom: .15rem; }
+.gpu-warning {
+  position: absolute;
+  z-index: 3;
+  top: 16px;
+  left: 50%;
+  transform: translateX(-50%);
+  width: min(34rem, calc(100% - 32px));
+  padding: .6rem .8rem;
+  border-radius: 6px;
+  background: #482b2b;
+  color: #ffd1cc;
+}

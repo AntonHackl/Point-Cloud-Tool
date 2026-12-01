@@ -16,6 +16,10 @@ Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in a browser with WebGL 2. U
 
 After building, you can also double-click target/release/point-cloud-tool.exe in Explorer. Keep its terminal open while using the viewer.
 
+### Graphics card
+
+The viewer draws in the browser, so the browser's GPU sets the speed, not the server's. Add `?debug` to the URL, such as `http://127.0.0.1:3000/?debug`, to show the GPU in use and the frame rate while the view moves. The viewer asks for the faster GPU, but on laptops with two GPUs browsers often keep using the integrated one. To use the dedicated GPU on Windows, open **Settings → System → Display → Graphics**, add the browser, choose **Options**, select **High performance**, and restart the browser. In Chrome and Edge, `chrome://gpu` and `edge://gpu` show the GPU as well. When the browser draws without hardware acceleration, the viewer shows a warning: turn on **Use graphics acceleration when available** in the browser's system settings.
+
 The server keeps each plot in a workspace on the server, in `%LOCALAPPDATA%\point-cloud-tool\plots` (set `POINT_CLOUD_DATA_DIR` to use another folder). A workspace holds the original file, the editing session, and a log of every edit. Edits are stored on the server as you make them, so a refresh, a closed tab, or a server restart loses nothing. Importing the same file again opens its workspace with your earlier work; use **Discard all edits…** to return to the original labels. The top bar shows whether all changes are saved, and the browser asks before leaving the page while one is still on its way. See [docs/api.md](docs/api.md) for the API.
 
 On startup, the server imports `Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz` from your Windows user profile as the default plot if the file exists. This is the working copy of `plot_22_annotated.laz`. Set `POINT_CLOUD_DEFAULT_FILE` before starting the server to use a different LAS/LAZ or project file. The viewer opens the plot you used last in this browser, or the default plot, and starts with **Color by** set to intensity and **Color scale** set to **Gradient**.

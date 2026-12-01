@@ -88,6 +88,7 @@ let pickRequest = 0
 
 try {
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y) => { void selectPoint(x, y) })
+  showGpu()
   lasso = new Lasso(viewportContainer, (path, draftVertexCount) => {
     lassoHasOutline = path.length > 0
     finishLassoButton.disabled = (draftVertexCount ?? 0) < 3
@@ -206,6 +207,21 @@ function status(message = '', error = false) {
   const output = element('status')
   output.textContent = message
   output.dataset.error = String(error)
+}
+
+/**
+ * Shows the GPU and frame rate with `?debug` in the URL. Always warns when the
+ * browser draws without graphics hardware, because the viewer is unusable then.
+ */
+function showGpu() {
+  const gpu = viewport.gpu
+  console.info('Rendering with ' + gpu.name + ' (' + gpu.kind + ')')
+  element('gpu-name').textContent = 'GPU: ' + gpu.name + (gpu.kind === 'unknown' ? '' : ' (' + gpu.kind + ')')
+  element('frame-rate').hidden = !new URLSearchParams(location.search).has('debug')
+  const warning = element('gpu-warning')
+  warning.hidden = gpu.kind !== 'software'
+  warning.textContent = 'The browser draws without graphics hardware (' + gpu.name + '), so the viewer will be very slow. '
+    + 'Turn on hardware acceleration in the browser settings and restart the browser.'
 }
 
 function report(error: unknown) {

@@ -6,13 +6,24 @@ import {
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { Crosshair } from './crosshair'
+import { describeGpu, type GpuInfo } from './gpu'
 import { rasterizeLasso, type LassoPoint } from './lasso'
 
 export type Bounds = [[number, number, number], [number, number, number]]
 type OrbitMouseStart = Pick<MouseEvent, 'button' | 'clientX' | 'clientY' | 'ctrlKey' | 'metaKey' | 'shiftKey'>
 
+// Clouds above this size get a sample of this many points to draw while the view
+// moves. The sample is off unless ?subsample is in the URL.
 const motionPointBudget = 850_000
 const motionSettleMs = 30
+// Diagnostic switches for ?debug sessions: skip the orbit pivot lookup, or always or never
+// draw the sample while moving.
+const switches = new URLSearchParams(typeof location === 'undefined' ? '' : location.search)
+const skipPivotLookup = switches.has('nopivot')
+const skipSubsampling = switches.has('nosubsample')
+const forceSubsampling = switches.has('subsample')
+/** How long after the first move of a drag its frames count as the drag start. */
+const dragStartWindowMs = 400
 
 const vertex = `
   precision highp float;
@@ -88,7 +99,8 @@ function createPivotMarker() {
 }
 
 export class Viewport {
-  private readonly renderer = new WebGLRenderer({ alpha: false })
+  // Ask for the faster GPU on computers with two. Browsers may ignore this; see the README.
+  private readonly renderer = new WebGLRenderer({ alpha: false, powerPreference: 'high-performance' })
   private readonly camera = new PerspectiveCamera(48, 1, 0.01, 1000)
   private readonly viewCamera = this.camera.clone()
   private readonly viewRotation = new Quaternion()
@@ -119,11 +131,20 @@ export class Viewport {
   private frameRequested = false
   private motionFrameRequested = false
   private lastMotionFrame: number | undefined
+  /** When the oldest unanswered draw request was made, to measure frame delays without idle time. */
+  private drawRequestedAt = 0
+  private slowestFrame = 0
+  private dragStartedAt: number | undefined
+  private awaitingFirstMove = false
+  private dragStartSlowest = 0
+  private pivotLookupMs: number | undefined
   private motionSampleStart = 0
   private motionFrameCount = 0
-  private longestMotionFrame = 0
+  private readonly reducedDetail = forceSubsampling
   private readonly motionHistory: number[] = []
   private readonly frameRateLabel: HTMLElement
+  private readonly frameRateStart: HTMLElement
+  private readonly frameRateDetail: HTMLElement
   private readonly frameRateScale: HTMLElement
   private readonly frameRateBars: HTMLElement
   private pickQueue: Promise<unknown> = Promise.resolve()
@@ -134,6 +155,8 @@ export class Viewport {
     onClick: (x: number, y: number) => void,
   ) {
     this.frameRateLabel = frameRate.querySelector<HTMLElement>('#frame-rate-label')!
+    this.frameRateStart = frameRate.querySelector<HTMLElement>('#frame-rate-start')!
+    this.frameRateDetail = frameRate.querySelector<HTMLElement>('#frame-rate-detail')!
     this.frameRateScale = frameRate.querySelector<HTMLElement>('#frame-rate-scale')!
     this.frameRateBars = frameRate.querySelector<HTMLElement>('#frame-rate-bars')!
     this.renderer.outputColorSpace = SRGBColorSpace
@@ -158,10 +181,12 @@ export class Viewport {
     const touchPointers = new Set<number>()
     const beginOrbit = (pointer?: number) => {
       orbit = undefined
-      if (pointer === undefined || !this.geometry) return
+      if (pointer === undefined || !this.geometry || skipPivotLookup) return
+      const lookupStart = performance.now()
       const gesture = { pointer, revision: this.orbitRevision, started: false, point: undefined as number | undefined }
       orbit = gesture
       void this.findOrbitPoint().then(point => {
+        this.pivotLookupMs = performance.now() - lookupStart
         if (orbit !== gesture || gesture.revision !== this.orbitRevision || point === undefined) return
         gesture.point = point
         if (gesture.started) {
@@ -192,6 +217,7 @@ export class Viewport {
       startMouseMode(mouse, mousePointer)
     }
     canvas.addEventListener('pointerdown', event => {
+      this.awaitingFirstMove = true
       this.setPivotVisible(false)
       start = event.button === 0 && event.isPrimary ? { x: event.clientX, y: event.clientY, id: event.pointerId } : undefined
       if (event.pointerType === 'touch') {
@@ -218,6 +244,11 @@ export class Viewport {
       if (current !== undefined && previous !== current) switchMouseMode(event, current)
     })
     canvas.addEventListener('pointermove', event => {
+      if (this.awaitingFirstMove && event.buttons) {
+        this.awaitingFirstMove = false
+        this.dragStartedAt = performance.now()
+        this.dragStartSlowest = 0
+      }
       if (!orbit || event.pointerId !== orbit.pointer || orbit.started || orbit.revision !== this.orbitRevision) return
       orbit.started = true
       if (orbit.point !== undefined) this.setOrbitPivot(orbit.point)
@@ -305,12 +336,12 @@ export class Viewport {
     this.frameRateBars.replaceChildren()
     this.frameRateScale.textContent = '60'
     this.frameRateLabel.textContent = 'Move view to measure FPS'
-    this.frameRate.hidden = false
+    this.showDetail(this.reducedDetail && this.motionGeometry ? `sample of ${this.motionPointCount()} points` : 'all points')
     this.reset()
   }
 
   private createMotionGeometry(full: BufferGeometry, pointCount: number) {
-    if (pointCount <= motionPointBudget) return
+    if (pointCount <= motionPointBudget || skipSubsampling) return
 
     const stride = Math.ceil(pointCount / motionPointBudget)
     const indices = new Uint32Array(Math.ceil(pointCount / stride))
@@ -327,6 +358,11 @@ export class Viewport {
     full.computeBoundingSphere()
     preview.boundingSphere = full.boundingSphere
     return preview
+  }
+
+  /** The GPU the browser renders with. */
+  get gpu(): GpuInfo {
+    return describeGpu(this.renderer.getContext())
   }
 
   reset() {
@@ -487,11 +523,13 @@ export class Viewport {
     this.motionFrameRequested ||= cameraMoved && this.geometry !== undefined
     if (this.frameRequested) return
     this.frameRequested = true
+    this.drawRequestedAt = performance.now()
     requestAnimationFrame(time => {
       // Keep easing between input events, with no animation loop once the camera settles.
       const cameraAdvanced = this.controls.enabled && this.controls.update()
       this.frameRequested = false
-      if (this.motionFrameRequested && this.motionGeometry) {
+      const motionGeometry = this.reducedDetail ? this.motionGeometry : undefined
+      if (this.motionFrameRequested && motionGeometry) {
         window.clearTimeout(this.motionTimer)
         this.motionTimer = window.setTimeout(() => {
           this.motionTimer = undefined
@@ -501,7 +539,7 @@ export class Viewport {
       if (this.points && this.geometry) {
         this.points.geometry = this.motionTimer === undefined
           ? this.geometry
-          : this.motionGeometry ?? this.geometry
+          : motionGeometry ?? this.geometry
       }
       if (this.pivotMarker.visible) {
         this.pivotMarker.position.copy(this.controls.target)
@@ -511,10 +549,36 @@ export class Viewport {
         this.pivotMarker.scale.setScalar(52 * viewHeight / screenHeight)
       }
       this.renderer.render(this.scene, this.syncViewCamera())
+      this.recordFrameDelay(performance.now())
       if (this.motionFrameRequested) this.recordMotionFrame(time)
       this.motionFrameRequested = false
       if (cameraAdvanced) this.draw()
     })
+  }
+
+  /**
+   * The time from a draw request to the end of its frame: how long the view lags
+   * behind the input. Unlike the gap between frames, this leaves out idle time.
+   */
+  private recordFrameDelay(now: number) {
+    const delay = now - this.drawRequestedAt
+    this.slowestFrame = Math.max(this.slowestFrame, delay)
+    if (this.dragStartedAt === undefined) return
+    if (now - this.dragStartedAt > dragStartWindowMs) {
+      this.dragStartedAt = undefined
+      const pivot = this.pivotLookupMs === undefined ? 'skipped' : this.pivotLookupMs.toFixed(0) + ' ms'
+      this.frameRateStart.textContent = `Drag start: slowest frame ${this.dragStartSlowest.toFixed(0)} ms · pivot lookup ${pivot}`
+      return
+    }
+    this.dragStartSlowest = Math.max(this.dragStartSlowest, delay)
+  }
+
+  private motionPointCount() {
+    return new Intl.NumberFormat().format(this.motionGeometry?.index?.count ?? 0)
+  }
+
+  private showDetail(text: string) {
+    this.frameRateDetail.textContent = 'While moving: ' + text
   }
 
   private recordMotionFrame(time: number) {
@@ -524,18 +588,16 @@ export class Viewport {
     if (previous === undefined || time - previous > 500) {
       this.motionSampleStart = time
       this.motionFrameCount = 0
-      this.longestMotionFrame = 0
+      this.slowestFrame = 0
       return
     }
 
     this.motionFrameCount++
-    this.longestMotionFrame = Math.max(this.longestMotionFrame, time - previous)
     const elapsed = time - this.motionSampleStart
     if (elapsed < 250) return
 
     const fps = Math.round(this.motionFrameCount * 1000 / elapsed)
-    const maxFrame = this.longestMotionFrame.toFixed(1)
-    this.frameRateLabel.textContent = `${fps} FPS · ${maxFrame} ms max`
+    this.frameRateLabel.textContent = `${fps} FPS · slowest frame ${this.slowestFrame.toFixed(0)} ms`
     this.motionHistory.push(fps)
     if (this.motionHistory.length > 40) this.motionHistory.shift()
     const ceiling = Math.max(60, Math.ceil(Math.max(...this.motionHistory) / 60) * 60)
@@ -547,7 +609,7 @@ export class Viewport {
     }))
     this.motionSampleStart = time
     this.motionFrameCount = 0
-    this.longestMotionFrame = 0
+    this.slowestFrame = 0
   }
 
   private async findOrbitPoint() {

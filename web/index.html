@@ -23,8 +23,12 @@
         <p>Open a project or a LAS/LAZ file.</p>
       </div>
       <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
+      <p id="gpu-warning" class="gpu-warning" role="alert" hidden></p>
       <div id="frame-rate" class="frame-rate" hidden>
+        <p id="gpu-name" class="gpu-name"></p>
         <p id="frame-rate-label"></p>
+        <p id="frame-rate-start"></p>
+        <p id="frame-rate-detail"></p>
         <div class="frame-rate-chart" aria-hidden="true">
           <span id="frame-rate-scale"></span>
           <div id="frame-rate-bars" class="frame-rate-bars"></div>
