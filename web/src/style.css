@@ -123,7 +123,8 @@ kbd {
 #viewport:focus-visible { outline: 2px solid var(--accent); outline-offset: -2px; }
 #viewport[data-pointer-focus]:focus { outline: none; }
 #viewport canvas { display: block; position: absolute; inset: 0; touch-action: none; }
-#viewport .lasso-overlay { z-index: 1; width: 100%; height: 100%; cursor: crosshair; }
+#viewport .lasso-overlay { z-index: 1; width: 100%; height: 100%; pointer-events: none; }
+#viewport[data-lasso="replace"] canvas, #viewport[data-lasso="add"] canvas, #viewport[data-lasso="subtract"] canvas { cursor: crosshair; }
 #viewport .viewport-crosshair { inset: auto; z-index: 1; pointer-events: none; image-rendering: pixelated; }
 .empty { position: absolute; z-index: 1; inset: 0; display: grid; place-items: center; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
 .tools, .view-tools, .notices, .bottom, .hint, .frame-rate { position: absolute; z-index: 2; }

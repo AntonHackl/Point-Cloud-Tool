@@ -1,6 +1,6 @@
 import {
   Box3, BufferAttribute, BufferGeometry, CylinderGeometry, DataTexture, DynamicDrawUsage, GLSL3, Group, IntType, Matrix4,
-  Mesh, MeshBasicMaterial, NoBlending, RGBAFormat, UnsignedByteType,
+  MOUSE, Mesh, MeshBasicMaterial, NoBlending, RGBAFormat, UnsignedByteType,
   PerspectiveCamera, Points, Quaternion, RawShaderMaterial, Scene, SRGBColorSpace,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, WebGLRenderTarget,
 } from 'three'
@@ -8,8 +8,18 @@ import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { Crosshair } from './crosshair'
 import { describeGpu, type GpuInfo } from './gpu'
 import { rasterizeLasso, type LassoPoint } from './lasso'
+import { combineSelection, type SelectionOp } from './polygon'
 
 export type Bounds = [[number, number, number], [number, number, number]]
+
+/** A polygon as it was drawn: its screen mask, the camera at the time, and its operation. */
+type LassoPolygon = {
+  raster: NonNullable<ReturnType<typeof rasterizeLasso>>
+  matrix: Matrix4['elements']
+  width: number
+  height: number
+  op: SelectionOp
+}
 
 /** Width of the label color texture. Group `g` sits at column `g % width`, row `g / width`. */
 const labelTextureWidth = 4096
@@ -130,12 +140,9 @@ export class Viewport {
   private geometry: BufferGeometry | undefined
   private motionGeometry: BufferGeometry | undefined
   private readonly lassoMask = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
-  private lassoProjection?: {
-    raster: NonNullable<ReturnType<typeof rasterizeLasso>>
-    matrix: Matrix4['elements']
-    width: number
-    height: number
-  }
+  /** The polygons that make up the selection, replayed when the filter changes. */
+  private lassoPolygons: LassoPolygon[] = []
+  private lassoTool = false
   private lassoCount = 0
   private flashRevision = 0
   private motionTimer: number | undefined
@@ -214,7 +221,8 @@ export class Viewport {
     }
     const startMouseMode = (event: OrbitMouseStart, pointer: number) => {
       const modified = event.ctrlKey || event.metaKey || event.shiftKey
-      const rotates = modified ? event.button === 2 : event.button === 0
+      // In the Lasso tool, left clicks place corners and the middle button orbits.
+      const rotates = this.lassoTool ? event.button === 1 : modified ? event.button === 2 : event.button === 0
       beginOrbit(rotates ? pointer : undefined)
     }
     const switchMouseMode = (event: MouseEvent, button: number) => {
@@ -340,7 +348,7 @@ export class Viewport {
     this.geometry.setAttribute('color', new BufferAttribute(colors ?? new Uint8Array(positions.length), 3, true))
     this.geometry.setAttribute('group', this.groupAttribute(new Uint32Array(count)))
     this.geometry.setAttribute('lassoSelected', new BufferAttribute(new Uint8Array(count), 1).setUsage(DynamicDrawUsage))
-    this.lassoProjection = undefined
+    this.lassoPolygons = []
     this.lassoCount = 0
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
     this.display.uniforms.useColors.value = colors !== undefined
@@ -506,61 +514,65 @@ export class Viewport {
     this.draw()
   }
 
-  setLassoActive(active: boolean) {
-    this.orbitRevision++
-    this.controls.enabled = !active
-    if (!active) return
-    this.controls.enableDamping = false
-    this.controls.update()
-    this.controls.enableDamping = true
-    this.setPivotVisible(false)
-    this.motionFrameRequested = false
-    this.lastMotionFrame = undefined
-    window.clearTimeout(this.motionTimer)
-    this.motionTimer = undefined
-    this.draw()
+  /** In the Lasso tool the middle button orbits, because left clicks place corners. */
+  setLassoTool(active: boolean) {
+    this.lassoTool = active
+    this.controls.mouseButtons.MIDDLE = active ? MOUSE.ROTATE : MOUSE.DOLLY
   }
 
-  previewLasso(path: readonly LassoPoint[], activeTreeOnly: boolean) {
+  /** Changes the selection by a polygon in screen coordinates, through the depth of the view. */
+  applyLasso(path: readonly LassoPoint[], op: SelectionOp, activeTreeOnly: boolean) {
     const width = this.container.clientWidth
     const height = this.container.clientHeight
     const raster = this.lassoMask && rasterizeLasso(this.lassoMask, path, width, height)
+    if (!raster) return this.lassoCount
     const camera = this.syncViewCamera()
     camera.updateMatrixWorld()
-    this.lassoProjection = raster ? {
-      raster, width, height,
+    const polygon: LassoPolygon = {
+      raster, width, height, op,
       matrix: new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements,
-    } : undefined
+    }
+    if (op === 'replace') this.lassoPolygons = []
+    this.lassoPolygons.push(polygon)
     return this.filterLasso(activeTreeOnly)
   }
 
+  clearLasso() {
+    this.lassoPolygons = []
+    return this.filterLasso(false)
+  }
+
+  /** Rebuilds the selection from its polygons, optionally only inside the highlighted group. */
   filterLasso(activeTreeOnly: boolean) {
     if (!this.geometry) return 0
     const attribute = this.geometry.getAttribute('lassoSelected')
-    const selected = attribute.array
-    if (this.lassoCount) selected.fill(0)
+    const selected = attribute.array as Uint8Array
+    const xyz = this.geometry.getAttribute('position').array
+    const groups = this.geometry.getAttribute('group').array
+    const group = this.display.uniforms.selectedGroup.value
+    const allowed = (i: number) => !activeTreeOnly || (group !== 0 && groups[i] === group)
     let count = 0
-    if (this.lassoProjection) {
-      const { raster, matrix, width, height } = this.lassoProjection
-      const xyz = this.geometry.getAttribute('position').array
-      const groups = this.geometry.getAttribute('group').array
-      const group = this.display.uniforms.selectedGroup.value
-      for (let i = 0; i < selected.length; i++) {
-        if (activeTreeOnly && (group === 0 || groups[i] !== group)) continue
+    if (!this.lassoPolygons.length) {
+      if (this.lassoCount) for (let i = 0; i < selected.length; i++) if (selected[i] === 1) selected[i] = 0
+    }
+    for (const [index, polygon] of this.lassoPolygons.entries()) {
+      const { raster, matrix, width, height } = polygon
+      const inside = (i: number) => {
+        if (!allowed(i)) return false
         const x = xyz[3 * i], y = xyz[3 * i + 1], z = xyz[3 * i + 2]
         const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15]
-        if (w <= 0) continue
+        if (w <= 0) return false
         const screenX = ((matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w + 1) * width / 2
         const column = Math.floor(screenX) - raster.left
-        if (column < 0 || column >= raster.width) continue
+        if (column < 0 || column >= raster.width) return false
         const screenY = (1 - (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w) * height / 2
         const row = Math.floor(screenY) - raster.top
-        if (row < 0 || row >= raster.height || raster.pixels[(row * raster.width + column) * 4 + 3] < 128) continue
+        if (row < 0 || row >= raster.height || raster.pixels[(row * raster.width + column) * 4 + 3] < 128) return false
         const clipZ = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]
-        if (clipZ < -w || clipZ > w) continue
-        selected[i] = 1
-        count++
+        return clipZ >= -w && clipZ <= w
       }
+      // The first polygon always starts the selection over.
+      count = combineSelection(selected, index === 0 ? 'replace' : polygon.op, inside)
     }
     if (count || this.lassoCount) {
       attribute.needsUpdate = true

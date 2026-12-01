@@ -1,4 +1,6 @@
-export type LassoPoint = { x: number; y: number }
+import { clickAction, operationFor, snapsToStart, type Point2, type SelectionOp } from './polygon'
+
+export type LassoPoint = Point2
 
 function tracePath(context: CanvasRenderingContext2D, points: readonly LassoPoint[]) {
   context.beginPath()
@@ -29,103 +31,237 @@ export function rasterizeLasso(
   return { left, top, width: maskWidth, height: maskHeight, pixels: context.getImageData(0, 0, maskWidth, maskHeight).data }
 }
 
+export type LassoState = {
+  /** The Lasso tool is on. Polygons can also be started with Shift or Ctrl while it is off. */
+  tool: boolean
+  /** Corners of the polygon in progress, 0 when none. */
+  corners: number
+  /** The operation of the polygon in progress, or of the next one at the cursor. */
+  op: SelectionOp
+}
+
+export type LassoHandlers = {
+  /** Whether a polygon may start now, for example not while a move waits for its target. */
+  canStart(): boolean
+  finish(path: readonly LassoPoint[], op: SelectionOp): void
+  change(state: LassoState): void
+}
+
+const colors: Record<SelectionOp, { line: string; fill: string }> = {
+  replace: { line: '#ff85c8', fill: 'rgba(255, 133, 200, 0.14)' },
+  add: { line: '#8fd6a8', fill: 'rgba(143, 214, 168, 0.14)' },
+  subtract: { line: '#ffb07a', fill: 'rgba(255, 176, 122, 0.14)' },
+}
+
+/**
+ * Polygon selection on top of the view. Left clicks place corners. While a
+ * polygon is in progress the view doesn't move, because the corners are fixed
+ * on screen; otherwise right-drag pans, middle-drag orbits, and scroll zooms.
+ */
 export class Lasso {
   private readonly canvas = document.createElement('canvas')
   private readonly context = this.canvas.getContext('2d')
   private points: LassoPoint[] = []
   private cursor?: LassoPoint
+  private tool = false
+  private op: SelectionOp = 'replace'
+  private hoverOp: SelectionOp = 'replace'
+  private rightDown?: { x: number; y: number; id: number }
 
-  constructor(container: HTMLElement, private readonly preview: (points: readonly LassoPoint[], draftVertexCount?: number) => void) {
+  constructor(private readonly container: HTMLElement, private readonly handlers: LassoHandlers) {
     this.canvas.className = 'lasso-overlay'
-    this.canvas.hidden = true
     this.canvas.setAttribute('aria-hidden', 'true')
     container.append(this.canvas)
-    this.canvas.addEventListener('click', event => {
-      if (event.button !== 0) return
-      const rect = this.canvas.getBoundingClientRect()
-      if (!this.points.length) {
-        this.canvas.width = Math.round(rect.width)
-        this.canvas.height = Math.round(rect.height)
-      }
-      this.cursor = undefined
-      this.points.push(this.position(event))
-      this.drawOutline()
-      this.preview(this.points, this.points.length)
-    })
-    this.canvas.addEventListener('pointermove', event => {
-      if (!this.points.length) return
-      this.cursor = this.position(event)
-      this.drawOutline()
-    })
-    this.canvas.addEventListener('pointerleave', () => {
+    // Capture on the container runs before the view's own handlers, so the lasso
+    // can claim a click before it turns into navigation.
+    container.addEventListener('pointerdown', event => this.pointerDown(event), { capture: true })
+    container.addEventListener('pointerup', event => this.pointerUp(event), { capture: true })
+    container.addEventListener('pointermove', event => this.pointerMove(event), { capture: true })
+    container.addEventListener('wheel', event => {
+      if (this.drafting) event.stopPropagation()
+    }, { capture: true })
+    container.addEventListener('contextmenu', event => event.preventDefault())
+    container.addEventListener('pointerleave', () => {
       if (!this.cursor) return
       this.cursor = undefined
-      this.drawOutline()
+      this.draw()
     })
-    this.canvas.addEventListener('contextmenu', event => {
-      event.preventDefault()
-      this.finish()
-    })
-    new ResizeObserver(() => this.cancelDraft()).observe(container)
+    new ResizeObserver(() => {
+      this.resize()
+      this.cancelDraft()
+    }).observe(container)
   }
 
-  setActive(active: boolean) {
+  get drafting() {
+    return this.points.length > 0
+  }
+
+  get state(): LassoState {
+    return { tool: this.tool, corners: this.points.length, op: this.drafting ? this.op : this.hoverOp }
+  }
+
+  setTool(active: boolean) {
+    if (active === this.tool) return
+    this.tool = active
     if (!active) this.cancelDraft()
-    this.canvas.hidden = !active
+    this.update()
   }
 
+  /** Closes the polygon in progress and selects what it encloses. */
   finish() {
     if (this.points.length < 3) return
-    this.preview(this.points)
-    this.clearOutline()
+    const path = this.points
+    const op = this.op
+    this.clear()
+    this.handlers.finish(path, op)
+    this.update()
+  }
+
+  removeLastCorner() {
+    if (!this.points.length) return
+    this.points.pop()
+    this.update()
   }
 
   cancelDraft() {
     if (!this.points.length) return
-    this.clearOutline()
-    this.preview([])
+    this.clear()
+    this.update()
+  }
+
+  private clear() {
+    this.points = []
+    this.rightDown = undefined
   }
 
   private position(event: MouseEvent): LassoPoint {
-    const rect = this.canvas.getBoundingClientRect()
+    const rect = this.container.getBoundingClientRect()
     return {
-      x: Math.max(0, Math.min(this.canvas.width, event.clientX - rect.left)),
-      y: Math.max(0, Math.min(this.canvas.height, event.clientY - rect.top)),
+      x: Math.max(0, Math.min(rect.width, event.clientX - rect.left)),
+      y: Math.max(0, Math.min(rect.height, event.clientY - rect.top)),
     }
   }
 
-  private previewPath() {
-    return this.cursor ? [...this.points, this.cursor] : this.points
+  private onCanvas(event: PointerEvent) {
+    return event.target instanceof HTMLCanvasElement
   }
 
-  private drawOutline() {
+  private claim(event: PointerEvent) {
+    event.stopPropagation()
+    event.preventDefault()
+  }
+
+  private pointerDown(event: PointerEvent) {
+    if (!this.onCanvas(event) || event.pointerType === 'touch') return
+    if (this.drafting) {
+      // The view stays still while corners are being placed.
+      this.claim(event)
+      if (event.button === 0) this.addCorner(this.position(event))
+      else if (event.button === 2) this.rightDown = { x: event.clientX, y: event.clientY, id: event.pointerId }
+      return
+    }
+    if (event.button !== 0) return
+    const op = operationFor(event)
+    // Shift or Ctrl starts a polygon from the normal view; plain clicks there select.
+    if (!this.tool && op === 'replace') return
+    if (!this.handlers.canStart()) return
+    this.claim(event)
+    this.op = op
+    this.addCorner(this.position(event))
+  }
+
+  private pointerUp(event: PointerEvent) {
+    const down = this.rightDown
+    if (!down || event.button !== 2 || down.id !== event.pointerId) return
+    this.rightDown = undefined
+    this.claim(event)
+    if (Math.hypot(event.clientX - down.x, event.clientY - down.y) <= 4) this.finish()
+  }
+
+  private pointerMove(event: PointerEvent) {
+    if (!this.onCanvas(event) && !this.drafting) return
+    const hoverOp = operationFor(event)
+    const changed = hoverOp !== this.hoverOp
+    this.hoverOp = hoverOp
+    if (this.drafting || this.tool || hoverOp !== 'replace') {
+      this.cursor = this.position(event)
+      this.draw()
+    } else if (this.cursor) {
+      this.cursor = undefined
+      this.draw()
+    }
+    if (changed) this.update()
+  }
+
+  private addCorner(point: LassoPoint) {
+    if (clickAction(this.points, point) === 'finish') {
+      this.finish()
+      return
+    }
+    this.points.push(point)
+    this.cursor = point
+    this.update()
+  }
+
+  private update() {
+    const state = this.state
+    this.container.dataset.lasso = state.tool || state.corners || state.op !== 'replace' ? state.op : ''
+    this.draw()
+    this.handlers.change(state)
+  }
+
+  private resize() {
+    const rect = this.container.getBoundingClientRect()
+    this.canvas.width = Math.round(rect.width)
+    this.canvas.height = Math.round(rect.height)
+  }
+
+  private draw() {
     const context = this.context
     if (!context) return
     context.clearRect(0, 0, this.canvas.width, this.canvas.height)
-    context.fillStyle = 'rgba(255, 133, 200, 0.14)'
-    context.strokeStyle = '#ff85c8'
-    context.lineWidth = 2
-    const path = this.previewPath()
-    if (path.length >= 3) {
-      tracePath(context, path)
-      context.fill('evenodd')
-    }
-    context.beginPath()
-    context.moveTo(this.points[0].x, this.points[0].y)
-    for (const point of path.slice(1)) context.lineTo(point.x, point.y)
-    context.stroke()
-    context.fillStyle = '#ff85c8'
-    for (const point of this.points) {
+    const op = this.drafting ? this.op : this.hoverOp
+    const { line, fill } = colors[op]
+    const cursor = this.cursor
+    if (this.drafting) {
+      const snapped = snapsToStart(this.points, cursor)
+      const path = cursor && !snapped ? [...this.points, cursor] : this.points
+      context.fillStyle = fill
+      context.strokeStyle = line
+      context.lineWidth = 2
+      if (path.length >= 3) {
+        tracePath(context, path)
+        context.fill('evenodd')
+      }
       context.beginPath()
-      context.arc(point.x, point.y, 3, 0, 2 * Math.PI)
-      context.fill()
+      context.moveTo(path[0].x, path[0].y)
+      for (const point of path.slice(1)) context.lineTo(point.x, point.y)
+      context.stroke()
+      // The closing edge, dashed until the polygon is finished.
+      if (path.length >= 3) {
+        context.setLineDash([5, 4])
+        context.beginPath()
+        context.moveTo(path[path.length - 1].x, path[path.length - 1].y)
+        context.lineTo(path[0].x, path[0].y)
+        context.stroke()
+        context.setLineDash([])
+      }
+      context.fillStyle = line
+      for (const point of this.points) {
+        context.beginPath()
+        context.arc(point.x, point.y, 3, 0, 2 * Math.PI)
+        context.fill()
+      }
+      if (snapped) {
+        context.beginPath()
+        context.arc(this.points[0].x, this.points[0].y, 8, 0, 2 * Math.PI)
+        context.stroke()
+      }
+    }
+    if (cursor && op !== 'replace') {
+      context.font = '600 16px system-ui, sans-serif'
+      context.fillStyle = line
+      context.fillText(op === 'add' ? '+' : '−', cursor.x + 10, cursor.y - 8)
     }
   }
-
-  private clearOutline() {
-    this.cursor = undefined
-    this.points = []
-    this.context?.clearRect(0, 0, this.canvas.width, this.canvas.height)
-  }
-
 }

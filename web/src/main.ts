@@ -8,6 +8,8 @@ import { Commands, formatChord } from './commands'
 import { EditQueue } from './edit-sync'
 import { InstanceEdits } from './instance-edits'
 import { Lasso } from './lasso'
+import type { SelectionOp } from './polygon'
+import { createStore } from './store'
 import { Toasts } from './toasts'
 import { compareTreeIds, loadReview, type ReviewProgress, type ReviewTree } from './tree-review'
 import type {
@@ -58,11 +60,25 @@ const autosaver = new Autosaver(() => saveSession())
 /** Sends every edit to the server as it happens. */
 const editQueue = new EditQueue(message => editRejected(message))
 
+type SelectionState = {
+  /** The Lasso tool is on. */
+  tool: boolean
+  /** Corners of the polygon being drawn, 0 when none. */
+  corners: number
+  /** How the polygon being drawn, or the next one, changes the selection. */
+  op: SelectionOp
+  /** Selected points. */
+  count: number
+}
+/** The point selection. The UI re-renders whenever it changes. */
+const selection = createStore<SelectionState>({ tool: false, corners: 0, op: 'replace', count: 0 })
+const lassoTool = () => selection.get().tool
+const drafting = () => selection.get().corners > 0
+const selectedCount = () => selection.get().count
+
 let cloud: Cloud | undefined
 let viewport: Viewport
 let lasso: Lasso
-let lassoActive = false
-let lassoHasOutline = false
 let opening = false
 let downloading: 'project' | 'laz' | undefined
 let treeEditPending = false
@@ -83,7 +99,6 @@ let reviewRows: ReviewTree[] = []
 let reviewRequest = 0
 let reviewLoading = false
 const editedFields = new Map<number, InstanceEdits>()
-let lassoPointCount = 0
 let moveSelection: Uint32Array | undefined
 let colorRequest = 0
 let groupRequest = 0
@@ -98,16 +113,13 @@ let preferLabels = true
 try {
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y) => { void selectPoint(x, y) })
   showGpu()
-  lasso = new Lasso(viewportContainer, (path, draftVertexCount) => {
-    lassoHasOutline = path.length > 0
-    finishLassoButton.disabled = (draftVertexCount ?? 0) < 3
-    if (draftVertexCount === undefined) {
-      showLassoCount(viewport.previewLasso(path, lassoTree.checked))
-    } else if (draftVertexCount === 1) {
-      showLassoCount(viewport.previewLasso([], false))
-    }
+  lasso = new Lasso(viewportContainer, {
+    canStart: () => !!cloud && !opening && !treeEditPending && !moveSelection,
+    finish: (path, op) => showLassoCount(viewport.applyLasso(path, op, lassoTree.checked)),
+    change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
   })
-  lassoButton.addEventListener('click', () => setLassoActive(!lassoActive))
+  selection.subscribe(() => renderUi())
+  lassoButton.addEventListener('click', () => setLassoActive(!lassoTool()))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   lassoTree.addEventListener('change', () => showLassoCount(viewport.filterLasso(lassoTree.checked)))
   undoButton.addEventListener('click', () => changeHistory('undo'))
@@ -252,7 +264,10 @@ function renderUi() {
   reset.disabled = color.disabled = scale.disabled = instanceField.disabled = !loaded
   tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
   tabs.instances.disabled = !loaded
-  pivotCrosshair.hidden = !loaded || lassoActive
+  pivotCrosshair.hidden = !loaded || drafting()
+  lassoButton.setAttribute('aria-pressed', String(lassoTool()))
+  finishLassoButton.hidden = !drafting()
+  finishLassoButton.disabled = selection.get().corners < 3
   undoButton.disabled = busy || !activeEdits?.canUndo
   redoButton.disabled = busy || !activeEdits?.canRedo
   exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = busy || !!downloading || !cloud
@@ -270,15 +285,15 @@ function actionModel(): ActionBarModel {
   const edits = activeEdits
   if (!edits || opening || treeEditPending) return { kind: 'hidden' }
   if (moveSelection) return { kind: 'move', count: moveSelection.length }
-  if (lassoPointCount > 0) {
+  if (selectedCount() > 0) {
     if (mode === 'semantic') {
       const classes = classCatalog.map(({ group, label }) => {
         const entry = activeClasses.get(label)
         return { group, name: entry?.name ?? 'Class ' + label, color: entry?.color ?? GREY, key: entry?.key }
       })
-      return { kind: 'classes', count: lassoPointCount, classes }
+      return { kind: 'classes', count: selectedCount(), classes }
     }
-    return { kind: 'instances', count: lassoPointCount, labels: !!activeFieldInfo()?.treeEdits }
+    return { kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits }
   }
   if (mode === 'instances' && activeGroup) {
     const label = edits.instances.get(activeGroup)?.label
@@ -298,17 +313,24 @@ function renderHint() {
   if (moveSelection) {
     title = 'Move'
     parts.push(['Click', 'the destination instance'], ['Esc', 'cancel'])
-  } else if (lassoActive) {
+  } else if (drafting()) {
+    const { op } = selection.get()
+    title = op === 'add' ? 'Lasso +' : op === 'subtract' ? 'Lasso −' : 'Lasso'
+    parts.push(['Click', 'add a corner'], ['Right-click / Enter', 'finish'], ['Click 1st corner', 'close'],
+      ['Backspace', 'remove corner'], ['Esc', 'cancel'])
+  } else if (lassoTool()) {
     title = 'Lasso'
-    parts.push(['Click', 'add a corner'], ['Right-click', 'finish'], ['X / Esc', 'back to view'])
+    parts.push(['Click', 'start a polygon'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Right-drag', 'pan'],
+      ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['X / Esc', 'back to view'])
   } else {
     title = 'View'
-    parts.push(['Drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['C', 'colors'])
+    parts.push(['Drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'],
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['C', 'colors'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
   const heading = document.createElement('b')
   heading.textContent = title
-  hint.dataset.mode = moveSelection ? 'move' : lassoActive ? 'lasso' : 'view'
+  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || drafting() ? 'lasso' : 'view'
   hint.replaceChildren(heading, ...parts.map(([keys, meaning]) => {
     const item = document.createElement('span')
     const key = document.createElement('kbd')
@@ -429,7 +451,7 @@ function renderClasses(edits: InstanceEdits) {
 /** Assigns the class to the lassoed points, or selects the class in the view without a lasso. */
 function chooseClass(group: number) {
   if (!activeEdits || opening || !classCatalog.some(entry => entry.group === group)) return
-  if (lassoPointCount > 0) assignClass(group)
+  if (selectedCount() > 0) assignClass(group)
   else showInstance(activeEdits, group)
 }
 
@@ -635,7 +657,6 @@ function markReviewed() {
 function finishEdit(edits: InstanceEdits, points: Uint32Array, message: string) {
   if (activeField !== undefined) editedFields.set(activeField, edits)
   pickRequest++
-  setLassoActive(false)
   clearLasso()
   refreshEditedField(edits)
   viewport.flash(points)
@@ -644,7 +665,7 @@ function finishEdit(edits: InstanceEdits, points: Uint32Array, message: string) 
 
 function assignClass(group: number) {
   const edits = activeEdits
-  if (mode !== 'semantic' || !edits || activeField === undefined || opening || !lassoPointCount) return
+  if (mode !== 'semantic' || !edits || activeField === undefined || opening || !selectedCount()) return
   const selection = viewport.lassoSelection()
   const changed = edits.move(selection, group)
   const name = className(edits.instances.get(group)!.label)
@@ -887,30 +908,26 @@ function showInstance(edits: InstanceEdits, group: number) {
   renderUi()
 }
 
+/** Turns the Lasso tool on or off. The selection stays either way. */
 function setLassoActive(active: boolean) {
-  if (active === lassoActive) return
-  lassoActive = active
-  finishLassoButton.hidden = !active
+  if (active === lassoTool()) return
   if (active) {
     cancelMove()
     pickRequest++
   }
-  lassoButton.setAttribute('aria-pressed', String(active))
-  lasso.setActive(active)
-  viewport.setLassoActive(active)
-  renderUi()
+  lasso.setTool(active)
+  viewport.setLassoTool(active)
 }
 
 function showLassoCount(count: number) {
-  lassoPointCount = count
-  renderUi()
+  selection.set({ count })
 }
 
+/** Cancels a polygon in progress and clears the selection. */
 function clearLasso() {
   cancelMove()
   lasso.cancelDraft()
-  lassoHasOutline = false
-  showLassoCount(viewport.previewLasso([], false))
+  showLassoCount(viewport.clearLasso())
 }
 
 function clearSelection(label = '') {
@@ -1230,12 +1247,13 @@ function classForKey(key: string) {
   }
 }
 
-/** Escape steps back one level: menu, pending move, lasso tool, selection, selected instance. */
+/** Escape steps back one level: menu, polygon, pending move, lasso tool, selection, selected instance. */
 function stepBack() {
   if (!menu.hidden) closeMenu()
+  else if (drafting()) lasso.cancelDraft()
   else if (moveSelection) cancelMove()
-  else if (lassoActive) setLassoActive(false)
-  else if (lassoPointCount > 0 || lassoHasOutline) clearLasso()
+  else if (lassoTool()) setLassoActive(false)
+  else if (selectedCount() > 0) clearLasso()
   else if (activeGroup) clearSelection()
 }
 
@@ -1246,28 +1264,30 @@ function registerCommands() {
     {
       id: 'back',
       keys: ['Escape'],
-      enabled: () => !menu.hidden || !!moveSelection || lassoActive || lassoPointCount > 0 || lassoHasOutline || !!activeGroup,
+      enabled: () => !menu.hidden || drafting() || !!moveSelection || lassoTool() || selectedCount() > 0 || !!activeGroup,
       run: stepBack,
     },
-    { id: 'mark-reviewed', keys: ['Space'], enabled: () => !lassoActive && !markReviewedButton.disabled, run: markReviewed },
+    { id: 'finish-polygon', keys: ['Enter'], enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
+    { id: 'remove-corner', keys: ['Backspace'], enabled: drafting, run: () => lasso.removeLastCorner() },
+    { id: 'mark-reviewed', keys: ['Space'], enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
     { id: 'review-previous', keys: ['ArrowLeft'], enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
     { id: 'undo', keys: ['Mod+z'], enabled: () => !undoButton.disabled, run: () => changeHistory('undo') },
     { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], enabled: () => !redoButton.disabled, run: () => changeHistory('redo') },
-    { id: 'lasso', keys: ['x'], enabled: () => !lassoButton.disabled, run: () => setLassoActive(!lassoActive) },
+    { id: 'lasso', keys: ['x'], enabled: () => !lassoButton.disabled, run: () => setLassoActive(!lassoTool()) },
     { id: 'active-only', keys: ['a'], enabled: () => !lassoTree.disabled, run: () => lassoTree.click() },
     { id: 'colors', keys: ['c'], enabled: () => !!cloud && !opening, run: toggleColors },
     {
       id: 'move',
       keys: ['m'],
-      enabled: () => instances() && (!!moveSelection || lassoPointCount > 0 || !!activeGroup),
-      run: () => moveSelection ? cancelMove() : lassoPointCount > 0 ? startMove() : startMerge(),
+      enabled: () => instances() && !drafting() && (!!moveSelection || selectedCount() > 0 || !!activeGroup),
+      run: () => moveSelection ? cancelMove() : selectedCount() > 0 ? startMove() : startMerge(),
     },
-    { id: 'split', keys: ['n'], enabled: () => instances() && lassoPointCount > 0 && !moveSelection, run: () => void applyTreeEdit('split') },
+    { id: 'split', keys: ['n'], enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(), run: () => void applyTreeEdit('split') },
     {
       id: 'unassign',
       keys: ['Delete', 'Backspace'],
-      enabled: () => instances() && lassoPointCount > 0 && !moveSelection,
+      enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(),
       run: () => void applyTreeEdit('unassign'),
     },
     ...['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map(key => ({
