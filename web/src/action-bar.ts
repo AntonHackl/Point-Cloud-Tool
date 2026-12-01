@@ -1,6 +1,7 @@
 import { hexColor, type Rgb } from './class-schema'
 
 export type ActionClass = { group: number; name: string; color: Rgb; key?: string }
+export type ActionNeighbour = { group: number; label: string; color: Rgb; key?: string }
 
 /** What the bar offers, derived from the current selection. */
 export type ActionBarModel =
@@ -8,13 +9,13 @@ export type ActionBarModel =
   /** Points are lassoed in Semantic mode. */
   | { kind: 'classes'; count: number; classes: ActionClass[] }
   /** Points are lassoed in Instances mode. `labels` is false for fields that can't create or clear labels. */
-  | { kind: 'instances'; count: number; labels: boolean }
+  | { kind: 'instances'; count: number; labels: boolean; neighbours: ActionNeighbour[] }
   /** An instance is selected in the view, without a lasso. */
   | { kind: 'instance'; label: string; count: number }
   /** A move waits for its destination. */
   | { kind: 'move'; count: number }
 
-export type Action = 'assign' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others'
+export type Action = 'assign' | 'neighbour' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others'
 
 const counts = new Intl.NumberFormat()
 
@@ -84,9 +85,27 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
       break
     }
     case 'instances':
+      items.push(count(counts.format(model.count) + ' selected'), separator())
+      if (model.neighbours.length) {
+        const label = document.createElement('span')
+        label.className = 'action-label'
+        label.textContent = 'Move to'
+        items.push(label)
+        for (const entry of model.neighbours) {
+          const element = button('', 'neighbour', undefined, { title: 'Instance ' + entry.label + (entry.key ? ' (' + entry.key + ')' : '') })
+          element.dataset.group = String(entry.group)
+          element.className = 'action-class'
+          const swatch = document.createElement('span')
+          swatch.className = 'class-swatch'
+          swatch.style.backgroundColor = hexColor(entry.color)
+          element.replaceChildren(...(entry.key ? [key(entry.key)] : []), swatch, entry.label)
+          if (entry.key) element.setAttribute('aria-keyshortcuts', entry.key)
+          items.push(element)
+        }
+        items.push(separator())
+      }
       items.push(
-        count(counts.format(model.count) + ' selected'), separator(),
-        button('Move to…', 'move', 'M'),
+        button(model.neighbours.length ? 'Other…' : 'Move to…', 'move', 'M', { title: 'Click the instance to move the points to' }),
         button('New instance', 'split', 'N', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
         button('Unassign', 'unassign', 'Del', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
         separator(), ...hideButtons(), button('Clear', 'clear', 'Esc'),

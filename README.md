@@ -32,6 +32,8 @@ Press **X** or choose **Lasso** and left-click the corners of a polygon. It sele
 
 The crosshair marks where the view looks for the orbit pivot. When both mouse buttons are held, the most recently pressed button controls navigation. **Esc** steps back: it cancels a polygon, then a move, leaves the Lasso tool, clears the selection, ends the focus, shows hidden points again, and then deselects the class or instance.
 
+**Ctrl+K** (or **Commands** in the top bar) searches every action that can run at the moment, with its key: edits, view and file actions, classes to assign or show, neighbours to move to, instances to go to, colorings, fields, and plots. Type a few letters, pick with the arrow keys, and press **Enter**.
+
 ### Seeing what you edit
 
 The eye in front of each class hides or shows it. **Only**, which appears when you point at a class, shows just that class; click it again to show all. **Show all** and **Hide all** sit above the list. In Instances mode, the same controls appear under **Classes** in the left panel, for the class field last used in Semantic mode. Hidden points can't be clicked or selected, and the lasso drops them from the selection.
@@ -50,6 +52,8 @@ A bar with the fixes for the selection appears at the bottom of the view:
 | Instances | **Move to…**, then click the destination instance | **M** |
 | Instances | **New instance** for the selected points | **N** |
 | Instances | **Unassign** the selected points | **Delete** or **Backspace** |
+
+In Instances mode, the left panel lists the **Neighbours** of the selected instance, nearest first: instances with a point within 1 m of its points, as in Segfix. With a lasso selection, the number keys **1**–**5** move the points to the five nearest neighbours, and the bar at the bottom offers the same; clicking a neighbour in the list does too. Without a selection, a click on a neighbour selects it. Misassigned points usually belong to a tree right next to them, so this is the quickest fix.
 
 In Instances mode, click an instance without a lasso and choose **Merge into…** (**M**) to move all its points to the instance you click next. New instance and Unassign need an integer LAS Extra Bytes field. After each edit, the changed points flash and a message offers **Undo**. The undo and redo buttons in the top bar, **Ctrl+Z**, and **Ctrl+Y** or **Ctrl+Shift+Z** work too (use **Command** in place of **Ctrl** on macOS).
 

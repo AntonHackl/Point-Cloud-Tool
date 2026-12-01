@@ -31,6 +31,7 @@
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3l3 3-3 3"/><path d="M13.5 6H6a4 4 0 0 0 0 8h3"/></svg>
       </button>
       <span id="save-state" class="save-state" role="status" aria-live="polite"></span>
+      <button id="palette-button" class="palette-button" type="button" title="Search all commands (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K">Commands <kbd aria-hidden="true">Ctrl K</kbd></button>
       <div class="menu">
         <button id="menu-button" class="icon-button" type="button" aria-label="File" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">⋯</button>
         <div id="menu" class="menu-list" role="menu" hidden>
@@ -52,6 +53,10 @@
         <div class="class-visibility"><button type="button" data-classes="show">Show all</button><button type="button" data-classes="hide">Hide all</button></div>
         <ul id="class-list" class="list" aria-label="Classes"></ul>
         <button id="edit-classes" type="button">Edit classes…</button>
+      </section>
+      <section id="neighbour-section" class="panel-section" hidden>
+        <div class="panel-head"><h2>Neighbours</h2><span id="neighbour-count" class="muted"></span></div>
+        <ul id="neighbour-list" class="list neighbour-list" aria-label="Neighbouring instances, nearest first"></ul>
       </section>
       <section id="instance-review" class="panel-section" hidden>
         <div class="panel-head"><h2>Review</h2><span id="review-status" class="muted" role="status"></span></div>

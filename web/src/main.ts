@@ -6,7 +6,8 @@ import { openClassEditor } from './class-editor'
 import { hexColor, resolveClasses, type ClassDefinition, type ResolvedClass } from './class-schema'
 import { Commands, formatChord } from './commands'
 import { EditQueue } from './edit-sync'
-import { boxOf, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode } from './focus'
+import { boxOf, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
+import { openPalette, type PaletteItem } from './palette'
 import { InstanceEdits } from './instance-edits'
 import { Lasso } from './lasso'
 import type { SelectionOp } from './polygon'
@@ -115,6 +116,12 @@ let hiddenPoints: { mask: Uint8Array; count: number } | undefined
 /** Hidden class labels, by class field. */
 const hiddenClasses = new Map<number, Set<string>>()
 let instanceBoxes: Float32Array | undefined
+/** Instances touching the selected one, nearest first. The first five get the number keys in Instances mode. */
+let neighbours: Neighbour[] = []
+let neighbourCache: { key: string; result: ReturnType<typeof neighbourhood> } | undefined
+/** Counts edits, so cached neighbour searches know when the labels changed. */
+let editRevision = 0
+const NEIGHBOUR_KEYS = 5
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
 let baseColors = 'grey'
 /** What the per-point color buffer holds, so switching back needs no download. */
@@ -134,6 +141,14 @@ try {
   lassoButton.addEventListener('click', () => setLassoActive(!lassoTool()))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   focusButton.addEventListener('click', cycleFocus)
+  element('neighbour-list').addEventListener('click', event => {
+    const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
+    if (!row || !activeEdits) return
+    const group = Number(row.dataset.neighbour)
+    if (selectedCount() > 0) moveSelectionTo(group)
+    else showInstance(activeEdits, group)
+  })
+  element('palette-button').addEventListener('click', showPalette)
   element('show-hidden').addEventListener('click', showHiddenPoints)
   element('view-top').addEventListener('click', () => viewport.viewFrom('top'))
   element('view-side').addEventListener('click', () => viewport.viewFrom('side'))
@@ -316,7 +331,15 @@ function actionModel(): ActionBarModel {
       })
       return { kind: 'classes', count: selectedCount(), classes }
     }
-    return { kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits }
+    return {
+      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits,
+      neighbours: neighbours.slice(0, NEIGHBOUR_KEYS).map(({ group }, index) => ({
+        group,
+        label: edits.instances.get(group)?.label ?? '?',
+        color: (edits.instances.get(group)?.color ?? GREY) as [number, number, number],
+        key: String(index + 1),
+      })),
+    }
   }
   if (mode === 'instances' && activeGroup) {
     const label = edits.instances.get(activeGroup)?.label
@@ -348,7 +371,7 @@ function renderHint() {
   } else {
     title = 'View'
     parts.push(['Drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['H / Shift+H', 'hide / keep selection'], ['I', 'focus'], ['F', 'frame'], ['C', 'colors'])
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H / Shift+H', 'hide / keep selection'], ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
   const heading = document.createElement('b')
@@ -374,6 +397,7 @@ function runAction(action: Action, group: number) {
     case 'hide': return hideSelection(false)
     case 'hide-others': return hideSelection(true)
     case 'cancel-move': return cancelMove()
+    case 'neighbour': return moveSelectionTo(group)
   }
 }
 
@@ -483,8 +507,7 @@ function updateVisibility() {
   if (focusing) {
     const box = boxOf(instanceBoxes!, focusTarget)
     const xyz = viewport.positions!
-    const touching = box && focusMode === 'neighbours'
-      ? neighbourhood(instances!, xyz, focusTarget, box, instanceBoxes!.length / 6) : undefined
+    const touching = box && focusMode === 'neighbours' ? neighbourhoodOf(focusTarget) : undefined
     for (let point = 0; point < states.length; point++) {
       if (states[point] === HIDDEN) continue
       const visible = focusVisible(focusMode, instances![point], focusTarget, touching?.shown, () => !!touching?.touches(point))
@@ -531,6 +554,78 @@ function setFocus(next: FocusMode, target = focusTarget) {
   focusMode = target ? next : 'normal'
   focusTarget = focusMode === 'normal' ? 0 : target
   updateVisibility()
+}
+
+/** The neighbour search around an instance, cached until the next edit. */
+function neighbourhoodOf(group: number) {
+  const groups = instanceSource()
+  const positions = viewport.positions
+  if (!groups || !positions || !group) return
+  if (!instanceBoxes) computeInstanceBoxes()
+  const box = boxOf(instanceBoxes!, group)
+  if (!box) return
+  const key = group + ':' + editRevision
+  if (neighbourCache?.key !== key) {
+    neighbourCache = { key, result: neighbourhood(groups, positions, group, box, instanceBoxes!.length / 6) }
+  }
+  return neighbourCache.result
+}
+
+/** Lists the neighbours of the selected instance in Instances mode. */
+function updateNeighbours() {
+  neighbours = mode === 'instances' && activeGroup ? neighbourhoodOf(activeGroup)?.neighbours ?? [] : []
+  renderNeighbours()
+}
+
+function renderNeighbours() {
+  const section = element('neighbour-section')
+  const edits = activeEdits
+  section.hidden = mode !== 'instances' || !activeGroup || !edits
+  if (section.hidden || !edits) return
+  const list = element('neighbour-list')
+  element('neighbour-count').textContent = neighbours.length ? 'within 1 m' : 'none within 1 m'
+  list.replaceChildren(...neighbours.map(({ group, distance }, index) => {
+    const item = document.createElement('li')
+    const button = document.createElement('button')
+    const name = document.createElement('span')
+    const swatch = document.createElement('span')
+    const detail = document.createElement('span')
+    const label = edits.instances.get(group)?.label ?? '?'
+    button.type = 'button'
+    button.dataset.neighbour = String(group)
+    button.title = 'With a selection, moves the points to instance ' + label + '; otherwise selects it.'
+    swatch.className = 'class-swatch'
+    swatch.style.backgroundColor = hexColor((edits.instances.get(group)?.color ?? GREY) as [number, number, number])
+    name.className = 'class-name'
+    name.append(swatch, ellipsis('Instance ' + label))
+    detail.className = 'muted class-detail'
+    detail.append(distance < 0.05 ? 'touching' : distance.toFixed(1) + ' m')
+    if (index < NEIGHBOUR_KEYS) {
+      const key = document.createElement('kbd')
+      key.textContent = String(index + 1)
+      key.setAttribute('aria-hidden', 'true')
+      detail.append(key)
+      button.setAttribute('aria-keyshortcuts', String(index + 1))
+    }
+    button.append(name, detail)
+    item.append(button)
+    return item
+  }))
+}
+
+/** Moves the selected points to an instance, as with Move to… and a click on it. */
+function moveSelectionTo(group: number) {
+  const edits = activeEdits
+  const field = activeField
+  if (!edits || field === undefined || mode !== 'instances' || opening || !selectedCount()) return
+  const selection = viewport.lassoSelection()
+  const changed = edits.move(selection, group)
+  if (!changed) {
+    notify('These points already belong to instance ' + edits.instances.get(group)!.label + '.')
+    return
+  }
+  recordEdit(field, 'assign', selection, { label: edits.instances.get(group)!.label })
+  finishEdit(edits, selection, counts.format(changed) + ' points → ' + groupName(edits, group))
 }
 
 /** I, in Instances mode: the selected instance with its neighbours, then alone, then everything. */
@@ -1151,6 +1246,7 @@ function refreshEditedField(edits: InstanceEdits) {
   if (mode === 'semantic') renderClasses(edits)
   viewport.setGroups(edits.groups)
   refreshLabelColors()
+  editRevision++
   if (mode === 'instances' && instanceBoxes) computeInstanceBoxes()
   if (focusMode !== 'normal' || hiddenSet()?.size) updateVisibility()
   if (activeGroup) showInstance(edits, activeGroup)
@@ -1189,6 +1285,7 @@ function showInstance(edits: InstanceEdits, group: number) {
     }
   }
   if (mode === 'instances' && instanceFocus() && group !== focusTarget) setFocus(focusMode, group)
+  if (mode === 'instances') updateNeighbours()
   if (reviewProgress) {
     if (reviewProgress.current !== instance.label) sessionChanged()
     reviewProgress.current = instance.label
@@ -1223,6 +1320,7 @@ function clearSelection(label = '') {
   activeGroup = 0
   clearLasso()
   if (mode === 'instances' && instanceFocus()) setFocus('normal')
+  updateNeighbours()
   viewport.highlight(0)
   selectionInfo.textContent = label
   for (const button of classList.querySelectorAll<HTMLButtonElement>('button[aria-current="true"]')) {
@@ -1440,6 +1538,9 @@ async function updateInstanceField(keepStatus = false) {
   instanceBoxes = undefined
   focusMode = 'normal'
   focusTarget = 0
+  neighbours = []
+  neighbourCache = undefined
+  renderNeighbours()
   updateVisibility()
   element('visible-classes').hidden = true
   viewport.showLabels(false)
@@ -1580,6 +1681,79 @@ function stepBack() {
   else if (activeGroup) clearSelection()
 }
 
+/** Ctrl+K: every command that can run now, plus classes, instances, colorings, fields, and plots. */
+function showPalette() {
+  if (!cloud || opening) return
+  closeMenu()
+  const items: PaletteItem[] = commands.available().map(command => ({
+    label: command.label!,
+    keys: command.keys.map(key => formatChord(key)).join(' / ') || undefined,
+    run: () => command.run(),
+  }))
+  const edits = activeEdits
+  if (edits && mode === 'semantic') {
+    for (const { group, label } of classCatalog) {
+      const entry = activeClasses.get(label)
+      const name = entry?.name ?? 'Class ' + label
+      if (selectedCount() > 0) items.push({ section: 'Assign', label: name, keys: entry?.key, run: () => assignClass(group) })
+      items.push({ section: 'Show only', label: name, run: () => toggleClass(label, true) })
+    }
+  }
+  if (edits && mode === 'instances') {
+    if (selectedCount() > 0) {
+      for (const [index, { group }] of neighbours.entries()) {
+        items.push({
+          section: 'Move to', label: 'Instance ' + edits.instances.get(group)?.label,
+          keys: index < NEIGHBOUR_KEYS ? String(index + 1) : undefined, run: () => moveSelectionTo(group),
+        })
+      }
+    }
+    const rows = reviewRows.length ? reviewRows : [...edits.instances]
+      .map(([group, instance]) => ({ group, label: instance.label, pointCount: 0 }))
+      .sort(compareTreeIds)
+    for (const { group, label } of rows) {
+      items.push({
+        section: 'Go to', label: 'Instance ' + label,
+        run: () => {
+          if (!activeEdits || !groupCount(activeEdits, group)) return notify('Instance ' + label + ' has no points.')
+          viewport.focusTree(group)
+          showInstance(activeEdits, group)
+        },
+      })
+    }
+  }
+  for (const option of color.options) {
+    if (option.disabled || option.value === color.value) continue
+    items.push({
+      section: 'Colors', label: option.textContent ?? option.value,
+      run: () => {
+        color.value = option.value
+        color.dispatchEvent(new Event('change'))
+      },
+    })
+  }
+  for (const next of ['semantic', 'instances'] as const) {
+    if (next !== mode && !tabs[next].disabled) {
+      items.push({ section: 'Mode', label: next === 'semantic' ? 'Semantic' : 'Instances', run: () => switchMode(next) })
+    }
+  }
+  for (const option of instanceField.options) {
+    if (!option.value || option.value === instanceField.value) continue
+    items.push({
+      section: 'Field', label: option.textContent ?? option.value,
+      run: () => {
+        instanceField.value = option.value
+        instanceField.dispatchEvent(new Event('change'))
+      },
+    })
+  }
+  for (const option of plotPicker.options) {
+    if (!option.value || option.value === cloud.id) continue
+    items.push({ section: 'Open plot', label: option.textContent ?? option.value, run: () => void openPlot(option.value) })
+  }
+  openPalette(items)
+}
+
 function registerCommands() {
   const editing = () => !!activeEdits && !opening && !treeEditPending
   const instances = () => editing() && mode === 'instances'
@@ -1591,32 +1765,54 @@ function registerCommands() {
         || focusMode !== 'normal' || !!hiddenPoints || !!activeGroup,
       run: stepBack,
     },
-    { id: 'finish-polygon', keys: ['Enter'], enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
+    { id: 'palette', keys: ['Mod+k'], whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
+    { id: 'finish-polygon', keys: ['Enter'], label: 'Finish the polygon', enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
     { id: 'remove-corner', keys: ['Backspace'], enabled: drafting, run: () => lasso.removeLastCorner() },
-    { id: 'mark-reviewed', keys: ['Space'], enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
-    { id: 'review-previous', keys: ['ArrowLeft'], enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
-    { id: 'review-next', keys: ['ArrowRight'], enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
-    { id: 'undo', keys: ['Mod+z'], enabled: () => !undoButton.disabled, run: () => changeHistory('undo') },
-    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], enabled: () => !redoButton.disabled, run: () => changeHistory('redo') },
-    { id: 'lasso', keys: ['x'], enabled: () => !lassoButton.disabled, run: () => setLassoActive(!lassoTool()) },
-    { id: 'focus', keys: ['i'], enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
-    { id: 'hide', keys: ['h'], enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(false) },
-    { id: 'hide-others', keys: ['Shift+h'], enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
-    { id: 'frame', keys: ['f'], enabled: () => !!cloud && !opening && !drafting(), run: frameView },
-    { id: 'colors', keys: ['c'], enabled: () => !!cloud && !opening, run: toggleColors },
+    { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
+    { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
+    { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
+    { id: 'undo', keys: ['Mod+z'], label: 'Undo', enabled: () => !undoButton.disabled, run: () => changeHistory('undo') },
+    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo', enabled: () => !redoButton.disabled, run: () => changeHistory('redo') },
+    { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setLassoActive(!lassoTool()) },
+    { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
+    { id: 'hide', keys: ['h'], label: 'Hide the selected points', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(false) },
+    { id: 'hide-others', keys: ['Shift+h'], label: 'Hide everything except the selection', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
+    { id: 'frame', keys: ['f'], label: 'Frame the selection or instance', enabled: () => !!cloud && !opening && !drafting(), run: frameView },
+    { id: 'colors', keys: ['c'], label: 'Switch colors: labels ↔ other', enabled: () => !!cloud && !opening, run: toggleColors },
     {
       id: 'move',
       keys: ['m'],
+      label: 'Move to… / merge into…',
       enabled: () => instances() && !drafting() && (!!moveSelection || selectedCount() > 0 || !!activeGroup),
       run: () => moveSelection ? cancelMove() : selectedCount() > 0 ? startMove() : startMerge(),
     },
-    { id: 'split', keys: ['n'], enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(), run: () => void applyTreeEdit('split') },
+    { id: 'split', keys: ['n'], label: 'New instance from the selection', enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(), run: () => void applyTreeEdit('split') },
     {
       id: 'unassign',
       keys: ['Delete', 'Backspace'],
+      label: 'Unassign the selected points',
       enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(),
       run: () => void applyTreeEdit('unassign'),
     },
+    ...Array.from({ length: NEIGHBOUR_KEYS }, (_, index) => ({
+      id: 'neighbour-' + (index + 1),
+      keys: [String(index + 1)],
+      enabled: () => instances() && selectedCount() > 0 && !drafting() && !moveSelection && !!neighbours[index],
+      run: () => moveSelectionTo(neighbours[index].group),
+    })),
+    { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
+    { id: 'view-top', keys: [], label: 'View from the top', enabled: () => !!cloud, run: () => viewport.viewFrom('top') },
+    { id: 'view-side', keys: [], label: 'View from the side', enabled: () => !!cloud, run: () => viewport.viewFrom('side') },
+    { id: 'start-review', keys: [], label: 'Start review', enabled: () => !startReviewButton.hidden && !startReviewButton.disabled && mode === 'instances', run: () => void startReview() },
+    { id: 'edit-classes', keys: [], label: 'Edit classes…', enabled: () => !editClassesButton.disabled && mode === 'semantic', run: editClasses },
+    { id: 'show-classes', keys: [], label: 'Show all classes', enabled: () => !!hiddenSet()?.size, run: () => setAllClasses(true) },
+    { id: 'hide-classes', keys: [], label: 'Hide all classes', enabled: () => !!classSource(), run: () => setAllClasses(false) },
+    { id: 'show-hidden', keys: [], label: 'Show hidden points', enabled: () => !!hiddenPoints, run: showHiddenPoints },
+    { id: 'clear-selection', keys: [], label: 'Clear the selection', enabled: () => selectedCount() > 0, run: clearLasso },
+    { id: 'open-file', keys: [], label: 'Open file…', enabled: () => !open.disabled, run: () => input.click() },
+    { id: 'save-project', keys: [], label: 'Save project', enabled: () => !saveProjectButton.disabled, run: () => void downloadCloud('project') },
+    { id: 'export-laz', keys: [], label: 'Export LAZ', enabled: () => !exportButton.disabled, run: () => void downloadCloud('laz') },
+    { id: 'discard-edits', keys: [], label: 'Discard all edits…', enabled: () => !discardButton.disabled, run: () => void discardEdits() },
     ...['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map(key => ({
       id: 'class-' + key,
       keys: [key],

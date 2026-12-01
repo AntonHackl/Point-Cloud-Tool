@@ -46,11 +46,15 @@ export function boxOf(boxes: Float32Array, group: number): Box | undefined {
   }
 }
 
+/** A neighbouring instance and how close it comes, in the plot's units. */
+export type Neighbour = { group: number; distance: number }
+
 /**
  * Finds what touches the focused instance: other instances with a point within
  * `reach` (in the plot's units, normally metres) of one of its points, as in
  * Segfix. The focused instance's points are sorted into cells `reach` wide, so
  * each test only measures the distance to points in the 27 cells around it.
+ * `neighbours` lists the touching instances, nearest first.
  */
 export function neighbourhood(groups: Uint32Array, positions: Float32Array, focus: number, box: Box, groupCount: number, reach = NEIGHBOUR_REACH) {
   let cell = reach
@@ -78,10 +82,12 @@ export function neighbourhood(groups: Uint32Array, positions: Float32Array, focu
     members[filled[cellIndex(cellOf(point, 0), cellOf(point, 1), cellOf(point, 2))]++] = point
   }
   const reachSquared = reach * reach
-  const touches = (point: number) => {
+  /** The squared distance to the nearest point of the instance within reach, or Infinity. Stops at the first one when `any`. */
+  const nearest = (point: number, any: boolean) => {
     const x = positions[point * 3], y = positions[point * 3 + 1], z = positions[point * 3 + 2]
     if (x < box.min[0] - reach || x > box.max[0] + reach || y < box.min[1] - reach || y > box.max[1] + reach
-      || z < box.min[2] - reach || z > box.max[2] + reach) return false
+      || z < box.min[2] - reach || z > box.max[2] + reach) return Infinity
+    let best = Infinity
     const i = cellOf(point, 0), j = cellOf(point, 1), k = cellOf(point, 2)
     for (let a = Math.max(0, i - 1); a <= Math.min(size[0] - 1, i + 1); a++) {
       for (let b = Math.max(0, j - 1); b <= Math.min(size[1] - 1, j + 1); b++) {
@@ -90,20 +96,36 @@ export function neighbourhood(groups: Uint32Array, positions: Float32Array, focu
           for (let m = starts[index]; m < starts[index + 1]; m++) {
             const other = members[m]
             const dx = positions[other * 3] - x, dy = positions[other * 3 + 1] - y, dz = positions[other * 3 + 2] - z
-            if (dx * dx + dy * dy + dz * dz <= reachSquared) return true
+            const squared = dx * dx + dy * dy + dz * dz
+            if (squared <= reachSquared && squared < best) {
+              if (any) return squared
+              best = squared
+            }
           }
         }
       }
     }
-    return false
+    return best
   }
-  const shown = new Uint8Array(Math.max(groupCount, focus + 1))
-  shown[focus] = 1
+  const touches = (point: number) => nearest(point, true) !== Infinity
+  // Closest distance per instance. Once an instance is within 5 cm, more precision doesn't change the order.
+  const closest = new Float64Array(Math.max(groupCount, focus + 1)).fill(Infinity)
   for (let point = 0; point < groups.length; point++) {
     const group = groups[point]
-    if (group && !shown[group] && touches(point)) shown[group] = 1
+    if (!group || group === focus || closest[group] <= 0.0025) continue
+    const squared = nearest(point, false)
+    if (squared < closest[group]) closest[group] = squared
   }
-  return { shown, touches }
+  const shown = new Uint8Array(closest.length)
+  shown[focus] = 1
+  const neighbours: Neighbour[] = []
+  for (let group = 1; group < closest.length; group++) {
+    if (closest[group] === Infinity) continue
+    shown[group] = 1
+    neighbours.push({ group, distance: Math.sqrt(closest[group]) })
+  }
+  neighbours.sort((a, b) => a.distance - b.distance || a.group - b.group)
+  return { shown, touches, neighbours }
 }
 
 /**

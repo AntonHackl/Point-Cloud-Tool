@@ -6,7 +6,9 @@
 export type Command = {
   id: string
   keys: string[]
-  run(event: KeyboardEvent): void
+  /** The name in the command search. Commands without one are left out of it. */
+  label?: string
+  run(event?: KeyboardEvent): void
   enabled?(): boolean
   /** Runs while a text field has focus. */
   whileTyping?: boolean
@@ -52,6 +54,11 @@ export class Commands {
 
   keys(id: string) {
     return this.commands.get(id)?.keys ?? []
+  }
+
+  /** The labelled commands that can run now, for the command search. */
+  available() {
+    return [...this.commands.values()].filter(command => command.label && (!command.enabled || command.enabled()))
   }
 
   /** Runs the matching command. Returns true when the event was handled. */

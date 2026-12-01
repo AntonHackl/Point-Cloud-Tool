@@ -66,3 +66,15 @@ describe('focus', () => {
     expect(nextFocusMode('isolated')).toBe('normal')
   })
 })
+
+describe('neighbour order', () => {
+  it('lists touching instances nearest first, with their distance', () => {
+    // Instance 1 at the origin; 2 is 0.8 m away, 3 is 0.2 m away, 4 is 3 m away.
+    const groups = new Uint32Array([1, 2, 2, 3, 4])
+    const positions = new Float32Array([0, 0, 0, 0.8, 0, 0, 5, 0, 0, 0, 0.2, 0, 0, 0, 3])
+    const { neighbours } = neighbourhood(groups, positions, 1, { min: [0, 0, 0], max: [0, 0, 0] }, 5)
+    expect(neighbours.map(entry => entry.group)).toEqual([3, 2])
+    expect(neighbours[0].distance).toBeCloseTo(0.2)
+    expect(neighbours[1].distance).toBeCloseTo(0.8)
+  })
+})

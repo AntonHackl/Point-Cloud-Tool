@@ -242,6 +242,19 @@ kbd {
 .frame-rate-bars { grid-area: 1 / 1 / 3 / 2; display: flex; align-items: end; justify-content: flex-end; background: #0d171d; border-bottom: 1px solid var(--line); }
 .frame-rate-bars > span { flex: 0 0 3px; background: var(--accent); border-right: 1px solid #0d171d; }
 
+.neighbour-list { max-height: 30vh; overflow: auto; }
+.palette-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; }
+
+/* Command search (Ctrl+K) */
+.palette { width: min(36rem, calc(100vw - 2rem)); padding: 0; margin-top: 12vh; overflow: hidden; }
+.palette input { width: 100%; padding: .8rem 1rem; border: 0; border-bottom: 1px solid var(--line); background: transparent; color: inherit; font-size: 1rem; outline: none; }
+.palette ul { list-style: none; margin: 0; padding: 4px; max-height: 50vh; overflow: auto; }
+.palette li { display: flex; align-items: center; gap: .6rem; padding: .45rem .7rem; border-radius: 6px; cursor: pointer; }
+.palette li[aria-selected="true"] { background: #21403e; }
+.palette-section { color: var(--muted); font-size: .82rem; min-width: 5.5rem; }
+.palette-label { flex: 1; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.palette-empty { padding: .8rem 1rem; }
+
 /* Dialogs */
 dialog {
   max-width: min(42rem, calc(100vw - 2rem));
