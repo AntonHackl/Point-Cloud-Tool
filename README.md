@@ -4,11 +4,11 @@ Local browser viewer for inspecting LAS and LAZ point clouds. Colors and instanc
 
 ## Build and run on Windows
 
-Install the stable MSVC Rust toolchain with [rustup](https://rustup.rs/), Visual Studio C++ Build Tools with a Windows SDK, and Node.js 22.12 or newer. From the repository root run:
+Install the stable MSVC Rust toolchain with [rustup](https://rustup.rs/), Visual Studio C++ Build Tools with a Windows SDK, Node.js 22.12 or newer, and pnpm 11.25.0 (`npm install --global pnpm@11.25.0`). From the repository root run:
 
 ```powershell
-npm.cmd ci --prefix web
-npm.cmd run build --prefix web
+pnpm --dir web install --frozen-lockfile
+pnpm --dir web build
 cargo run --release
 ```
 
@@ -36,7 +36,7 @@ The server binds to loopback and keeps the preloaded plot and the most recent ma
 
 ## Development
 
-Run `cargo run --release` at the repository root and `npm.cmd run dev --prefix web` in a second terminal for Vite hot reload. Use the localhost URL printed by Vite. Run `cargo test` for reader regression checks and `npm.cmd run build --prefix web` for TypeScript and the production build.
+Run `cargo run --release` at the repository root and `pnpm --dir web dev` in a second terminal for Vite hot reload. Use the localhost URL printed by Vite. The server and Vite read `POINT_CLOUD_PORT` (default 3000) and `POINT_CLOUD_WEB_PORT` (default 5173); `scripts/t3-worktree-setup.ps1` gives each git worktree its own pair, see [AGENTS.md](AGENTS.md). Run `cargo test` for reader regression checks and `pnpm --dir web build` for TypeScript and the production build.
 
 ## Milestone 1 benchmark
 
