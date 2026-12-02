@@ -3,3 +3,5 @@
 /web/dist/
 /playwright-report/
 /test-results/
+/.worktree-env.ps1
+/.worktree-env.sh

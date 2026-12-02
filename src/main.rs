@@ -85,7 +85,7 @@ impl IntoResponse for ApiError {
     }
 }
 
-const FRONTEND_BUILD_HINT: &str = "Viewer files are missing. From the project root, run npm.cmd ci --prefix web and npm.cmd run build --prefix web, then restart the server.";
+const FRONTEND_BUILD_HINT: &str = "Viewer files are missing. From the project root, run pnpm --dir web install --frozen-lockfile and pnpm --dir web build, then restart the server.";
 
 fn frontend_dir(executable: &FilePath) -> Option<PathBuf> {
     executable
