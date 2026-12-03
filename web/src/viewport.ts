@@ -7,14 +7,17 @@ import {
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { Crosshair } from './crosshair'
 import { describeGpu, type GpuInfo } from './gpu'
+import { covers, ScreenGrid, type BrushOp, type ScreenMask } from './brush'
 import { rasterizeLasso, type LassoPoint } from './lasso'
 import { combineSelection, type SelectionOp } from './polygon'
 
 export type Bounds = [[number, number, number], [number, number, number]]
 
-/** A polygon as it was drawn: its screen mask, the camera at the time, and its operation. */
+/** A polygon or brush stroke as it was drawn: its screen mask, the camera at the time, and its operation. */
+type StrokeGrid = { grid: ScreenGrid; matrix: Matrix4['elements']; width: number; height: number }
+
 type LassoPolygon = {
-  raster: NonNullable<ReturnType<typeof rasterizeLasso>>
+  raster: ScreenMask
   matrix: Matrix4['elements']
   width: number
   height: number
@@ -151,6 +154,12 @@ export class Viewport {
   /** The polygons that make up the selection, replayed when the filter changes. */
   private lassoPolygons: LassoPolygon[] = []
   private lassoTool = false
+  /** The brush stroke in progress: the visible points on screen and the camera when it started. */
+  private stroke: StrokeGrid | undefined
+  /** The last stroke's grid, reused while the camera, size, and visibility stay the same. */
+  private strokeCache: { grid: StrokeGrid; visibility: number } | undefined
+  /** Counts visibility changes, for the stroke cache. */
+  private visibilityRevision = 0
   private lassoCount = 0
   private flashRevision = 0
   private motionTimer: number | undefined
@@ -359,6 +368,7 @@ export class Viewport {
     this.geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(255), 1).setUsage(DynamicDrawUsage))
     this.lassoPolygons = []
     this.lassoCount = 0
+    this.strokeCache = undefined
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
     this.display.uniforms.useColors.value = colors !== undefined
     this.display.uniforms.selectedGroup.value = 0
@@ -533,6 +543,7 @@ export class Viewport {
     const values = attribute.array as Uint8Array
     if (states) values.set(states)
     else values.fill(255)
+    this.visibilityRevision++
     attribute.needsUpdate = true
     this.draw()
     return this.lassoPolygons.length ? this.filterLasso() : this.lassoCount
@@ -584,7 +595,7 @@ export class Viewport {
     return { min, max }
   }
 
-  /** In the Lasso tool the middle button orbits, because left clicks place corners. */
+  /** In the Lasso and Brush tools the middle button orbits, because the left button draws. */
   setLassoTool(active: boolean) {
     this.lassoTool = active
     this.controls.mouseButtons.MIDDLE = active ? MOUSE.ROTATE : MOUSE.DOLLY
@@ -604,6 +615,67 @@ export class Viewport {
     }
     if (op === 'replace') this.lassoPolygons = []
     this.lassoPolygons.push(polygon)
+    return this.filterLasso()
+  }
+
+  /** Starts a brush stroke: sorts the visible points on screen into a grid, so each dab is quick. */
+  beginStroke() {
+    if (!this.geometry) return
+    const width = this.container.clientWidth
+    const height = this.container.clientHeight
+    const camera = this.syncViewCamera()
+    camera.updateMatrixWorld()
+    const matrix = new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements
+    const cached = this.strokeCache
+    if (cached && cached.visibility === this.visibilityRevision && cached.grid.width === width && cached.grid.height === height
+      && cached.grid.matrix.every((value, i) => value === matrix[i])) {
+      this.stroke = cached.grid
+      return
+    }
+    const xyz = this.geometry.getAttribute('position').array
+    const visibility = this.geometry.getAttribute('visibility').array
+    const count = visibility.length
+    const screen = new Float32Array(2 * count)
+    const ids = new Uint32Array(count)
+    let shown = 0
+    for (let i = 0; i < count; i++) {
+      if (visibility[i] !== 255) continue
+      if (!project(matrix, width, height, xyz, i, screenPoint)) continue
+      const [x, y] = screenPoint
+      if (x < 0 || x >= width || y < 0 || y >= height) continue
+      screen[2 * shown] = x
+      screen[2 * shown + 1] = y
+      ids[shown++] = i
+    }
+    this.stroke = { grid: new ScreenGrid(screen.slice(0, 2 * shown), ids.slice(0, shown), width, height), matrix, width, height }
+    this.strokeCache = { grid: this.stroke, visibility: this.visibilityRevision }
+  }
+
+  /** Paints part of a brush stroke into the selection right away, so the points light up while painting. */
+  paintStroke(mask: ScreenMask, op: BrushOp) {
+    if (!this.geometry || !this.stroke) return
+    const attribute = this.geometry.getAttribute('lassoSelected')
+    const selected = attribute.array as Uint8Array
+    const value = op === 'add' ? 1 : 0
+    let changed = false
+    this.stroke.grid.forEachIn(mask.left, mask.top, mask.left + mask.width, mask.top + mask.height, (id, x, y) => {
+      if (selected[id] === value || (value === 0 && selected[id] !== 1) || !covers(mask, x, y)) return
+      selected[id] = value
+      changed = true
+    })
+    if (!changed) return
+    attribute.needsUpdate = true
+    this.draw()
+  }
+
+  /** Ends a brush stroke: keeps it like a polygon, so it is replayed when visibility changes. */
+  endStroke(mask: ScreenMask, op: BrushOp) {
+    const stroke = this.stroke
+    this.stroke = undefined
+    if (!stroke) return this.lassoCount
+    // Erasing from nothing leaves nothing; a first polygon would start the selection over instead.
+    if (op === 'subtract' && !this.lassoPolygons.length) return this.filterLasso()
+    this.lassoPolygons.push({ raster: mask, matrix: stroke.matrix, width: stroke.width, height: stroke.height, op })
     return this.filterLasso()
   }
 
@@ -628,17 +700,7 @@ export class Viewport {
       const { raster, matrix, width, height } = polygon
       const inside = (i: number) => {
         if (!allowed(i)) return false
-        const x = xyz[3 * i], y = xyz[3 * i + 1], z = xyz[3 * i + 2]
-        const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15]
-        if (w <= 0) return false
-        const screenX = ((matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w + 1) * width / 2
-        const column = Math.floor(screenX) - raster.left
-        if (column < 0 || column >= raster.width) return false
-        const screenY = (1 - (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w) * height / 2
-        const row = Math.floor(screenY) - raster.top
-        if (row < 0 || row >= raster.height || raster.pixels[(row * raster.width + column) * 4 + 3] < 128) return false
-        const clipZ = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]
-        return clipZ >= -w && clipZ <= w
+        return project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
       }
       // The first polygon always starts the selection over.
       count = combineSelection(selected, index === 0 ? 'replace' : polygon.op, inside)
@@ -855,4 +917,22 @@ export class Viewport {
       return code === 0 ? undefined : code - 1
     })
   }
+}
+
+const screenPoint = new Float64Array(2)
+
+/**
+ * Projects point `i` to screen pixels (x right, y down) with a view-projection
+ * matrix and writes them to `out`. False when it lies behind the camera or
+ * outside the depth range.
+ */
+function project(matrix: Matrix4['elements'], width: number, height: number, xyz: ArrayLike<number>, i: number, out: Float64Array) {
+  const x = xyz[3 * i], y = xyz[3 * i + 1], z = xyz[3 * i + 2]
+  const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15]
+  if (w <= 0) return false
+  const clipZ = matrix[2] * x + matrix[6] * y + matrix[10] * z + matrix[14]
+  if (clipZ < -w || clipZ > w) return false
+  out[0] = ((matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w + 1) * width / 2
+  out[1] = (1 - (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w) * height / 2
+  return true
 }

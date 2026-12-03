@@ -139,6 +139,7 @@ kbd {
 #viewport canvas { display: block; position: absolute; inset: 0; touch-action: none; }
 #viewport .lasso-overlay { z-index: 1; width: 100%; height: 100%; pointer-events: none; }
 #viewport[data-lasso="replace"] canvas, #viewport[data-lasso="add"] canvas, #viewport[data-lasso="subtract"] canvas { cursor: crosshair; }
+#viewport[data-brush="add"] canvas, #viewport[data-brush="subtract"] canvas { cursor: none; }
 #viewport .viewport-crosshair { inset: auto; z-index: 1; pointer-events: none; image-rendering: pixelated; }
 .empty { position: absolute; z-index: 1; inset: 0; display: grid; place-items: center; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
 .tools, .view-tools, .notices, .bottom, .hint, .frame-rate { position: absolute; z-index: 2; }
@@ -155,6 +156,10 @@ kbd {
 .tools { left: 10px; }
 .view-tools { right: 10px; }
 .tools [aria-pressed="true"] { background: var(--selection); border-color: var(--selection); color: #3a0b25; }
+.brush-size { display: flex; align-items: center; gap: .4rem; padding: 0 .3rem; color: var(--muted); font-size: .85rem; }
+.brush-size[hidden] { display: none; }
+.brush-size input { width: 7rem; accent-color: var(--selection); }
+.brush-size output { min-width: 3.2rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
 .color-control { display: flex; align-items: center; gap: .4rem; padding-left: .3rem; color: var(--muted); font-size: .85rem; }
 .color-control select { max-width: 11rem; }
 .notices { top: 60px; left: 50%; transform: translateX(-50%); display: grid; gap: 6px; width: min(34rem, calc(100% - 32px)); pointer-events: none; }

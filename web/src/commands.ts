@@ -42,7 +42,7 @@ export function formatChord(value: string, mac = isMac) {
   return parts.join(mac ? '' : '+')
 }
 
-const typingTarget = 'input:not([type="checkbox"]):not([type="radio"]), select, textarea, [contenteditable]'
+const typingTarget = 'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea, [contenteditable]'
 const activatingControl = 'button, a[href], input, select, summary, [role="button"]'
 
 export class Commands {

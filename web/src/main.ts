@@ -9,6 +9,7 @@ import { EditQueue } from './edit-sync'
 import { boxOf, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
 import { openPalette, type PaletteItem } from './palette'
 import { InstanceEdits } from './instance-edits'
+import { Brush, radiusAt, sliderPosition } from './brush'
 import { Lasso } from './lasso'
 import type { SelectionOp } from './polygon'
 import { createStore } from './store'
@@ -33,6 +34,10 @@ const tabs = { semantic: element<HTMLButtonElement>('tab-semantic'), instances: 
 const classList = element('class-list')
 const lassoButton = element<HTMLButtonElement>('lasso')
 const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
+const brushButton = element<HTMLButtonElement>('brush')
+const brushSize = element<HTMLLabelElement>('brush-size')
+const brushSizeSlider = element<HTMLInputElement>('brush-size-slider')
+const brushSizeValue = element<HTMLOutputElement>('brush-size-value')
 const focusButton = element<HTMLButtonElement>('focus-mode')
 const classToggles = element('class-toggles')
 const undoButton = element<HTMLButtonElement>('undo-move')
@@ -72,16 +77,24 @@ type SelectionState = {
   op: SelectionOp
   /** Selected points. */
   count: number
+  /** The Brush tool is on. */
+  brush: boolean
+  /** Whether the next brush stroke erases (Ctrl) instead of painting. */
+  erasing: boolean
+  /** Brush radius in screen pixels. */
+  brushRadius: number
 }
 /** The point selection. The UI re-renders whenever it changes. */
-const selection = createStore<SelectionState>({ tool: false, corners: 0, op: 'replace', count: 0 })
+const selection = createStore<SelectionState>({ tool: false, corners: 0, op: 'replace', count: 0, brush: false, erasing: false, brushRadius: 0 })
 const lassoTool = () => selection.get().tool
+const brushTool = () => selection.get().brush
 const drafting = () => selection.get().corners > 0
 const selectedCount = () => selection.get().count
 
 let cloud: Cloud | undefined
 let viewport: Viewport
 let lasso: Lasso
+let brush: Brush
 let opening = false
 let downloading: 'project' | 'laz' | undefined
 let treeEditPending = false
@@ -133,12 +146,21 @@ try {
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y) => { void selectPoint(x, y) })
   showGpu()
   lasso = new Lasso(viewportContainer, {
-    canStart: () => !!cloud && !opening && !treeEditPending && !moveSelection,
+    canStart: () => !!cloud && !opening && !treeEditPending && !moveSelection && !brushTool(),
     finish: (path, op) => showLassoCount(viewport.applyLasso(path, op)),
     change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
   })
+  brush = new Brush(viewportContainer, {
+    canStart: () => !!cloud && !opening && !treeEditPending && !moveSelection,
+    begin: () => viewport.beginStroke(),
+    paint: (mask, op) => viewport.paintStroke(mask, op),
+    end: (mask, op) => showLassoCount(viewport.endStroke(mask, op)),
+    change: ({ tool, op, radius }) => selection.set({ brush: tool, erasing: op === 'subtract', brushRadius: radius }),
+  })
   selection.subscribe(() => renderUi())
-  lassoButton.addEventListener('click', () => setLassoActive(!lassoTool()))
+  lassoButton.addEventListener('click', () => setTool(lassoTool() ? 'view' : 'lasso'))
+  brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
+  brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   focusButton.addEventListener('click', cycleFocus)
   element('neighbour-list').addEventListener('click', event => {
@@ -301,6 +323,16 @@ function renderUi() {
   tabs.instances.disabled = !loaded
   pivotCrosshair.hidden = !loaded || drafting()
   lassoButton.setAttribute('aria-pressed', String(lassoTool()))
+  brushButton.setAttribute('aria-pressed', String(brushTool()))
+  brushSize.hidden = !brushTool()
+  const { brushRadius } = selection.get()
+  if (brushTool() && brushSizeValue.value !== brushRadius + ' px') {
+    brushSizeValue.value = brushRadius + ' px'
+    // While the slider is dragged, keep its position, so it doesn't jump between rounded sizes.
+    if (radiusAt(Number(brushSizeSlider.value) / 1000) !== brushRadius) {
+      brushSizeSlider.value = String(Math.round(sliderPosition(brushRadius) * 1000))
+    }
+  }
   finishLassoButton.hidden = !drafting()
   finishLassoButton.disabled = selection.get().corners < 3
   undoButton.disabled = busy || !activeEdits?.canUndo
@@ -308,7 +340,7 @@ function renderUi() {
   exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = busy || !!downloading || !cloud
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
-  lassoButton.disabled = busy || !cloud
+  lassoButton.disabled = brushButton.disabled = busy || !cloud
   focusButton.disabled = busy || !activeEdits
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
@@ -364,19 +396,23 @@ function renderHint() {
     title = op === 'add' ? 'Lasso +' : op === 'subtract' ? 'Lasso −' : 'Lasso'
     parts.push(['Click', 'add a corner'], ['Right-click / Enter', 'finish'], ['Click 1st corner', 'close'],
       ['Backspace', 'remove corner'], ['Esc', 'cancel'])
+  } else if (brushTool()) {
+    title = selection.get().erasing ? 'Brush −' : 'Brush'
+    parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Right-drag', 'pan'],
+      ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['Esc', 'clear'], ['B', 'back to view'])
   } else if (lassoTool()) {
     title = 'Lasso'
     parts.push(['Click', 'start a polygon'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Right-drag', 'pan'],
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['X / Esc', 'back to view'])
   } else {
     title = 'View'
-    parts.push(['Drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'],
+    parts.push(['Drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'],
       ['Shift / Ctrl+click', 'lasso add / remove'], ['H / Shift+H', 'hide / keep selection'], ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
   const heading = document.createElement('b')
   heading.textContent = title
-  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || drafting() ? 'lasso' : 'view'
+  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || drafting() ? 'lasso' : 'view'
   hint.replaceChildren(heading, ...parts.map(([keys, meaning]) => {
     const item = document.createElement('span')
     const key = document.createElement('kbd')
@@ -1004,7 +1040,7 @@ function renderReview() {
 function focusReviewTree(group: number) {
   if (!activeEdits || opening || treeEditPending || moveSelection) return
   pickRequest++
-  setLassoActive(false)
+  setTool('view')
   clearLasso()
   viewport.focusTree(group)
   showInstance(activeEdits, group)
@@ -1069,7 +1105,7 @@ async function applyTreeEdit(operation: 'split' | 'unassign') {
   }
   const selection = viewport.lassoSelection()
   if (!selection.length) return
-  setLassoActive(false)
+  setTool('view')
   pickRequest++
   treeEditPending = true
   renderUi()
@@ -1204,7 +1240,7 @@ async function discardEdits() {
 function startMove() {
   const selected = viewport.lassoSelection()
   if (!activeEdits || !selected.length || mode !== 'instances') return
-  setLassoActive(false)
+  setTool('view')
   pickRequest++
   moveSelection = selected
   renderUi()
@@ -1219,7 +1255,7 @@ function startMerge() {
   for (let point = 0; point < edits.groups.length; point++) {
     if (edits.groups[point] === activeGroup) points[count++] = point
   }
-  setLassoActive(false)
+  setTool('view')
   pickRequest++
   moveSelection = points.subarray(0, count)
   renderUi()
@@ -1294,15 +1330,17 @@ function showInstance(edits: InstanceEdits, group: number) {
   renderUi()
 }
 
-/** Turns the Lasso tool on or off. The selection stays either way. */
-function setLassoActive(active: boolean) {
-  if (active === lassoTool()) return
-  if (active) {
+/** Switches between the view, the Lasso tool, and the Brush tool. The selection stays either way. */
+function setTool(tool: 'view' | 'lasso' | 'brush') {
+  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : 'view'
+  if (tool === current) return
+  if (tool !== 'view') {
     cancelMove()
     pickRequest++
   }
-  lasso.setTool(active)
-  viewport.setLassoTool(active)
+  lasso.setTool(tool === 'lasso')
+  brush.setTool(tool === 'brush')
+  viewport.setLassoTool(tool !== 'view')
 }
 
 function showLassoCount(count: number) {
@@ -1385,7 +1423,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
   opening = true
   closeMenu()
   cancelMove()
-  setLassoActive(false)
+  setTool('view')
   pickRequest++
   renderUi()
   status(message)
@@ -1669,12 +1707,16 @@ function classForKey(key: string) {
   }
 }
 
-/** Escape steps back one level: menu, polygon, pending move, lasso tool, selection, selected instance. */
+/**
+ * Escape steps back one level: menu, polygon, pending move, lasso tool, selection, selected instance.
+ * Brush strokes add up, so in the Brush tool Escape clears the selection before it leaves the tool.
+ */
 function stepBack() {
   if (!menu.hidden) closeMenu()
   else if (drafting()) lasso.cancelDraft()
   else if (moveSelection) cancelMove()
-  else if (lassoTool()) setLassoActive(false)
+  else if (brushTool() && selectedCount() > 0) clearLasso()
+  else if (lassoTool() || brushTool()) setTool('view')
   else if (selectedCount() > 0) clearLasso()
   else if (focusMode !== 'normal') setFocus('normal')
   else if (hiddenPoints) showHiddenPoints()
@@ -1761,7 +1803,7 @@ function registerCommands() {
     {
       id: 'back',
       keys: ['Escape'],
-      enabled: () => !menu.hidden || drafting() || !!moveSelection || lassoTool() || selectedCount() > 0
+      enabled: () => !menu.hidden || drafting() || !!moveSelection || lassoTool() || brushTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || !!activeGroup,
       run: stepBack,
     },
@@ -1773,7 +1815,10 @@ function registerCommands() {
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
     { id: 'undo', keys: ['Mod+z'], label: 'Undo', enabled: () => !undoButton.disabled, run: () => changeHistory('undo') },
     { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo', enabled: () => !redoButton.disabled, run: () => changeHistory('redo') },
-    { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setLassoActive(!lassoTool()) },
+    { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
+    { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
+    { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
+    { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
     { id: 'hide', keys: ['h'], label: 'Hide the selected points', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(false) },
     { id: 'hide-others', keys: ['Shift+h'], label: 'Hide everything except the selection', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },

@@ -1,3 +1,4 @@
+import { alphaOf, type ScreenMask } from './brush'
 import { clickAction, operationFor, snapsToStart, type Point2, type SelectionOp } from './polygon'
 
 export type LassoPoint = Point2
@@ -11,7 +12,7 @@ function tracePath(context: CanvasRenderingContext2D, points: readonly LassoPoin
 
 export function rasterizeLasso(
   context: CanvasRenderingContext2D, points: readonly LassoPoint[], width: number, height: number,
-) {
+): ScreenMask | undefined {
   if (points.length < 3) return
   let left = width, top = height, right = 0, bottom = 0
   for (const { x, y } of points) {
@@ -28,7 +29,8 @@ export function rasterizeLasso(
   context.translate(-left, -top)
   tracePath(context, points)
   context.fill('evenodd')
-  return { left, top, width: maskWidth, height: maskHeight, pixels: context.getImageData(0, 0, maskWidth, maskHeight).data }
+  const pixels = context.getImageData(0, 0, maskWidth, maskHeight).data
+  return { left, top, width: maskWidth, height: maskHeight, alpha: alphaOf(pixels, maskWidth * maskHeight) }
 }
 
 export type LassoState = {
@@ -180,7 +182,8 @@ export class Lasso {
 
   private pointerMove(event: PointerEvent) {
     if (!this.onCanvas(event) && !this.drafting) return
-    const hoverOp = operationFor(event)
+    // Shift and Ctrl only preview a polygon where one could start, not for example in the Brush tool.
+    const hoverOp = this.tool || this.drafting || this.handlers.canStart() ? operationFor(event) : 'replace'
     const changed = hoverOp !== this.hoverOp
     this.hoverOp = hoverOp
     if (this.drafting || this.tool || hoverOp !== 'replace') {

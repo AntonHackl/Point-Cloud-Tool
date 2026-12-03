@@ -87,6 +87,12 @@
       <div class="tools">
         <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>
+        <button id="brush" type="button" aria-pressed="false" aria-keyshortcuts="B" title="Paint into the selection; Ctrl+drag erases, Shift+scroll changes the size (B)" disabled>Brush <kbd aria-hidden="true">B</kbd></button>
+        <label id="brush-size" class="brush-size" title="Brush size (Shift+scroll, or [ and ])" hidden>
+          <span>Size</span>
+          <input id="brush-size-slider" type="range" min="0" max="1000" step="1" aria-label="Brush size">
+          <output id="brush-size-value" for="brush-size-slider"></output>
+        </label>
         <button id="focus-mode" type="button" aria-pressed="false" aria-keyshortcuts="I" title="The selected instance with its neighbours, then alone, then everything (I)" disabled><span id="focus-label">Focus</span> <kbd aria-hidden="true">I</kbd></button>
       </div>
       <div class="view-tools">
