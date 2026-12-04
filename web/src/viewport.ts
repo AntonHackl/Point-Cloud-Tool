@@ -7,9 +7,12 @@ import {
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
 import { Crosshair } from './crosshair'
 import { describeGpu, type GpuInfo } from './gpu'
+import { Effects, type Shading } from './effects'
 import { covers, ScreenGrid, type BrushOp, type ScreenMask } from './brush'
 import { rasterizeLasso, type LassoPoint } from './lasso'
 import { combineSelection, type SelectionOp } from './polygon'
+import { choosePivot, DEPTH_PENALTY, PIVOT_MIN_POINT_SIZE, type PivotCandidate } from './pivot'
+import type { FarRange } from './far-limit'
 
 export type Bounds = [[number, number, number], [number, number, number]]
 
@@ -62,10 +65,17 @@ const vertex = /* glsl */ `
     uniform uint selectedGroup;
     uniform float flash;
     out vec3 pointColor;
+    #ifdef LINEAR_DEPTH
+      out float viewDepth;
+    #endif
   #endif
   void main() {
-    gl_Position = projectionMatrix * modelViewMatrix * vec4(position, 1.0);
+    vec4 viewPosition = modelViewMatrix * vec4(position, 1.0);
+    gl_Position = projectionMatrix * viewPosition;
     gl_PointSize = pointSize;
+    #ifdef LINEAR_DEPTH
+      viewDepth = -viewPosition.z;
+    #endif
     #ifdef PICKING
       pointId = uint(gl_VertexID) + 1u;
       // Hidden points can't be clicked and don't count for the orbit pivot.
@@ -100,7 +110,14 @@ const fragment = `
   #else
     in vec3 pointColor;
   #endif
-  out vec4 outColor;
+  #ifdef LINEAR_DEPTH
+    // For eye-dome lighting: the distance from the camera plane in metres, beside the color.
+    in float viewDepth;
+    layout(location = 0) out vec4 outColor;
+    layout(location = 1) out vec4 outDepth;
+  #else
+    out vec4 outColor;
+  #endif
   void main() {
     vec2 centered = gl_PointCoord - vec2(0.5);
     if (dot(centered, centered) > 0.25) discard;
@@ -109,6 +126,9 @@ const fragment = `
       outColor = vec4(bytes) / 255.0;
     #else
       outColor = vec4(pointColor, 1.0);
+      #ifdef LINEAR_DEPTH
+        outDepth = vec4(viewDepth, 0.0, 0.0, 1.0);
+      #endif
     #endif
   }
 `
@@ -141,6 +161,11 @@ export class Viewport {
   private readonly viewRotation = new Quaternion()
   private readonly scene = new Scene()
   private readonly pickScene = new Scene()
+  /** Drawn over the points after any shading: the orbit pivot marker. */
+  private readonly overlayScene = new Scene()
+  /** Eye-dome lighting and ambient occlusion, while either is on. */
+  private effects: Effects | undefined
+  private shading: Shading = {}
   private readonly controls: OrbitControls
   private readonly target = new WebGLRenderTarget(1, 1)
   private readonly display = this.material(false)
@@ -187,6 +212,13 @@ export class Viewport {
   private readonly frameRateScale: HTMLElement
   private readonly frameRateBars: HTMLElement
   private pickQueue: Promise<unknown> = Promise.resolve()
+  /** Point diameter in CSS pixels. */
+  private pointSize = 3
+  /** The depth limit of the Lasso and Brush tools in metres, if any. */
+  private farLimit: number | undefined
+  private readonly cloudCenter = new Vector3()
+  /** Called when the camera moves, for controls that depend on the view. */
+  onViewChange: (() => void) | undefined
 
   constructor(
     private readonly container: HTMLElement,
@@ -203,12 +235,15 @@ export class Viewport {
     this.renderer.domElement.setAttribute('aria-label', 'Point cloud canvas')
     container.append(this.renderer.domElement)
     this.centerCrosshair = new Crosshair(container.querySelector<HTMLCanvasElement>('#pivot-crosshair')!, 6, 1, '#fff4d5')
-    this.scene.add(this.pivotMarker)
+    this.overlayScene.add(this.pivotMarker)
     this.camera.up.set(0, 0, 1)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.5
-    this.controls.addEventListener('change', () => this.draw(true))
+    this.controls.addEventListener('change', () => {
+      this.draw(true)
+      this.onViewChange?.()
+    })
     new ResizeObserver(() => this.resize()).observe(container)
     this.resize()
 
@@ -346,12 +381,53 @@ export class Viewport {
     this.renderer.getDrawingBufferSize(this.drawingSize)
     const viewport = this.container.getBoundingClientRect()
     this.centerCrosshair.place(viewport.width / 2, viewport.height / 2, viewport)
-    this.display.uniforms.pointSize.value = 3 * ratio
-    this.picking.uniforms.pointSize.value = 3 * ratio
+    this.applyPointSize()
+    this.effects?.setSize(this.drawingSize.x, this.drawingSize.y)
+    this.effects?.setShading(this.shading, ratio)
     this.camera.aspect = width / height
     this.camera.updateProjectionMatrix()
     this.viewCamera.copy(this.camera)
+    this.applyFarLimit()
     this.draw()
+  }
+
+  /** Sets the point diameter in CSS pixels. Clicks and the orbit pivot use the same size. */
+  setPointSize(size: number) {
+    if (size === this.pointSize) return
+    this.pointSize = size
+    this.applyPointSize()
+    this.draw()
+  }
+
+  private applyPointSize() {
+    const size = this.pointSize * this.renderer.getPixelRatio()
+    this.display.uniforms.pointSize.value = size
+    this.picking.uniforms.pointSize.value = size
+  }
+
+  /**
+   * Turns eye-dome lighting and ambient occlusion on with their options, or off.
+   * Returns false when the GPU can't render the depth they need, and leaves both off.
+   */
+  setShading(shading: Shading) {
+    const on = !!(shading.edl || shading.ssao)
+    if (on && !this.effects) {
+      if (!Effects.supported(this.renderer)) return false
+      this.effects = new Effects()
+      this.effects.setSize(this.drawingSize.x, this.drawingSize.y)
+      // The points also write their depth while shading is on.
+      this.display.defines.LINEAR_DEPTH = 1
+      this.display.needsUpdate = true
+    } else if (!on && this.effects) {
+      this.effects.dispose()
+      this.effects = undefined
+      delete this.display.defines.LINEAR_DEPTH
+      this.display.needsUpdate = true
+    }
+    this.shading = shading
+    this.effects?.setShading(shading, this.renderer.getPixelRatio())
+    this.draw()
+    return true
   }
 
   setCloud(positions: Float32Array, bounds: Bounds, colors?: Uint8Array) {
@@ -377,6 +453,7 @@ export class Viewport {
     this.scene.add(this.points)
     this.pickScene.add(this.pickPoints)
     this.radius = Math.max(Math.hypot(...bounds[1].map((max, axis) => max - bounds[0][axis])) / 2, 0.001)
+    this.cloudCenter.fromArray(bounds[0]).add(new Vector3().fromArray(bounds[1])).multiplyScalar(0.5)
     this.motionHistory.length = 0
     this.frameRateBars.replaceChildren()
     this.frameRateScale.textContent = '60'
@@ -442,6 +519,7 @@ export class Viewport {
     this.camera.far = distance + this.radius * 150
     this.camera.updateProjectionMatrix()
     this.viewCamera.copy(this.camera)
+    this.applyFarLimit()
     this.controls.minDistance = radius / 80
     this.controls.maxDistance = this.radius * 100
     this.controls.target.copy(center)
@@ -452,6 +530,7 @@ export class Viewport {
     window.clearTimeout(this.motionTimer)
     this.motionTimer = undefined
     this.draw()
+    this.onViewChange?.()
   }
 
   /**
@@ -575,6 +654,7 @@ export class Viewport {
     this.camera.position.copy(target).addScaledVector(direction, distance)
     this.controls.update()
     this.draw()
+    this.onViewChange?.()
   }
 
   /** The bounds of the selected points, if any. */
@@ -599,6 +679,39 @@ export class Viewport {
   setLassoTool(active: boolean) {
     this.lassoTool = active
     this.controls.mouseButtons.MIDDLE = active ? MOUSE.ROTATE : MOUSE.DOLLY
+    if (this.applyFarLimit()) this.draw()
+  }
+
+  /**
+   * Sets how far from the camera, in metres, the Lasso and Brush tools reach. Beyond
+   * it, points are not drawn and not selected while one of these tools is on.
+   * Undefined uses the camera's far plane.
+   */
+  setFarLimit(limit: number | undefined) {
+    this.farLimit = limit
+    if (this.applyFarLimit()) this.draw()
+  }
+
+  /** Distances a depth limit can usefully take from here: from close by to the far side of the cloud. */
+  farRange(): FarRange {
+    const toCenter = this.camera.position.distanceTo(this.cloudCenter)
+    const max = Math.max(toCenter + this.radius, this.camera.near * 10)
+    return { min: Math.max(this.camera.near * 2, max / 1000), max }
+  }
+
+  /**
+   * Moves the far plane of the drawn view to the depth limit. Rendering, picking, the
+   * lasso, and the brush all project with this camera, so none of them reach past it.
+   * Returns whether the far plane changed.
+   */
+  private applyFarLimit() {
+    const base = this.camera.far
+    const limit = this.lassoTool ? this.farLimit : undefined
+    const far = limit === undefined ? base : Math.min(base, Math.max(limit, this.camera.near * 2))
+    if (this.viewCamera.far === far) return false
+    this.viewCamera.far = far
+    this.viewCamera.updateProjectionMatrix()
+    return true
   }
 
   /** Changes the selection by a polygon in screen coordinates, through the depth of the view. */
@@ -759,7 +872,15 @@ export class Viewport {
         const screenHeight = this.drawingSize.y / this.renderer.getPixelRatio()
         this.pivotMarker.scale.setScalar(52 * viewHeight / screenHeight)
       }
-      this.renderer.render(this.scene, this.syncViewCamera())
+      const camera = this.syncViewCamera()
+      if (this.effects) this.effects.render(this.renderer, this.scene, camera)
+      else this.renderer.render(this.scene, camera)
+      if (this.pivotMarker.visible) {
+        // Without shading the marker still hides behind nearer points, through the canvas depth.
+        this.renderer.autoClear = false
+        this.renderer.render(this.overlayScene, camera)
+        this.renderer.autoClear = true
+      }
       this.recordFrameDelay(performance.now())
       if (this.motionFrameRequested) this.recordMotionFrame(time)
       this.motionFrameRequested = false
@@ -838,25 +959,35 @@ export class Viewport {
     const y = Math.max(0, Math.ceil(centerY - tolerance))
     const columns = Math.min(width - x, Math.floor(centerX + tolerance) - x + 1)
     const rows = Math.min(height - y, Math.floor(centerY + tolerance) - y + 1)
+    // Draw points at least a few pixels wide, so small points leave no gaps for the background to show through.
+    const pickSize = Math.max(this.pointSize, PIVOT_MIN_POINT_SIZE) * pixelRatio
     const bytes = await this.queuePick(() => {
       if (cloud !== this.geometry || revision !== this.orbitRevision) return
-      return this.readPickRegion(x, y, columns, rows, camera)
+      return this.readPickRegion(x, y, columns, rows, camera, pickSize)
     })
-    if (!bytes) return
+    if (!bytes || !cloud) return
 
+    // Each point once, at its pixel nearest the centre.
     const pixels = new DataView(bytes.buffer)
-    let closest = tolerance * tolerance
-    let point = 0
+    const candidates = new Map<number, PivotCandidate>()
     for (let row = 0; row < rows; row++) {
       for (let column = 0; column < columns; column++) {
         const code = pixels.getUint32((row * columns + column) * 4, true)
-        const distance = (x + column - centerX) ** 2 + (y + row - centerY) ** 2
-        if (code === 0 || distance >= closest) continue
-        closest = distance
-        point = code
+        if (code === 0) continue
+        const distance = Math.hypot(x + column - centerX, y + row - centerY)
+        if (distance >= tolerance) continue
+        const known = candidates.get(code - 1)
+        if (known) known.distance = Math.min(known.distance, distance)
+        else candidates.set(code - 1, { point: code - 1, distance, depth: 0 })
       }
     }
-    return point === 0 ? undefined : point - 1
+    const xyz = cloud.getAttribute('position').array
+    const view = camera.matrixWorldInverse.elements
+    for (const candidate of candidates.values()) {
+      const i = candidate.point * 3
+      candidate.depth = -(view[2] * xyz[i] + view[6] * xyz[i + 1] + view[10] * xyz[i + 2] + view[14])
+    }
+    return choosePivot(candidates.values(), DEPTH_PENALTY * pixelRatio)
   }
 
   private setOrbitPivot(point: number) {
@@ -880,7 +1011,10 @@ export class Viewport {
     return this.viewCamera
   }
 
-  private async readPickRegion(x: number, y: number, width: number, height: number, camera = this.syncViewCamera()) {
+  private async readPickRegion(x: number, y: number, width: number, height: number, camera = this.syncViewCamera(), pointSize?: number) {
+    const size = this.picking.uniforms.pointSize
+    const shownSize = size.value
+    if (pointSize !== undefined) size.value = pointSize
     this.target.setSize(this.drawingSize.x, this.drawingSize.y)
     this.target.scissor.set(x, y, width, height)
     this.target.scissorTest = true
@@ -889,6 +1023,7 @@ export class Viewport {
     try {
       this.renderer.render(this.pickScene, camera)
     } finally {
+      size.value = shownSize
       this.renderer.setRenderTarget(null)
       this.renderer.setClearColor(0x0d171d, 1)
     }
@@ -926,7 +1061,7 @@ const screenPoint = new Float64Array(2)
  * matrix and writes them to `out`. False when it lies behind the camera or
  * outside the depth range.
  */
-function project(matrix: Matrix4['elements'], width: number, height: number, xyz: ArrayLike<number>, i: number, out: Float64Array) {
+export function project(matrix: Matrix4['elements'], width: number, height: number, xyz: ArrayLike<number>, i: number, out: Float64Array) {
   const x = xyz[3 * i], y = xyz[3 * i + 1], z = xyz[3 * i + 2]
   const w = matrix[3] * x + matrix[7] * y + matrix[11] * z + matrix[15]
   if (w <= 0) return false

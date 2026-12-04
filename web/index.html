@@ -93,6 +93,11 @@
           <input id="brush-size-slider" type="range" min="0" max="1000" step="1" aria-label="Brush size">
           <output id="brush-size-value" for="brush-size-slider"></output>
         </label>
+        <label id="far-limit" class="brush-size" title="How far the lasso and brush reach. Points beyond are not drawn or selected. Alt+scroll changes it." hidden>
+          <span>Depth</span>
+          <input id="far-limit-slider" type="range" min="0" max="1000" step="1" aria-label="Depth limit">
+          <output id="far-limit-value" for="far-limit-slider"></output>
+        </label>
         <button id="focus-mode" type="button" aria-pressed="false" aria-keyshortcuts="I" title="The selected instance with its neighbours, then alone, then everything (I)" disabled><span id="focus-label">Focus</span> <kbd aria-hidden="true">I</kbd></button>
       </div>
       <div class="view-tools">
@@ -104,6 +109,42 @@
           <option value="gradient">Gradient</option>
           <option value="categories">Categories</option>
         </select>
+        <label class="point-size" title="Point size in screen pixels">
+          <span>Point size</span>
+          <input id="point-size" type="range" min="1" max="10" step="0.5" aria-label="Point size">
+          <output id="point-size-value" for="point-size"></output>
+        </label>
+        <div class="menu split-button">
+          <button id="edl" type="button" aria-pressed="false" title="Eye-dome lighting: shades points by depth, so shapes and edges stand out">EDL</button>
+          <button id="edl-options-button" class="split-arrow" type="button" aria-label="EDL options" title="EDL options" aria-haspopup="dialog" aria-expanded="false" aria-controls="edl-options">
+            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5"/></svg>
+          </button>
+          <div id="edl-options" class="menu-list shading-options" role="dialog" aria-label="EDL options" hidden>
+            <label class="shading-option" title="How dark eye-dome lighting makes depth edges">
+              <span>Strength</span>
+              <input id="edl-strength-slider" type="range" min="0.1" max="3" step="0.1" aria-label="Eye-dome lighting strength">
+              <output id="edl-strength-value" for="edl-strength-slider"></output>
+            </label>
+          </div>
+        </div>
+        <div class="menu split-button">
+          <button id="ssao" type="button" aria-pressed="false" title="Ambient occlusion: darkens hollows, such as where stems meet the ground or inside crowns">SSAO</button>
+          <button id="ssao-options-button" class="split-arrow" type="button" aria-label="SSAO options" title="SSAO options" aria-haspopup="dialog" aria-expanded="false" aria-controls="ssao-options">
+            <svg viewBox="0 0 10 10" aria-hidden="true"><path d="M2 3.5 5 6.5 8 3.5"/></svg>
+          </button>
+          <div id="ssao-options" class="menu-list shading-options" role="dialog" aria-label="SSAO options" hidden>
+            <label class="shading-option" title="How dark ambient occlusion makes hollows">
+              <span>Strength</span>
+              <input id="ssao-strength-slider" type="range" min="0.1" max="3" step="0.1" aria-label="Ambient occlusion strength">
+              <output id="ssao-strength-value" for="ssao-strength-slider"></output>
+            </label>
+            <label class="shading-option" title="How far ambient occlusion looks for hollows">
+              <span>Radius</span>
+              <input id="ssao-radius-slider" type="range" min="0.1" max="3" step="0.1" aria-label="Ambient occlusion radius">
+              <output id="ssao-radius-value" for="ssao-radius-slider"></output>
+            </label>
+          </div>
+        </div>
         <button id="view-top" type="button" title="Look straight down">Top</button>
         <button id="view-side" type="button" title="Look horizontally from the current side">Side</button>
         <button id="reset" type="button" title="Frame the whole plot. F frames the selection or the instance in focus." disabled>Reset view</button>

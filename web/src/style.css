@@ -162,6 +162,22 @@ kbd {
 .brush-size output { min-width: 3.2rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
 .color-control { display: flex; align-items: center; gap: .4rem; padding-left: .3rem; color: var(--muted); font-size: .85rem; }
 .color-control select { max-width: 11rem; }
+.point-size { display: flex; align-items: center; gap: .4rem; padding: 0 .3rem; color: var(--muted); font-size: .85rem; }
+.point-size input { width: 6rem; accent-color: var(--accent); }
+.point-size[hidden] { display: none; }
+.split-button { display: flex; }
+.split-button > button:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
+.split-arrow { display: grid; place-items: center; padding: 0 .3rem; border-left: 0; border-top-left-radius: 0; border-bottom-left-radius: 0; }
+.split-arrow svg { width: 10px; height: 10px; fill: none; stroke: currentColor; stroke-width: 1.5; }
+.split-arrow[aria-expanded="true"] svg { transform: rotate(180deg); }
+/* While the effect is on, the arrow takes the button's color, with a faint line between them. */
+.view-tools .split-button:has(> [aria-pressed="true"]) .split-arrow { background: var(--accent); border-color: var(--accent); border-left: 1px solid rgb(13 42 34 / .3); color: #0d2a22; }
+.shading-options { min-width: 17rem; gap: 8px; padding: 10px 12px; }
+.shading-option { display: grid; grid-template-columns: 4.2rem 1fr 3rem; align-items: center; gap: .6rem; color: var(--muted); font-size: .85rem; }
+.shading-option input { width: 100%; accent-color: var(--accent); }
+.shading-option output { color: #e6eef2; text-align: right; font-variant-numeric: tabular-nums; }
+.view-tools [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0d2a22; }
+.point-size output { min-width: 2.8rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
 .notices { top: 60px; left: 50%; transform: translateX(-50%); display: grid; gap: 6px; width: min(34rem, calc(100% - 32px)); pointer-events: none; }
 .notices > * { pointer-events: auto; }
 .status, .gpu-warning { padding: .5rem .75rem; border-radius: 6px; background: #20303a; overflow-wrap: anywhere; }

@@ -5,6 +5,10 @@ import { Autosaver } from './autosave'
 import { openClassEditor } from './class-editor'
 import { hexColor, resolveClasses, type ClassDefinition, type ResolvedClass } from './class-schema'
 import { Commands, formatChord } from './commands'
+import {
+  clampEdlStrength, clampPointSize, clampSsaoRadius, clampSsaoStrength, createDisplaySettings, stepPointSize, type DisplaySettings,
+} from './display-settings'
+import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import { EditQueue } from './edit-sync'
 import { boxOf, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
 import { openPalette, type PaletteItem } from './palette'
@@ -22,6 +26,8 @@ import { Viewport } from './viewport'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
 const GREY: [number, number, number] = [133, 144, 153]
+/** How far eye-dome lighting looks for depth edges, in CSS pixels. */
+const EDL_RADIUS = 1.4
 
 const element = <T extends HTMLElement>(id: string) => document.getElementById(id) as T
 const input = element<HTMLInputElement>('file')
@@ -38,6 +44,9 @@ const brushButton = element<HTMLButtonElement>('brush')
 const brushSize = element<HTMLLabelElement>('brush-size')
 const brushSizeSlider = element<HTMLInputElement>('brush-size-slider')
 const brushSizeValue = element<HTMLOutputElement>('brush-size-value')
+const farLimitControl = element<HTMLLabelElement>('far-limit')
+const farLimitSlider = element<HTMLInputElement>('far-limit-slider')
+const farLimitValue = element<HTMLOutputElement>('far-limit-value')
 const focusButton = element<HTMLButtonElement>('focus-mode')
 const classToggles = element('class-toggles')
 const undoButton = element<HTMLButtonElement>('undo-move')
@@ -47,6 +56,16 @@ const saveProjectButton = element<HTMLButtonElement>('save-project')
 const discardButton = element<HTMLButtonElement>('discard-edits')
 const menuButton = element<HTMLButtonElement>('menu-button')
 const menu = element('menu')
+const pointSizeSlider = element<HTMLInputElement>('point-size')
+const pointSizeValue = element<HTMLOutputElement>('point-size-value')
+const edlButton = element<HTMLButtonElement>('edl')
+const edlStrengthSlider = element<HTMLInputElement>('edl-strength-slider')
+const edlStrengthValue = element<HTMLOutputElement>('edl-strength-value')
+const ssaoButton = element<HTMLButtonElement>('ssao')
+const ssaoStrengthSlider = element<HTMLInputElement>('ssao-strength-slider')
+const ssaoStrengthValue = element<HTMLOutputElement>('ssao-strength-value')
+const ssaoRadiusSlider = element<HTMLInputElement>('ssao-radius-slider')
+const ssaoRadiusValue = element<HTMLOutputElement>('ssao-radius-value')
 const startReviewButton = element<HTMLButtonElement>('start-review')
 const previousTreeButton = element<HTMLButtonElement>('review-previous')
 const nextTreeButton = element<HTMLButtonElement>('review-next')
@@ -62,6 +81,8 @@ const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
 const counts = new Intl.NumberFormat()
 const commands = new Commands()
+/** Point size and shading, remembered in this browser. */
+const display = createDisplaySettings()
 const toasts = new Toasts(element('toasts'))
 /** Stores the session (mode, field, review progress, class lists) a moment after it changes. */
 const autosaver = new Autosaver(() => saveSession())
@@ -141,10 +162,24 @@ let baseColors = 'grey'
 let loadedColors = ''
 /** Whether the view should show label colors once the edited field has loaded. */
 let preferLabels = true
+/** How far the Lasso and Brush tools reach, in metres; undefined for the camera's far plane. */
+let farLimit: number | undefined
+/** Alt+scroll changed the depth limit, so releasing Alt shouldn't open the browser menu. */
+let farLimitScrolled = false
 
 try {
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y) => { void selectPoint(x, y) })
   showGpu()
+  display.subscribe(settings => showDisplay(settings))
+  pointSizeSlider.addEventListener('input', () => display.set({ pointSize: clampPointSize(Number(pointSizeSlider.value)) }))
+  edlButton.addEventListener('click', toggleEdl)
+  edlStrengthSlider.addEventListener('input', () => display.set({ edlStrength: clampEdlStrength(Number(edlStrengthSlider.value)) }))
+  ssaoButton.addEventListener('click', toggleSsao)
+  for (const { button, panel } of shadingPanels()) {
+    button.addEventListener('click', () => setShadingPanel(panel.hidden ? panel : undefined))
+  }
+  ssaoStrengthSlider.addEventListener('input', () => display.set({ ssaoStrength: clampSsaoStrength(Number(ssaoStrengthSlider.value)) }))
+  ssaoRadiusSlider.addEventListener('input', () => display.set({ ssaoRadius: clampSsaoRadius(Number(ssaoRadiusSlider.value)) }))
   lasso = new Lasso(viewportContainer, {
     canStart: () => !!cloud && !opening && !treeEditPending && !moveSelection && !brushTool(),
     finish: (path, op) => showLassoCount(viewport.applyLasso(path, op)),
@@ -162,6 +197,14 @@ try {
   brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
   brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
+  farLimitSlider.addEventListener('input', () => setFarLimit(farLimitAt(Number(farLimitSlider.value), viewport.farRange())))
+  viewport.onViewChange = renderFarLimit
+  viewportContainer.addEventListener('wheel', farLimitWheel, { capture: true, passive: false })
+  window.addEventListener('keyup', event => {
+    if (event.key !== 'Alt' || !farLimitScrolled) return
+    farLimitScrolled = false
+    event.preventDefault()
+  })
   focusButton.addEventListener('click', cycleFocus)
   element('neighbour-list').addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
@@ -222,7 +265,8 @@ try {
   document.addEventListener('mousedown', event => {
     const target = event.target as Element
     if (target.closest('button, input[type="checkbox"]')) event.preventDefault()
-    if (!menu.hidden && !target.closest('.menu')) closeMenu()
+    if (!menu.hidden && !menu.parentElement!.contains(target)) closeMenu()
+    if (openShadingPanel() && !openShadingPanel()!.parentElement!.contains(target)) setShadingPanel(undefined)
   })
   menuButton.addEventListener('click', () => menu.hidden ? openMenu() : closeMenu())
   menu.addEventListener('click', event => {
@@ -308,6 +352,58 @@ function openMenu() {
   menuButton.setAttribute('aria-expanded', 'true')
 }
 
+/** Applies the point size and shading to the view and shows them on their controls. */
+function showDisplay(settings: DisplaySettings) {
+  const { pointSize, edl, ssao } = settings
+  viewport.setPointSize(pointSize)
+  if (Number(pointSizeSlider.value) !== pointSize) pointSizeSlider.value = String(pointSize)
+  pointSizeValue.value = pointSize + ' px'
+  const shaded = viewport.setShading({
+    edl: edl ? { strength: settings.edlStrength, radius: EDL_RADIUS } : undefined,
+    ssao: ssao ? { strength: settings.ssaoStrength, radius: settings.ssaoRadius } : undefined,
+  })
+  if (!shaded) {
+    notify('This GPU cannot draw eye-dome lighting or ambient occlusion.')
+    display.set({ edl: false, ssao: false })
+    return
+  }
+  edlButton.setAttribute('aria-pressed', String(edl))
+  showSlider(edlStrengthSlider, edlStrengthValue, settings.edlStrength, settings.edlStrength.toFixed(1))
+  ssaoButton.setAttribute('aria-pressed', String(ssao))
+  showSlider(ssaoStrengthSlider, ssaoStrengthValue, settings.ssaoStrength, settings.ssaoStrength.toFixed(1))
+  showSlider(ssaoRadiusSlider, ssaoRadiusValue, settings.ssaoRadius, settings.ssaoRadius.toFixed(1) + ' m')
+}
+
+function showSlider(slider: HTMLInputElement, output: HTMLOutputElement, value: number, text: string) {
+  if (Number(slider.value) !== value) slider.value = String(value)
+  output.value = text
+}
+
+/** The option panels that open from the arrows next to EDL and SSAO. */
+function shadingPanels() {
+  return ['edl', 'ssao'].map(id => ({ button: element<HTMLButtonElement>(id + '-options-button'), panel: element(id + '-options') }))
+}
+
+function openShadingPanel() {
+  return shadingPanels().find(({ panel }) => !panel.hidden)?.panel
+}
+
+/** Opens one option panel, or closes them all. */
+function setShadingPanel(open: HTMLElement | undefined) {
+  for (const { button, panel } of shadingPanels()) {
+    panel.hidden = panel !== open
+    button.setAttribute('aria-expanded', String(panel === open))
+  }
+}
+
+function toggleEdl() {
+  display.set({ edl: !display.get().edl })
+}
+
+function toggleSsao() {
+  display.set({ ssao: !display.get().ssao })
+}
+
 function closeMenu() {
   menu.hidden = true
   menuButton.setAttribute('aria-expanded', 'false')
@@ -325,6 +421,8 @@ function renderUi() {
   lassoButton.setAttribute('aria-pressed', String(lassoTool()))
   brushButton.setAttribute('aria-pressed', String(brushTool()))
   brushSize.hidden = !brushTool()
+  farLimitControl.hidden = !lassoTool() && !brushTool()
+  renderFarLimit()
   const { brushRadius } = selection.get()
   if (brushTool() && brushSizeValue.value !== brushRadius + ' px') {
     brushSizeValue.value = brushRadius + ' px'
@@ -398,11 +496,11 @@ function renderHint() {
       ['Backspace', 'remove corner'], ['Esc', 'cancel'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
-    parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Right-drag', 'pan'],
+    parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['Esc', 'clear'], ['B', 'back to view'])
   } else if (lassoTool()) {
     title = 'Lasso'
-    parts.push(['Click', 'start a polygon'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Right-drag', 'pan'],
+    parts.push(['Click', 'start a polygon'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['X / Esc', 'back to view'])
   } else {
     title = 'View'
@@ -1343,6 +1441,31 @@ function setTool(tool: 'view' | 'lasso' | 'brush') {
   viewport.setLassoTool(tool !== 'view')
 }
 
+/** Sets how far the Lasso and Brush tools reach. */
+function setFarLimit(limit: number | undefined) {
+  farLimit = limit
+  viewport.setFarLimit(limit)
+  renderFarLimit()
+}
+
+/** Shows the depth limit on its slider, whose range follows the camera. */
+function renderFarLimit() {
+  if (farLimitControl.hidden) return
+  farLimitSlider.value = String(farSliderPosition(farLimit, viewport.farRange()))
+  farLimitValue.value = formatFarLimit(farLimit)
+}
+
+/** Alt+scroll in the Lasso and Brush tools moves the depth limit: up brings it closer. */
+function farLimitWheel(event: WheelEvent) {
+  if (!event.altKey || event.ctrlKey || event.metaKey || (!lassoTool() && !brushTool()) || !cloud) return
+  event.preventDefault()
+  event.stopPropagation()
+  farLimitScrolled = true
+  const delta = event.deltaY || event.deltaX
+  const pixels = delta * (event.deltaMode === WheelEvent.DOM_DELTA_LINE ? 40 : event.deltaMode === WheelEvent.DOM_DELTA_PAGE ? 800 : 1)
+  setFarLimit(scrollFarLimit(farLimit, pixels, viewport.farRange()))
+}
+
 function showLassoCount(count: number) {
   selection.set({ count })
 }
@@ -1455,6 +1578,8 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     groupRequest++
     viewport.showLabels(false)
     viewport.setCloud(new Float32Array(positions), dataset.bounds, colors && new Uint8Array(colors))
+    // A distance from one plot rarely suits another.
+    setFarLimit(undefined)
     cloud = dataset
     autosaver.reset()
     editQueue.reset(url + '/edits', dataset.editSeq)
@@ -1713,6 +1838,7 @@ function classForKey(key: string) {
  */
 function stepBack() {
   if (!menu.hidden) closeMenu()
+  else if (openShadingPanel()) setShadingPanel(undefined)
   else if (drafting()) lasso.cancelDraft()
   else if (moveSelection) cancelMove()
   else if (brushTool() && selectedCount() > 0) clearLasso()
@@ -1803,7 +1929,7 @@ function registerCommands() {
     {
       id: 'back',
       keys: ['Escape'],
-      enabled: () => !menu.hidden || drafting() || !!moveSelection || lassoTool() || brushTool() || selectedCount() > 0
+      enabled: () => !menu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || !!activeGroup,
       run: stepBack,
     },
@@ -1846,6 +1972,11 @@ function registerCommands() {
       run: () => moveSelectionTo(neighbours[index].group),
     })),
     { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
+    { id: 'far-limit-off', keys: [], label: 'Depth limit: off', enabled: () => farLimit !== undefined, run: () => setFarLimit(undefined) },
+    { id: 'edl', keys: [], label: 'Eye-dome lighting (EDL) on / off', enabled: () => !!cloud, run: toggleEdl },
+    { id: 'ssao', keys: [], label: 'Ambient occlusion (SSAO) on / off', enabled: () => !!cloud, run: toggleSsao },
+    { id: 'points-smaller', keys: [], label: 'Points: smaller', run: () => display.set({ pointSize: stepPointSize(display.get().pointSize, -1) }) },
+    { id: 'points-larger', keys: [], label: 'Points: larger', run: () => display.set({ pointSize: stepPointSize(display.get().pointSize, 1) }) },
     { id: 'view-top', keys: [], label: 'View from the top', enabled: () => !!cloud, run: () => viewport.viewFrom('top') },
     { id: 'view-side', keys: [], label: 'View from the side', enabled: () => !!cloud, run: () => viewport.viewFrom('side') },
     { id: 'start-review', keys: [], label: 'Start review', enabled: () => !startReviewButton.hidden && !startReviewButton.disabled && mode === 'instances', run: () => void startReview() },
