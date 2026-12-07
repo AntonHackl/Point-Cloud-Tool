@@ -1,7 +1,9 @@
-# Starts the server or the Vite dev server with this checkout's ports (see .worktree-env.ps1).
+# Starts the server, the Vite dev server, or the SNAP service with this checkout's ports (see .worktree-env.ps1).
+# The server starts the SNAP service itself once sam/ is set up; 'sam' runs it by hand, for example with the
+# server started with POINT_CLOUD_SAM=off. It listens on POINT_CLOUD_PORT + 100 unless POINT_CLOUD_SAM_PORT is set; see sam/README.md.
 param(
     [Parameter(Mandatory)]
-    [ValidateSet('server', 'web')]
+    [ValidateSet('server', 'web', 'sam')]
     [string]$Target
 )
 $ErrorActionPreference = 'Stop'
@@ -17,5 +19,9 @@ switch ($Target) {
         cargo run --release
     }
     'web' { pnpm --dir web dev }
+    'sam' {
+        Set-Location -LiteralPath sam
+        uv run service.py
+    }
 }
 exit $LASTEXITCODE

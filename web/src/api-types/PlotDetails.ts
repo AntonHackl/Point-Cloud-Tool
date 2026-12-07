@@ -18,4 +18,8 @@ history: Array<HistoryInfo>,
 /**
  * True when an import found an existing workspace for the same file.
  */
-resumed: boolean, };
+resumed: boolean, 
+/**
+ * Class names from the library's manifest, by field name and label.
+ */
+classNames: { [key in string]?: { [key in string]?: string } }, };

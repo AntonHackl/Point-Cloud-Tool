@@ -9,7 +9,11 @@
 <body>
   <header class="topbar">
     <div class="plot">
-      <select id="plot-picker" class="plot-picker" aria-label="Plot" disabled></select>
+      <button id="plot-button" class="plot-button" type="button" aria-haspopup="dialog" aria-keyshortcuts="Control+O Meta+O" disabled>
+        <span id="plot-collection" class="plot-button-collection"></span>
+        <span id="plot-name" class="plot-button-name">Choose a plot</span>
+        <span aria-hidden="true" class="plot-button-caret">▾</span>
+      </button>
       <span id="point-count" class="muted"></span>
     </div>
     <div class="mode">
@@ -38,7 +42,10 @@
       <div class="menu">
         <button id="menu-button" class="icon-button" type="button" aria-label="File" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">⋯</button>
         <div id="menu" class="menu-list" role="menu" hidden>
+          <button id="open-plot" type="button" role="menuitem">Open plot…</button>
           <button id="open" type="button" role="menuitem">Open file…</button>
+          <button id="library-folders" type="button" role="menuitem">Library folders…</button>
+          <hr>
           <button id="save-project" type="button" role="menuitem" disabled>Save project</button>
           <button id="export-laz" type="button" role="menuitem" disabled>Export LAZ</button>
           <hr>
@@ -85,7 +92,7 @@
     </aside>
     <section id="viewport" aria-label="3D point cloud" tabindex="0">
       <div id="empty" class="empty">
-        <p>Open a project or a LAS/LAZ file.</p>
+        <p>Choose a plot (Ctrl+O), or drop a LAS/LAZ file here.</p>
       </div>
       <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
       <div class="tools">
@@ -96,6 +103,11 @@
           <span>Size</span>
           <input id="brush-size-slider" type="range" min="0" max="1000" step="1" aria-label="Brush size">
           <output id="brush-size-value" for="brush-size-slider"></output>
+        </label>
+        <button id="segment" type="button" aria-pressed="false" aria-keyshortcuts="S" title="Click an object to select it, computed by SNAP; more clicks add missed parts (S)" disabled>Segment <kbd aria-hidden="true">S</kbd></button>
+        <label class="brush-size" title="What kind of scan this is, so SNAP sees it as in training" hidden>
+          <span>Scan</span>
+          <select id="segment-domain" aria-label="Scan type for Segment"></select>
         </label>
         <label id="far-limit" class="brush-size" title="How far the lasso and brush reach. Points beyond are not drawn or selected. Alt+scroll changes it." hidden>
           <span>Depth</span>

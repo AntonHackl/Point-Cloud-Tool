@@ -15,10 +15,14 @@ import { Edit, revertPlan, type Commit, type FieldChange } from './history'
 import { Editing, OutOfSync, type EditTool, type Moved, type View } from './editing'
 import { boxOf, CONTEXT, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
 import { openPalette, type PaletteItem } from './palette'
+import { formatPoints, openFolderEditor, openPlotBrowser } from './plot-browser'
+import type { PlotEntry } from './api-types/PlotEntry'
 import { InstanceEdits } from './instance-edits'
 import { Brush, radiusAt, sliderPosition } from './brush'
 import { Lasso } from './lasso'
-import type { SelectionOp } from './polygon'
+import { operationFor, type SelectionOp } from './polygon'
+import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, Segmenter, type SegmentDomain } from './segment'
+import type { SegmentStatus } from './api-types/SegmentStatus'
 import { createStore } from './store'
 import { Toasts } from './toasts'
 import { compareTreeIds, loadReview, type ReviewProgress, type ReviewTree } from './tree-review'
@@ -29,9 +33,12 @@ import { Viewport } from './viewport'
 import type { CompactResult } from './api-types/CompactResult'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
+/** `?debug` in the URL shows the frame rate and, in the Segment tool, the prepared tiles and the click window. */
+const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
 const NO_POINTS = new Uint32Array(0)
 const LASSO_NAMES: Record<SelectionOp, string> = { replace: 'Lasso', add: 'Lasso +', subtract: 'Lasso −' }
+const SEGMENT_NAMES: Record<SelectionOp, string> = { replace: 'Segment', add: 'Segment +', subtract: 'Segment −' }
 const GREY: [number, number, number] = [133, 144, 153]
 /** How far eye-dome lighting looks for depth edges, in CSS pixels. */
 const EDL_RADIUS = 1.4
@@ -48,6 +55,8 @@ const classList = element('class-list')
 const lassoButton = element<HTMLButtonElement>('lasso')
 const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
 const brushButton = element<HTMLButtonElement>('brush')
+const segmentButton = element<HTMLButtonElement>('segment')
+const segmentDomain = element<HTMLSelectElement>('segment-domain')
 const brushSize = element<HTMLLabelElement>('brush-size')
 const brushSizeSlider = element<HTMLInputElement>('brush-size-slider')
 const brushSizeValue = element<HTMLOutputElement>('brush-size-value')
@@ -82,7 +91,9 @@ const reviewList = element('review-trees')
 const pivotCrosshair = element('pivot-crosshair')
 const editClassesButton = element<HTMLButtonElement>('edit-classes')
 const saveState = element('save-state')
-const plotPicker = element<HTMLSelectElement>('plot-picker')
+const plotButton = element<HTMLButtonElement>('plot-button')
+/** The plot list as last loaded, for the command search and the start plot. */
+let plotList: PlotList | undefined
 const actionBar = element('action-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
@@ -154,6 +165,13 @@ let cloud: Cloud | undefined
 let viewport: Viewport
 let lasso: Lasso
 let brush: Brush
+let segmenter: Segmenter | undefined
+/** The Segment tool is on. */
+const segmentTool = () => !!segmenter?.state.get().tool
+/** The Segment tool has clicks on an object. */
+const segmenting = () => !!segmenter?.active
+/** The selection before the Segment tool's current object, for its step in the history. */
+let segmentStart: Uint32Array | undefined
 let opening = false
 let downloading: 'project' | 'laz' | undefined
 /** An edit waits for the server, so no other edit can start. */
@@ -240,7 +258,10 @@ let farLimit: number | undefined
 let farLimitScrolled = false
 
 try {
-  viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y) => { void selectPoint(x, y) })
+  viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y, event) => {
+    if (segmentTool()) void segmentClick(x, y, event)
+    else void selectPoint(x, y)
+  })
   showGpu()
   display.subscribe(settings => showDisplay(settings))
   pointSizeSlider.addEventListener('input', () => display.set({ pointSize: clampPointSize(Number(pointSizeSlider.value)) }))
@@ -253,7 +274,7 @@ try {
   ssaoStrengthSlider.addEventListener('input', () => display.set({ ssaoStrength: clampSsaoStrength(Number(ssaoStrengthSlider.value)) }))
   ssaoRadiusSlider.addEventListener('input', () => display.set({ ssaoRadius: clampSsaoRadius(Number(ssaoRadiusSlider.value)) }))
   lasso = new Lasso(viewportContainer, {
-    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool(),
+    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool() && !segmentTool(),
     finish: (path, op) => {
       const previous = viewport.lassoSelection()
       showLassoCount(viewport.applyLasso(path, op))
@@ -275,6 +296,43 @@ try {
     },
     change: ({ tool, op, radius }) => selection.set({ brush: tool, erasing: op === 'subtract', brushRadius: radius }),
   })
+  segmenter = new Segmenter({
+    segment: (clicks, domain) => {
+      if (!cloud) return Promise.reject(Error('No plot is open.'))
+      return requestSegment(cloud.id, clicks, domain)
+    },
+    prepare: domain => {
+      if (!cloud) return Promise.reject(Error('No plot is open.'))
+      return requestMap(cloud.id, domain)
+    },
+    apply: (points, op, replace) => {
+      if (!replace) segmentStart = viewport.lassoSelection()
+      showLassoCount(viewport.applyPoints(points, op, replace))
+    },
+    remove: () => showLassoCount(viewport.removeLastPoints()),
+    // A finished object is one step of the selection's history.
+    done: op => {
+      if (segmentStart) recordSelection(segmentStart, SEGMENT_NAMES[op])
+      segmentStart = undefined
+    },
+    error: message => warn(message),
+  })
+  segmenter.state.subscribe(({ clicks, window, map, tool }) => {
+    viewport.setMarkers(clicks)
+    viewport.setOutlines(debug && tool ? [
+      // The prepared tiles in blue, the window on the GPU in yellow.
+      ...(map?.tiles ?? []).filter(tile => tile.done).map(tile => ({ ...tile, color: 0x4da3ff })),
+      ...(window ? [{ ...window, color: 0xffc94d }] : []),
+    ] : [])
+    renderUi()
+  })
+  segmentDomain.replaceChildren(...DOMAINS.map(({ value, label, title }) => {
+    const option = new Option(label, value)
+    option.title = title
+    return option
+  }))
+  segmentDomain.addEventListener('change', () => segmenter?.setDomain(segmentDomain.value as SegmentDomain))
+  segmentButton.addEventListener('click', () => setTool(segmentTool() ? 'view' : 'segment'))
   selection.subscribe(() => renderUi())
   lassoButton.addEventListener('click', () => setTool(lassoTool() ? 'view' : 'lasso'))
   brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
@@ -418,8 +476,20 @@ try {
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'hidden' && autosaver.unsaved) void autosaver.flush()
   })
-  plotPicker.addEventListener('change', () => {
-    if (plotPicker.value && plotPicker.value !== cloud?.id) void openPlot(plotPicker.value)
+  plotButton.addEventListener('click', showPlotBrowser)
+  element('open-plot').addEventListener('click', showPlotBrowser)
+  element('library-folders').addEventListener('click', () => void editLibraryFolders())
+  // Dropping LAS/LAZ or project files on the window uploads the first one, like Open file….
+  window.addEventListener('dragover', event => {
+    if (!event.dataTransfer?.types.includes('Files')) return
+    event.preventDefault()
+    event.dataTransfer.dropEffect = 'copy'
+  })
+  window.addEventListener('drop', event => {
+    const file = event.dataTransfer?.files[0]
+    if (!file) return
+    event.preventDefault()
+    if (!opening) void openFile(file)
   })
   reset.addEventListener('click', () => {
     lasso.cancelDraft()
@@ -457,7 +527,7 @@ function showGpu() {
   const gpu = viewport.gpu
   console.info('Rendering with ' + gpu.name + ' (' + gpu.kind + ')')
   element('gpu-name').textContent = 'GPU: ' + gpu.name + (gpu.kind === 'unknown' ? '' : ' (' + gpu.kind + ')')
-  element('frame-rate').hidden = !new URLSearchParams(location.search).has('debug')
+  element('frame-rate').hidden = !debug
   const warning = element('gpu-warning')
   warning.hidden = gpu.kind !== 'software'
   warning.textContent = 'The browser draws without graphics hardware (' + gpu.name + '), so the viewer will be very slow. '
@@ -628,13 +698,17 @@ function closeMenu() {
 function renderUi() {
   const busy = opening || pending()
   const loaded = !!cloud && !opening
-  open.disabled = plotPicker.disabled = opening
+  open.disabled = plotButton.disabled = opening
   reset.disabled = color.disabled = scale.disabled = instanceField.disabled = !loaded
   tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
   tabs.instances.disabled = !loaded
   pivotCrosshair.hidden = !loaded || drafting()
   lassoButton.setAttribute('aria-pressed', String(lassoTool()))
   brushButton.setAttribute('aria-pressed', String(brushTool()))
+  segmentButton.setAttribute('aria-pressed', String(segmentTool()))
+  const segmentState = segmenter?.state.get()
+  segmentDomain.parentElement!.hidden = !segmentTool()
+  if (segmentState && segmentDomain.value !== segmentState.domain) segmentDomain.value = segmentState.domain
   brushSize.hidden = !brushTool()
   farLimitControl.hidden = !lassoTool() && !brushTool()
   renderFarLimit()
@@ -663,7 +737,7 @@ function renderUi() {
   exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = compactButton.disabled = busy || !!downloading || !cloud
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
-  lassoButton.disabled = brushButton.disabled = busy || !cloud
+  lassoButton.disabled = brushButton.disabled = segmentButton.disabled = busy || !cloud
   focusButton.disabled = busy || !activeEdits
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
@@ -729,6 +803,19 @@ function renderHint() {
     title = op === 'add' ? 'Lasso +' : op === 'subtract' ? 'Lasso −' : 'Lasso'
     parts.push(['Click', 'add a corner'], ['Double-click / Enter', 'finish'], ['Click 1st corner', 'close'],
       ['Backspace', 'remove corner'], ['Right-click / Esc', 'cancel'])
+  } else if (segmentTool()) {
+    const { op, busy, info, clicks, map } = segmenter!.state.get()
+    title = clicks.length && op === 'add' ? 'Segment +' : clicks.length && op === 'subtract' ? 'Segment −' : 'Segment'
+    const progress = describeMap(map)
+    if (progress) title += ' · ' + progress
+    if (busy) title += ' · working…'
+    else if (info && clicks.length) title += ' · ' + describeResult(info, value => counts.format(value))
+    if (clicks.length) {
+      parts.push(['Click', 'add to this object'], ['Enter', 'next object'], ['Backspace', 'undo click'], ['Esc', 'take back'])
+    } else {
+      parts.push(['Click', 'an object'], ['Shift / Ctrl+click', 'add / remove an object'])
+    }
+    parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['S', 'back to view'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
     parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
@@ -739,7 +826,7 @@ function renderHint() {
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['X / Esc', 'back to view'])
   } else {
     title = 'View'
-    parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'],
+    parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'], ['S', 'segment'],
       ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'] as [string, string]] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
@@ -750,7 +837,7 @@ function renderHint() {
   const heading = document.createElement('b')
   heading.textContent = title
   requestAnimationFrame(placeOverlays)
-  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || drafting() ? 'lasso' : 'view'
+  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || segmentTool() || drafting() ? 'lasso' : 'view'
   hint.replaceChildren(heading, ...parts.map(([keys, meaning]) => {
     const item = document.createElement('span')
     const key = document.createElement('kbd')
@@ -912,6 +999,7 @@ function toggleHidden(others: boolean) {
   showHiddenPoints()
   // H selects the points it hid again; Shift+H kept its selection all along.
   if (!others && selections.length) {
+    segmenter?.finish()
     const previous = viewport.lassoSelection()
     showLassoCount(viewport.setSelection(mergePoints(selections)))
     recordSelection(previous, 'Showed the hidden points')
@@ -1169,7 +1257,7 @@ function renderClassToggles() {
   section.hidden = !field
   if (!field || !pair) return
   const hidden = hiddenSet()
-  const classes = resolveClasses(field.name, pair.labels.map(({ label, color }) => ({ label, color })), classLists.get(field.name))
+  const classes = resolveClasses(field.name, pair.labels.map(({ label, color }) => ({ label, color })), classLists.get(field.name), cloud?.classNames[field.name])
     .filter(entry => entry.present)
   element('visible-classes-field').textContent = field.name
   classToggles.replaceChildren(...classes.map(entry => {
@@ -1208,7 +1296,7 @@ function groupCount(edits: InstanceEdits, group: number) {
 function resolveActiveClasses() {
   const field = activeFieldInfo()
   activeClasses = new Map(field ? resolveClasses(
-    field.name, classCatalog.map(({ label, color }) => ({ label, color })), classLists.get(field.name),
+    field.name, classCatalog.map(({ label, color }) => ({ label, color })), classLists.get(field.name), cloud?.classNames[field.name],
   ).map(entry => [entry.value, entry]) : [])
 }
 
@@ -1514,6 +1602,7 @@ function currentView(): View {
 /** Sets the scope; undefined puts the whole cloud back in it. */
 function setScope(points: Uint32Array | undefined) {
   if (points === scope?.points) return
+  segmenter?.finish()
   // Polygons drawn inside the old scope must not reach further in the new one.
   viewport.freezeSelection()
   if (points && cloud) {
@@ -1578,6 +1667,7 @@ function endIsolation() {
 /** E: while isolated, lets the lasso and the brush pick up context points to add them to the scope. */
 function toggleExtend() {
   if (!scope && !extending) return
+  segmenter?.finish()
   extending = !extending
   // Faded points must be seen to be picked up; when extending ends, the context shows as before.
   applyContext()
@@ -1744,6 +1834,7 @@ function editingFailed(dataset: Cloud, error: unknown, action: string) {
  */
 function useEditing(next: Editing) {
   if (next === editing) return
+  segmenter?.finish()
   commitDrafts.set(editing, commitMessage.value)
   editing = next
   commitMessage.value = commitDrafts.get(next) ?? ''
@@ -2014,6 +2105,7 @@ function afterChanges(changes: readonly FieldChange[]) {
 async function changeHistory(direction: 'undo' | 'redo', quiet = false) {
   const dataset = cloud
   if (!dataset || opening || pending()) return
+  segmenter?.finish()
   const inside = !!editing.transaction
   try {
     const moved = inside
@@ -2070,9 +2162,9 @@ function showInstance(edits: InstanceEdits, group: number) {
   renderUi()
 }
 
-/** Switches between the view, the Lasso tool, and the Brush tool. The selection stays either way. */
-function setTool(tool: 'view' | 'lasso' | 'brush') {
-  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : 'view'
+/** Switches between the view and the Lasso, Brush and Segment tools. The selection stays either way. */
+function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment') {
+  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : 'view'
   if (tool === current) return
   if (tool !== 'view') {
     cancelMove()
@@ -2080,7 +2172,32 @@ function setTool(tool: 'view' | 'lasso' | 'brush') {
   }
   lasso.setTool(tool === 'lasso')
   brush.setTool(tool === 'brush')
-  viewport.setLassoTool(tool !== 'view')
+  segmenter?.setTool(tool === 'segment')
+  // The Segment tool clicks like the view: the left button still rotates.
+  viewport.setLassoTool(tool === 'lasso' || tool === 'brush')
+  if (tool === 'segment') void checkSegmentService()
+}
+
+/** Warns when the Segment tool turns on but the SNAP service can't be reached. */
+async function checkSegmentService() {
+  try {
+    const status = await (await request('/api/segment/status')).json() as SegmentStatus
+    if (!status.available && segmentTool()) warn(status.error ?? 'The SNAP service is not available.')
+  } catch (error) {
+    report(error)
+  }
+}
+
+/** A click in the Segment tool: a point on the object, picked a little generously. */
+async function segmentClick(x: number, y: number, event: PointerEvent) {
+  if (!cloud || opening || pending() || !segmenter) return
+  const point = await viewport.pickNear(x, y)
+  if (!segmentTool()) return
+  if (point === undefined) {
+    notify('Click on a point of the object.')
+    return
+  }
+  void segmenter.click(point, operationFor(event))
 }
 
 /** Sets how far the Lasso and Brush tools reach. */
@@ -2116,6 +2233,7 @@ function showLassoCount(count: number) {
 function clearLasso() {
   cancelMove()
   lasso.cancelDraft()
+  segmenter?.forget()
   showLassoCount(viewport.clearLasso())
 }
 
@@ -2146,7 +2264,21 @@ function openPlot(id: string, note?: string, error = true) {
   return loadCloud('Opening the plot…', async () => (await request('/api/plots/' + id)).json(), note, error)
 }
 
-/** Opens the plot used last in this browser, else the server's default plot. */
+/** Opens a library file (creating its workspace on first use) or another workspace. */
+function openEntry(entry: PlotEntry) {
+  if (!entry.library) return openPlot(entry.key)
+  if (entry.workspace && entry.workspace.id === cloud?.id) return
+  return loadCloud('Opening ' + entry.name + (entry.workspace ? '…' : ' for the first time…'), async () => {
+    const response = await request('/api/library/open', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ key: entry.key }),
+    })
+    return response.json()
+  })
+}
+
+/** Opens the plot used last in this browser, else the server's default plot, else the plot list. */
 async function openStartPlot() {
   try {
     const list = await refreshPlots()
@@ -2156,23 +2288,81 @@ async function openStartPlot() {
     } catch {
       // Storage can be blocked. Fall back to the default plot.
     }
-    const id = list.plots.some(plot => plot.id === remembered) ? remembered : list.defaultPlot ?? list.plots[0]?.id
+    const ids = new Set(list.entries.flatMap(entry => entry.workspace ? [entry.workspace.id] : []))
+    const id = remembered && ids.has(remembered) ? remembered : list.defaultPlot
     if (id) await openPlot(id)
+    else showPlotBrowser()
   } catch (error) {
     report(error)
   }
 }
 
-async function refreshPlots(): Promise<PlotList> {
-  const list: PlotList = await (await request('/api/plots')).json()
-  plotPicker.replaceChildren(new Option(list.plots.length ? 'Choose a plot…' : 'No plots yet', ''))
-  plotPicker.options[0].disabled = true
-  for (const plot of list.plots) {
-    plotPicker.add(new Option(plot.name + (plot.edited ? ' · edited' : ''), plot.id))
-  }
-  plotPicker.value = cloud && list.plots.some(plot => plot.id === cloud!.id) ? cloud.id : ''
-  plotPicker.disabled = opening || !list.plots.length
+async function refreshPlots(rescan = false): Promise<PlotList> {
+  const list: PlotList = await (await request('/api/plots' + (rescan ? '?rescan=true' : ''))).json()
+  plotList = list
+  showPlotName()
   return list
+}
+
+/** The plot entry of the plot in the view. */
+function currentEntry() {
+  return cloud && plotList?.entries.find(entry => entry.workspace?.id === cloud!.id)
+}
+
+function showPlotName() {
+  const entry = currentEntry()
+  const name = element('plot-name')
+  name.textContent = entry ? entry.name : cloud?.name ?? 'Choose a plot'
+  element('plot-collection').textContent = entry ? entry.collection : ''
+  plotButton.title = (entry ? entry.collection + ' / ' + entry.name + '. ' : '') + 'Open another plot (Ctrl+O)'
+}
+
+function showPlotBrowser() {
+  if (opening || document.querySelector('dialog[open]')) return
+  closeMenu()
+  openPlotBrowser({
+    load: async rescan => refreshPlots(rescan),
+    current: () => cloud?.id,
+    open: entry => void openEntry(entry),
+    remove: removeEntry,
+    addFiles: () => input.click(),
+    editFolders: folders => openFolderEditor(folders, saveLibraryFolders),
+    error: report,
+  })
+}
+
+async function saveLibraryFolders(folders: string[]) {
+  await request('/api/library/folders', {
+    method: 'PUT',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ folders }),
+  })
+}
+
+async function editLibraryFolders() {
+  closeMenu()
+  try {
+    const list = await refreshPlots()
+    if (await openFolderEditor(list.folders, saveLibraryFolders)) showPlotBrowser()
+  } catch (error) {
+    report(error)
+  }
+}
+
+/** Removes a plot's workspace: its edits, review progress and class lists. Library files stay. */
+async function removeEntry(entry: PlotEntry) {
+  const workspace = entry.workspace
+  if (!workspace || workspace.id === cloud?.id) return false
+  const others = plotList?.entries.filter(other => other !== entry && other.workspace?.id === workspace.id) ?? []
+  const shared = others.length ? ' It is shared with ' + others.map(other => other.collection + ' / ' + other.name).join(', ') + '.' : ''
+  const question = entry.library
+    ? 'Remove your work on ' + entry.name + '? Its edits, review progress and class lists are deleted. '
+      + 'The file stays in the library and opens fresh next time.' + shared
+    : 'Delete ' + entry.name + ' with its edits? It is not in a library folder, so it disappears from the list.'
+  if (!confirm(question)) return false
+  await request('/api/plots/' + workspace.id, { method: 'DELETE' })
+  notify((entry.library ? 'Removed your work on ' : 'Deleted ') + entry.name + '.')
+  return true
 }
 
 function fillColorOptions(dataset: Cloud) {
@@ -2199,7 +2389,6 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     if (cloud && (editQueue.unsaved || autosaver.unsaved)
       && !await askConfirm('The latest changes to ' + cloud.name + ' are not saved yet. Open the other plot anyway?', 'Open anyway', true)) {
       status()
-      plotPicker.value = cloud.id
       return
     }
     const dataset = await getDataset()
@@ -2219,10 +2408,13 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     colorRequest++
     groupRequest++
     viewport.showLabels(false)
+    segmenter?.reset()
     viewport.setCloud(new Float32Array(positions), dataset.bounds, colors && new Uint8Array(colors))
     // A distance from one plot rarely suits another.
     setFarLimit(undefined)
     cloud = dataset
+    // SNAP prepares the plot in the background, so the Segment tool's clicks are quick.
+    void segmenter?.prepare()
     autosaver.reset()
     editQueue.reset(url + '/edits', dataset.editSeq)
     toasts.clear()
@@ -2506,9 +2698,10 @@ function stepBack() {
   else if (openShadingPanel()) setShadingPanel(undefined)
   else if (drafting()) lasso.cancelDraft()
   else if (moveSelection) cancelMove()
+  else if (segmenting()) segmenter!.cancel()
   else if (extending) toggleExtend()
   else if (brushTool() && selectedCount() > 0) clearSelectionStep()
-  else if (lassoTool() || brushTool()) setTool('view')
+  else if (lassoTool() || brushTool() || segmentTool()) setTool('view')
   else if (selectedCount() > 0) clearSelectionStep()
   else if (focusMode !== 'normal') setFocus('normal')
   else if (hiddenPoints) showHiddenPoints()
@@ -2715,9 +2908,13 @@ function showPalette() {
       },
     })
   }
-  for (const option of plotPicker.options) {
-    if (!option.value || option.value === cloud.id) continue
-    items.push({ section: 'Open plot', label: option.textContent ?? option.value, run: () => void openPlot(option.value) })
+  for (const entry of plotList?.entries ?? []) {
+    if (entry.workspace?.id === cloud.id) continue
+    items.push({
+      section: 'Open plot',
+      label: entry.name + ' — ' + entry.collection + ' · ' + formatPoints(entry.pointCount) + ' pts',
+      run: () => void openEntry(entry),
+    })
   }
   openPalette(items)
 }
@@ -2729,11 +2926,13 @@ function registerCommands() {
     {
       id: 'back',
       keys: ['Escape'],
-      enabled: () => !menu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || selectedCount() > 0
+      enabled: () => !menu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || !!scope || extending || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
     { id: 'palette', keys: ['Mod+k'], whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
+    { id: 'segment-next', keys: ['Enter'], label: 'Segment: next object', enabled: segmenting, run: () => segmenter!.finish() },
+    { id: 'segment-undo', keys: ['Backspace'], label: 'Segment: undo the last click', enabled: segmenting, run: () => void segmenter!.undoClick() },
     { id: 'finish-polygon', keys: ['Enter'], label: 'Finish the polygon', enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
     { id: 'remove-corner', keys: ['Backspace'], enabled: drafting, run: () => lasso.removeLastCorner() },
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
@@ -2753,6 +2952,7 @@ function registerCommands() {
     { id: 'history', keys: [], label: 'History: show / hide', enabled: () => !!cloud, run: () => toggleHistory() },
     { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
+    { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => setTool(segmentTool() ? 'view' : 'segment') },
     { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
@@ -2814,7 +3014,9 @@ function registerCommands() {
     { id: 'hide-classes', keys: [], label: 'Hide all classes', enabled: () => !!classSource(), run: () => setAllClasses(false) },
     { id: 'show-hidden', keys: [], label: 'Show hidden points', enabled: () => !!hiddenPoints, run: showHiddenPoints },
     { id: 'clear-selection', keys: [], label: 'Clear the selection', enabled: () => selectedCount() > 0, run: clearSelectionStep },
+    { id: 'open-plot', keys: ['Mod+o'], label: 'Open a plot…', whileTyping: true, enabled: () => !plotButton.disabled, run: showPlotBrowser },
     { id: 'open-file', keys: [], label: 'Open file…', enabled: () => !open.disabled, run: () => input.click() },
+    { id: 'library-folders', keys: [], label: 'Library folders…', enabled: () => !opening, run: () => void editLibraryFolders() },
     { id: 'save-project', keys: [], label: 'Save project', enabled: () => !saveProjectButton.disabled, run: () => void downloadCloud('project') },
     { id: 'export-laz', keys: [], label: 'Export LAZ', enabled: () => !exportButton.disabled, run: () => void downloadCloud('laz') },
     { id: 'discard-edits', keys: [], label: 'Discard all edits…', enabled: () => !discardButton.disabled, run: () => void discardEdits() },

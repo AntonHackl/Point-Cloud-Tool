@@ -1,7 +1,7 @@
 import {
-  Box3, BufferAttribute, BufferGeometry, CylinderGeometry, DataTexture, DynamicDrawUsage, GLSL3, Group, IntType, Matrix4,
-  MOUSE, Mesh, MeshBasicMaterial, NoBlending, RGBAFormat, UnsignedByteType,
-  PerspectiveCamera, Points, Quaternion, RawShaderMaterial, Scene, SRGBColorSpace,
+  Box3, BoxGeometry, BufferAttribute, BufferGeometry, CanvasTexture, EdgesGeometry, LineBasicMaterial, LineSegments, CylinderGeometry, DataTexture, DynamicDrawUsage, Float32BufferAttribute,
+  GLSL3, Group, IntType, Matrix4, MOUSE, Mesh, MeshBasicMaterial, NoBlending, RGBAFormat, UnsignedByteType,
+  PerspectiveCamera, Points, PointsMaterial, Quaternion, RawShaderMaterial, Scene, SRGBColorSpace,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, WebGLRenderTarget,
 } from 'three'
 import { OrbitControls } from 'three/addons/controls/OrbitControls.js'
@@ -27,6 +27,12 @@ type LassoPolygon = {
   height: number
   op: SelectionOp
 }
+
+/** A set of points, such as an object from the Segment tool (1 = in the set). */
+type PointStep = { mask: Uint8Array; op: SelectionOp }
+
+/** One step that built the selection: a polygon, a brush stroke, or a set of points. */
+type SelectionStep = LassoPolygon | PointStep
 
 /** Width of the label color texture. Group `g` sits at column `g % width`, row `g / width`. */
 const labelTextureWidth = 4096
@@ -179,6 +185,28 @@ function createPivotMarker() {
   return marker
 }
 
+/** Round markers drawn over everything, for the Segment tool's clicks. */
+function createClickMarkers() {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 32
+  const context = canvas.getContext('2d')!
+  context.fillStyle = '#0d171d'
+  context.beginPath()
+  context.arc(16, 16, 15, 0, Math.PI * 2)
+  context.fill()
+  context.fillStyle = '#7cf0a0'
+  context.beginPath()
+  context.arc(16, 16, 10, 0, Math.PI * 2)
+  context.fill()
+  const material = new PointsMaterial({
+    size: 14, sizeAttenuation: false, map: new CanvasTexture(canvas), alphaTest: 0.5, depthTest: false, depthWrite: false,
+  })
+  const markers = new Points(new BufferGeometry(), material)
+  markers.frustumCulled = false
+  markers.visible = false
+  return markers
+}
+
 export class Viewport {
   // Ask for the faster GPU on computers with two. Browsers may ignore this; see the README.
   private readonly renderer = new WebGLRenderer({ alpha: false, powerPreference: 'high-performance' })
@@ -199,12 +227,17 @@ export class Viewport {
   private readonly drawingSize = new Vector2()
   private readonly centerCrosshair: Crosshair
   private readonly pivotMarker = createPivotMarker()
+  private readonly clickMarkers = createClickMarkers()
+  /** The Segment tool's tile, shown with ?debug. */
+  /** Boxes drawn over the cloud, such as the Segment tool's tiles with `?debug`. */
+  private readonly outlines = new Group()
+  private readonly outlineGeometry = new EdgesGeometry(new BoxGeometry(1, 1, 1))
   private geometry: BufferGeometry | undefined
   private motionGeometry: BufferGeometry | undefined
   private readonly lassoMask = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
-  /** The polygons that make up the selection, replayed when the filter changes. */
-  private lassoPolygons: LassoPolygon[] = []
-  /** Points the polygons start from instead of nothing, after `setSelection`. */
+  /** The polygons, strokes and point sets that make up the selection, replayed when the filter changes. */
+  private lassoPolygons: SelectionStep[] = []
+  /** Points the steps start from instead of nothing, after `setSelection`. */
   private selectionBase: Uint32Array | undefined
   private lassoTool = false
   /** Context points can be selected, to extend the scope. */
@@ -255,7 +288,7 @@ export class Viewport {
   constructor(
     private readonly container: HTMLElement,
     private readonly frameRate: HTMLElement,
-    onClick: (x: number, y: number) => void,
+    onClick: (x: number, y: number, event: PointerEvent) => void,
   ) {
     this.frameRateLabel = frameRate.querySelector<HTMLElement>('#frame-rate-label')!
     this.frameRateStart = frameRate.querySelector<HTMLElement>('#frame-rate-start')!
@@ -267,7 +300,8 @@ export class Viewport {
     this.renderer.domElement.setAttribute('aria-label', 'Point cloud canvas')
     container.append(this.renderer.domElement)
     this.centerCrosshair = new Crosshair(container.querySelector<HTMLCanvasElement>('#pivot-crosshair')!, 6, 1, '#fff4d5')
-    this.overlayScene.add(this.pivotMarker)
+    this.outlines.visible = false
+    this.overlayScene.add(this.pivotMarker, this.clickMarkers, this.outlines)
     this.camera.up.set(0, 0, 1)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     // The middle button always orbits, so it works the same in the view and in the Lasso and Brush tools.
@@ -381,7 +415,7 @@ export class Viewport {
     canvas.addEventListener('pointerup', event => {
       endOrbit(event)
       if (start?.id === event.pointerId && Math.hypot(event.clientX - start.x, event.clientY - start.y) <= 4) {
-        onClick(event.clientX, event.clientY)
+        onClick(event.clientX, event.clientY, event)
       }
       start = undefined
     })
@@ -884,6 +918,64 @@ export class Viewport {
   }
 
   /**
+   * Changes the selection by a set of points. With `replaceLast`, they take the place of the
+   * last step, which must be a point set, such as the previous result for the same object.
+   */
+  applyPoints(points: Uint32Array, op: SelectionOp, replaceLast = false) {
+    if (!this.geometry) return 0
+    if (replaceLast && this.lastIsPoints()) this.lassoPolygons.pop()
+    const mask = new Uint8Array(this.geometry.getAttribute('visibility').array.length)
+    for (const point of points) mask[point] = 1
+    if (op === 'replace') {
+      this.lassoPolygons = []
+      this.selectionBase = undefined
+    }
+    // Removing from nothing leaves nothing; a first step would start the selection over instead.
+    if (op !== 'subtract' || this.lassoPolygons.length || this.selectionBase) this.lassoPolygons.push({ mask, op })
+    return this.filterLasso()
+  }
+
+  /** Takes back the last step if it is a point set, restoring the selection from before it. */
+  removeLastPoints() {
+    if (this.lastIsPoints()) this.lassoPolygons.pop()
+    return this.filterLasso()
+  }
+
+  private lastIsPoints() {
+    const last = this.lassoPolygons.at(-1)
+    return !!last && 'mask' in last
+  }
+
+  /** Outlines boxes over the cloud, such as the Segment tool's tiles; an empty list hides them. */
+  setOutlines(boxes: readonly { min: readonly number[]; max: readonly number[]; color: number }[]) {
+    for (const line of this.outlines.children) ((line as LineSegments).material as LineBasicMaterial).dispose()
+    this.outlines.clear()
+    for (const box of boxes) {
+      const line = new LineSegments(this.outlineGeometry, new LineBasicMaterial({ color: box.color, depthTest: false, depthWrite: false }))
+      const size = box.max.map((value, axis) => Math.max(value - box.min[axis], 1e-3))
+      line.scale.set(size[0], size[1], size[2])
+      line.position.set(...box.min.map((value, axis) => value + size[axis] / 2) as [number, number, number])
+      line.frustumCulled = false
+      this.outlines.add(line)
+    }
+    this.outlines.visible = boxes.length > 0
+    this.draw()
+  }
+
+  /** Marks clicked points, drawn over the cloud. */
+  setMarkers(points: readonly number[]) {
+    const xyz = this.positions
+    const geometry = this.clickMarkers.geometry
+    const coordinates = new Float32Array(points.length * 3)
+    if (xyz) points.forEach((point, i) => coordinates.set(xyz.subarray(point * 3, point * 3 + 3), i * 3))
+    geometry.setAttribute('position', new Float32BufferAttribute(coordinates, 3))
+    geometry.computeBoundingSphere()
+    this.clickMarkers.visible = points.length > 0 && !!xyz
+    ;(this.clickMarkers.material as PointsMaterial).size = 14 * this.renderer.getPixelRatio()
+    this.draw()
+  }
+
+  /**
    * Keeps the selected points as they are, instead of the polygons and strokes that
    * made them, so a change of what can be selected doesn't replay them over other points.
    */
@@ -925,10 +1017,13 @@ export class Viewport {
       }
     }
     for (const [index, polygon] of this.lassoPolygons.entries()) {
-      const { raster, matrix, width, height } = polygon
-      const inside = (i: number) => {
-        if (!allowed(i)) return false
-        return project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
+      let inside: (i: number) => boolean
+      if ('mask' in polygon) {
+        const { mask } = polygon
+        inside = i => mask[i] === 1 && allowed(i)
+      } else {
+        const { raster, matrix, width, height } = polygon
+        inside = i => allowed(i) && project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
       }
       // Without starting points, the first polygon always starts the selection over.
       count = combineSelection(selected, index === 0 && !base ? 'replace' : polygon.op, inside)
@@ -990,7 +1085,7 @@ export class Viewport {
       const camera = this.syncViewCamera()
       if (this.effects) this.effects.render(this.renderer, this.scene, camera)
       else this.renderer.render(this.scene, camera)
-      if (this.pivotMarker.visible) {
+      if (this.pivotMarker.visible || this.clickMarkers.visible || this.outlines.visible) {
         // Without shading the marker still hides behind nearer points, through the canvas depth.
         this.renderer.autoClear = false
         this.renderer.render(this.overlayScene, camera)
@@ -1081,28 +1176,7 @@ export class Viewport {
       return this.readPickRegion(x, y, columns, rows, camera, pickSize)
     })
     if (!bytes || !cloud) return
-
-    // Each point once, at its pixel nearest the centre.
-    const pixels = new DataView(bytes.buffer)
-    const candidates = new Map<number, PivotCandidate>()
-    for (let row = 0; row < rows; row++) {
-      for (let column = 0; column < columns; column++) {
-        const code = pixels.getUint32((row * columns + column) * 4, true)
-        if (code === 0) continue
-        const distance = Math.hypot(x + column - centerX, y + row - centerY)
-        if (distance >= tolerance) continue
-        const known = candidates.get(code - 1)
-        if (known) known.distance = Math.min(known.distance, distance)
-        else candidates.set(code - 1, { point: code - 1, distance, depth: 0 })
-      }
-    }
-    const xyz = cloud.getAttribute('position').array
-    const view = camera.matrixWorldInverse.elements
-    for (const candidate of candidates.values()) {
-      const i = candidate.point * 3
-      candidate.depth = -(view[2] * xyz[i] + view[6] * xyz[i + 1] + view[10] * xyz[i + 2] + view[14])
-    }
-    return choosePivot(candidates.values(), DEPTH_PENALTY * pixelRatio)
+    return choosePivot(pickCandidates(bytes, { x, y, columns, rows }, centerX, centerY, tolerance, camera, cloud), DEPTH_PENALTY * pixelRatio)
   }
 
   private setOrbitPivot(point: number) {
@@ -1167,9 +1241,68 @@ export class Viewport {
       return code === 0 ? undefined : code - 1
     })
   }
+
+  /**
+   * The point a click within `radius` CSS pixels is meant for: the nearest drawn there, where points
+   * farther back count as a little farther away, so a click doesn't slip through a gap to the background.
+   */
+  pickNear(x: number, y: number, radius = 8): Promise<number | undefined> {
+    const currentCloud = this.geometry
+    return this.queuePick(async () => {
+      if (!currentCloud || currentCloud !== this.geometry) return
+      const rect = this.renderer.domElement.getBoundingClientRect()
+      const width = this.drawingSize.x
+      const height = this.drawingSize.y
+      const pixelRatio = this.renderer.getPixelRatio()
+      const centerX = (x - rect.left) * width / rect.width - 0.5
+      const centerY = height - (y - rect.top) * height / rect.height - 0.5
+      const tolerance = radius * pixelRatio
+      const left = Math.max(0, Math.ceil(centerX - tolerance))
+      const bottom = Math.max(0, Math.ceil(centerY - tolerance))
+      const columns = Math.min(width, Math.floor(centerX + tolerance) + 1) - left
+      const rows = Math.min(height, Math.floor(centerY + tolerance) + 1) - bottom
+      if (columns <= 0 || rows <= 0) return
+      const camera = this.syncViewCamera().clone()
+      const bytes = await this.readPickRegion(left, bottom, columns, rows, camera)
+      if (currentCloud !== this.geometry) return
+      const region = { x: left, y: bottom, columns, rows }
+      return choosePivot(pickCandidates(bytes, region, centerX, centerY, tolerance, camera, currentCloud), tolerance)
+    })
+  }
 }
 
 const screenPoint = new Float64Array(2)
+
+/**
+ * The points drawn in a region read from the picking target (x, y from the bottom left), each
+ * once at its pixel nearest the centre, if within `tolerance`, with its depth from the camera.
+ */
+function pickCandidates(
+  bytes: ArrayBufferView, region: { x: number; y: number; columns: number; rows: number },
+  centerX: number, centerY: number, tolerance: number, camera: PerspectiveCamera, cloud: BufferGeometry,
+) {
+  const { x, y, columns, rows } = region
+  const pixels = new DataView(bytes.buffer, bytes.byteOffset, bytes.byteLength)
+  const candidates = new Map<number, PivotCandidate>()
+  for (let row = 0; row < rows; row++) {
+    for (let column = 0; column < columns; column++) {
+      const code = pixels.getUint32((row * columns + column) * 4, true)
+      if (code === 0) continue
+      const distance = Math.hypot(x + column - centerX, y + row - centerY)
+      if (distance >= tolerance) continue
+      const known = candidates.get(code - 1)
+      if (known) known.distance = Math.min(known.distance, distance)
+      else candidates.set(code - 1, { point: code - 1, distance, depth: 0 })
+    }
+  }
+  const xyz = cloud.getAttribute('position').array
+  const view = camera.matrixWorldInverse.elements
+  for (const candidate of candidates.values()) {
+    const i = candidate.point * 3
+    candidate.depth = -(view[2] * xyz[i] + view[6] * xyz[i + 1] + view[10] * xyz[i + 2] + view[14])
+  }
+  return candidates.values()
+}
 
 /**
  * Projects point `i` to screen pixels (x right, y down) with a view-projection
