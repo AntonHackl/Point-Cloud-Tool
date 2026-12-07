@@ -10,7 +10,11 @@ export type PlotDetails = { id: string, name: string, fingerprint: string, point
 /**
  * The `seq` of the last applied edit. The next edit uses `editSeq + 1`.
  */
-editSeq: number, history: HistoryInfo, 
+editSeq: number, 
+/**
+ * The history of each field that has commits or an open transaction.
+ */
+history: Array<HistoryInfo>, 
 /**
  * True when an import found an existing workspace for the same file.
  */

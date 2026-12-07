@@ -21,8 +21,8 @@ function setup(groups: number[], names: string[], fetched?: Uint32Array) {
     labels: id => id === 0 ? field : undefined,
     loadField: async () => {},
     changed: () => {},
-  })
-  editing.reset({ head: 0, commits: [], transaction: null })
+  }, 0)
+  editing.reset({ field: 0, head: 0, commits: [], transaction: null })
   const edit = (selection: Uint32Array, group: number, message: string, scope?: Uint32Array) => {
     const change = new Edit()
     change.assign(0, field, selection, group)
@@ -55,7 +55,7 @@ describe('Editing', () => {
     expect(editing.transaction?.cursor).toBe(0)
     // At the start of the transaction, back does nothing.
     expect(await editing.back()).toBeUndefined()
-    expect(sent.slice(2)).toEqual([{ kind: 'back', step: 2 }, { kind: 'back', step: 1 }])
+    expect(sent.slice(2)).toEqual([{ field: 0, kind: 'back', step: 2 }, { field: 0, kind: 'back', step: 1 }])
 
     await editing.forward()
     await editing.forward()
@@ -63,13 +63,13 @@ describe('Editing', () => {
     expect(groups()).toEqual([1, 2, 2, 2])
     const result = await editing.commit('')
     expect(result?.commit).toMatchObject({ message: '2 class changes · 1 point', points: 1 })
-    expect(sent.at(-1)).toEqual({ kind: 'commit', message: '2 class changes · 1 point' })
+    expect(sent.at(-1)).toEqual({ field: 0, kind: 'commit', message: '2 class changes · 1 point' })
     expect(editing.transaction).toBeUndefined()
     expect(editing.history.head).toBe(1)
 
     await editing.undo('undo')
     expect(groups()).toEqual([1, 1, 2, 2])
-    expect(sent.at(-1)).toEqual({ kind: 'undo', commit: result!.commit!.id })
+    expect(sent.at(-1)).toEqual({ field: 0, kind: 'undo', commit: result!.commit!.id })
     await editing.undo('redo')
     expect(groups()).toEqual([1, 2, 2, 2])
   })
@@ -105,6 +105,18 @@ describe('Editing', () => {
     expect((await editing.back())?.view).toEqual({ selection: points() })
   })
 
+  it('lists the points the open transaction changes, without ones changed back', async () => {
+    const { editing, edit } = setup([1, 1, 1, 2], ['a', 'b'])
+    expect(await editing.changedPoints()).toBeUndefined()
+    edit(points(0, 1, 2), 2, 'to b')
+    edit(points(1), 1, 'back to a')
+    expect([...await editing.changedPoints() ?? []]).toEqual([0, 2])
+    await editing.back()
+    expect([...await editing.changedPoints() ?? []]).toEqual([0, 1, 2])
+    const step = editing.transaction!.steps[0] as { id: number }
+    expect([...await editing.pointsChangedBy(step)]).toEqual([0, 1, 2])
+  })
+
   it('discards every applied step', async () => {
     const { sent, editing, edit, groups } = setup([1, 1, 2], ['a', 'b'])
     edit(points(0), 2, 'first')
@@ -115,7 +127,7 @@ describe('Editing', () => {
     const moved = await editing.discard()
     expect(groups()).toEqual([1, 1, 2])
     expect(moved?.view).toEqual({ selection: points() })
-    expect(sent.at(-1)).toEqual({ kind: 'discard' })
+    expect(sent.at(-1)).toEqual({ field: 0, kind: 'discard' })
     expect(editing.transaction).toBeUndefined()
   })
 
@@ -123,6 +135,7 @@ describe('Editing', () => {
     // One change: field 0, group after 2, one point (0), which was in group 1.
     const { sent, editing, groups } = setup([2, 1], ['a', 'b'], points(1, 0, 2, 1, 0, 1))
     editing.reset({
+      field: 0,
       head: 0,
       commits: [],
       transaction: { cursor: 1, steps: [{ id: 7, message: 'earlier', time: 1, fields: [0], points: 1 }] },
@@ -130,12 +143,12 @@ describe('Editing', () => {
     expect(editing.backTarget?.message).toBe('earlier')
     await editing.back()
     expect(groups()).toEqual([1, 1])
-    expect(sent).toEqual([{ kind: 'back', step: 7 }])
+    expect(sent).toEqual([{ field: 0, kind: 'back', step: 7 }])
   })
 
   it('refuses a change to a group the viewer does not know', async () => {
     const { editing } = setup([1], ['a'], points(1, 0, 9, 1, 0, 1))
-    editing.reset({ head: 1, commits: [{ id: 3, message: 'odd', time: null, fields: [0], points: 1 }], transaction: null })
+    editing.reset({ field: 0, head: 1, commits: [{ id: 3, message: 'odd', time: null, fields: [0], points: 1 }], transaction: null })
     await expect(editing.undo('undo')).rejects.toBeInstanceOf(OutOfSync)
   })
 })

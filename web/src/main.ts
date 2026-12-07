@@ -5,8 +5,9 @@ import { Autosaver } from './autosave'
 import { openClassEditor } from './class-editor'
 import { hexColor, resolveClasses, type ClassDefinition, type ResolvedClass } from './class-schema'
 import { Commands, formatChord } from './commands'
+import { askConfirm } from './confirm'
 import {
-  clampEdlStrength, clampPointSize, clampSsaoRadius, clampSsaoStrength, createDisplaySettings, stepPointSize, type DisplaySettings,
+  clampContextStrength, clampEdlStrength, clampPointSize, clampSsaoRadius, clampSsaoStrength, createDisplaySettings, stepPointSize, type DisplaySettings,
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import { EditQueue } from './edit-sync'
@@ -98,18 +99,31 @@ const toasts = new Toasts(element('toasts'))
 const autosaver = new Autosaver(() => saveSession())
 /** Sends every edit to the server as it happens. */
 const editQueue = new EditQueue(message => editRejected(message))
-/**
- * The plot's commits and the open transaction: edits become steps that back and
- * forward move over, and a commit turns them into one entry of the history.
- */
-const editing = new Editing({
-  push: edit => editQueue.push(edit),
-  flush: () => editQueue.flush(),
-  fetchCommit: id => buffer(cloudUrl(cloud!) + '/commits/' + id),
-  labels: field => fieldLabels.get(field),
-  loadField: async field => { await loadField(cloud!, field) },
-  changed: () => renderUi(),
-})
+/** A field's commits and open transaction: edits become steps that back and forward move over, and a commit turns them into one entry of its history. */
+function createEditing(field: number) {
+  return new Editing({
+    push: edit => editQueue.push(edit),
+    flush: () => editQueue.flush(),
+    fetchCommit: id => buffer(cloudUrl(cloud!) + '/commits/' + id),
+    labels: field => fieldLabels.get(field),
+    loadField: async field => { await loadField(cloud!, field) },
+    changed: () => renderUi(),
+  }, field)
+}
+/** The history of each field of the plot. Each keeps its own open edit while another field is edited. */
+const editings = new Map<number, Editing>()
+/** Stands in while no field is edited. It never sends anything: without a field there are no edits. */
+const noField = createEditing(-1)
+/** The history of the field being edited. */
+let editing = noField
+/** The commit message typed for each field's open edit, kept while another field is edited. */
+const commitDrafts = new WeakMap<Editing, string>()
+
+function editingFor(field: number) {
+  let found = editings.get(field)
+  if (!found) editings.set(field, found = createEditing(field))
+  return found
+}
 
 type SelectionState = {
   /** The Lasso tool is on. */
@@ -153,6 +167,15 @@ let quickMove = false
 let scope: { points: Uint32Array; mask: Uint8Array } | undefined
 /** The lasso and the brush add context points to the scope. */
 let extending = false
+/** The context is hidden: by the Hide button, or while G is held. */
+let contextHidden = false
+let contextHeld = false
+/** Highlight the points the open edit changes. */
+let showingChanges = false
+/** The commit or step of the history drawer under the pointer, whose points are highlighted. */
+let hoveredChange: { id: number; changes?: FieldChange[] } | undefined
+let marksRequest = 0
+let marksShown = ''
 /** The selection when the current brush stroke began. */
 let strokeStart: Uint32Array | undefined
 /** What the history drawer last showed, so it redraws only after a change. */
@@ -287,6 +310,29 @@ try {
     viewportContainer.focus({ preventScroll: true })
   })
   element('extend-scope').addEventListener('click', toggleExtend)
+  element('hide-context').addEventListener('click', () => {
+    contextHidden = !contextHidden
+    applyContext()
+  })
+  element('context-opacity').addEventListener('input', event => {
+    contextHidden = false
+    display.set({ contextStrength: clampContextStrength(Number((event.target as HTMLInputElement).value)) })
+  })
+  window.addEventListener('keyup', event => {
+    if (event.key.toLowerCase() === 'g' && contextHeld) holdContext(false)
+  })
+  window.addEventListener('blur', () => { if (contextHeld) holdContext(false) })
+  element('show-changes').addEventListener('click', toggleShowChanges)
+  historyList.addEventListener('pointerover', event => {
+    const item = historyItemAt(event.target as HTMLElement)
+    if (item === hoveredChange) return
+    hoveredChange = item
+    refreshMarks()
+  })
+  historyList.addEventListener('pointerleave', () => {
+    hoveredChange = undefined
+    refreshMarks()
+  })
   element('end-scope').addEventListener('click', endIsolation)
   historyButton.addEventListener('click', () => toggleHistory())
   element('history-close').addEventListener('click', () => toggleHistory(false))
@@ -349,9 +395,12 @@ try {
   new ResizeObserver(placeOverlays).observe(viewportContainer)
   autosaver.state.subscribe(showSaveState)
   editQueue.state.subscribe(showSaveState)
+  // In development, Vite reloads the page when a file changes; that must not ask first.
+  let devReload = false
+  import.meta.hot?.on('vite:beforeFullReload', () => { devReload = true })
   window.addEventListener('beforeunload', event => {
     // Label changes are on the server once sent; the isolation lives only in this page.
-    if (!autosaver.unsaved && !editQueue.unsaved && !scope) return
+    if (devReload || (!autosaver.unsaved && !editQueue.unsaved && !scope)) return
     event.preventDefault()
     event.returnValue = ''
   })
@@ -446,6 +495,62 @@ function showDisplay(settings: DisplaySettings) {
   ssaoButton.setAttribute('aria-pressed', String(ssao))
   showSlider(ssaoStrengthSlider, ssaoStrengthValue, settings.ssaoStrength, settings.ssaoStrength.toFixed(1))
   showSlider(ssaoRadiusSlider, ssaoRadiusValue, settings.ssaoRadius, settings.ssaoRadius.toFixed(1) + ' m')
+  applyContext()
+}
+
+/** Draws the context faded as set, or not at all while it is hidden. */
+function applyContext() {
+  const { contextStrength } = display.get()
+  viewport.setContextStrength(contextHidden || contextHeld ? 0 : contextStrength)
+  const slider = element<HTMLInputElement>('context-opacity')
+  if (Number(slider.value) !== contextStrength) slider.value = String(contextStrength)
+  element('hide-context').setAttribute('aria-pressed', String(contextHidden || contextHeld))
+}
+
+/** G: hides the context while the key is held. */
+function holdContext(held: boolean) {
+  contextHeld = held
+  applyContext()
+}
+
+/** D: highlights the points the open edit changes, or stops. */
+function toggleShowChanges() {
+  showingChanges = !showingChanges
+  renderUi()
+}
+
+/** The commit or edit step of a row in the history drawer. */
+function historyItemAt(target: HTMLElement) {
+  const button = target.closest('li')?.querySelector<HTMLButtonElement>('button[data-position]')
+  const position = Number(button?.dataset.position)
+  if (!button || !position) return undefined
+  if (button.dataset.list === 'commit') return editing.history.commits[position - 1]
+  const step = editing.transaction?.steps[position - 1]
+  return step?.kind === 'edit' ? step : undefined
+}
+
+/**
+ * Highlights the points of the commit or step under the pointer in the history
+ * drawer, or else those the open edit changes while Show is on.
+ */
+function refreshMarks() {
+  const key = [cloud?.id, opening, editing.revision, showingChanges, hoveredChange?.id].join(':')
+  if (key === marksShown) return
+  marksShown = key
+  const request = ++marksRequest
+  const target = hoveredChange
+  void (async () => {
+    let points: Uint32Array | undefined
+    try {
+      if (!cloud || opening) points = undefined
+      else if (target) points = await editing.pointsChangedBy(target)
+      else if (showingChanges && editing.transaction) points = await editing.changedPoints()
+    } catch {
+      points = undefined
+    }
+    if (request !== marksRequest) return
+    viewport.setMarked(points?.length ? points : undefined)
+  })()
 }
 
 function showSlider(slider: HTMLInputElement, output: HTMLOutputElement, value: number, text: string) {
@@ -517,6 +622,7 @@ function renderUi() {
   redoButton.title = (redoTarget ? (inside ? 'Forward: ' : 'Redo: ') + redoTarget.message : inside ? 'Forward' : 'Redo') + keys('redo')
   renderTransaction()
   renderScope()
+  refreshMarks()
   renderHistory()
   exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = busy || !!downloading || !cloud
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
@@ -598,7 +704,7 @@ function renderHint() {
   } else {
     title = 'View'
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'hold to hide the rest'] as [string, string]] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
   if (extending && !moveSelection) {
@@ -1380,6 +1486,10 @@ function setScope(points: Uint32Array | undefined) {
     scope = { points, mask }
   } else {
     scope = undefined
+    if (contextHidden) {
+      contextHidden = false
+      applyContext()
+    }
     if (extending) {
       extending = false
       showLassoCount(viewport.setContextSelectable(false))
@@ -1433,6 +1543,11 @@ function endIsolation() {
 function toggleExtend() {
   if (!scope && !extending) return
   extending = !extending
+  if (extending && contextHidden) {
+    // Faded points must be seen to be picked up.
+    contextHidden = false
+    applyContext()
+  }
   showLassoCount(viewport.setContextSelectable(extending))
   if (extending && !lassoTool() && !brushTool()) setTool('lasso')
   renderUi()
@@ -1487,7 +1602,8 @@ async function discardTransaction() {
   const dataset = cloud
   const open = editing.transaction
   if (!dataset || opening || !open || pending()) return
-  if (editing.changesLabels && !confirm('Discard the open edit? Its changes to the labels are taken back.')) return
+  if (editing.changesLabels && !await askConfirm('Discard the open edit? Its changes to the labels are taken back.', 'Discard', true)) return
+  if (cloud !== dataset || editing.transaction !== open || pending()) return
   try {
     const moved = await editing.discard()
     if (!moved || cloud !== dataset) return
@@ -1507,13 +1623,45 @@ function editingFailed(dataset: Cloud, error: unknown, action: string) {
 }
 
 /**
- * Before a download: the open transaction's changes are in the file either way, so
- * offer to commit them first. Returns false to stop.
+ * Switches to a field's history. Its open edit comes back with the selection and
+ * the scope it had; without one, the selection and the scope are cleared.
+ */
+function useEditing(next: Editing) {
+  if (next === editing) return
+  commitDrafts.set(editing, commitMessage.value)
+  editing = next
+  commitMessage.value = commitDrafts.get(next) ?? ''
+  hoveredChange = undefined
+  const view = next.view
+  setScope(view?.scope)
+  showLassoCount(view?.selection.length ? viewport.setSelection(view.selection) : viewport.clearLasso())
+  renderUi()
+}
+
+/**
+ * Before a download: open edits' changes are in the file either way, so offer to
+ * commit them first. Returns false to stop.
  */
 async function settleTransaction(what: string) {
-  if (!editing.transaction || !editing.changesLabels) return true
-  if (!confirm('The open edit is not committed yet. Commit it before ' + what + '?')) return false
-  return commitTransaction()
+  const open = [...editings.values()].filter(other => other.transaction && other.changesLabels)
+  if (!open.length) return true
+  const text = open.length === 1 ? 'The open edit is' : open.length + ' fields have open edits that are'
+  if (!await askConfirm(text + ' not committed yet. Commit before ' + what + '?', 'Commit')) return false
+  for (const other of open) {
+    if (other === editing) {
+      if (!await commitTransaction()) return false
+    } else {
+      try {
+        if (!await other.commit(commitDrafts.get(other))) return false
+        commitDrafts.delete(other)
+      } catch (error) {
+        editingFailed(cloud!, error, 'commit')
+        return false
+      }
+    }
+  }
+  renderUi()
+  return true
 }
 
 function assignClass(group: number, quick = false) {
@@ -1658,8 +1806,10 @@ async function downloadCloud(kind: 'project' | 'laz') {
 
 async function discardEdits() {
   const dataset = cloud
-  if (!dataset || opening || !confirm('Discard all edits to ' + dataset.name
-    + '? The points go back to their labels in the original file. Review progress and class lists stay.')) return
+  if (!dataset || opening) return
+  const sure = await askConfirm('Discard all edits to ' + dataset.name
+    + '? The points go back to their labels in the original file. Review progress and class lists stay.', 'Discard all edits', true)
+  if (!sure || cloud !== dataset) return
   try {
     await editQueue.flush()
     await request(cloudUrl(dataset) + '/edits', { method: 'DELETE' })
@@ -1931,7 +2081,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     await editQueue.flush()
     await autosaver.flush()
     if (cloud && (editQueue.unsaved || autosaver.unsaved)
-      && !confirm('The latest changes to ' + cloud.name + ' are not saved yet. Open the other plot anyway?')) {
+      && !await askConfirm('The latest changes to ' + cloud.name + ' are not saved yet. Open the other plot anyway?', 'Open anyway', true)) {
       status()
       plotPicker.value = cloud.id
       return
@@ -1968,7 +2118,10 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     activeField = undefined
     activeEdits = undefined
     fieldLabels.clear()
-    editing.reset(dataset.history)
+    editings.clear()
+    for (const info of dataset.history) editingFor(info.field).reset(info)
+    noField.reset()
+    editing = noField
     commitMessage.value = ''
     reviewByField.clear()
     classLists.clear()
@@ -2078,6 +2231,7 @@ async function updateInstanceField(keepStatus = false) {
   pickRequest++
   activeField = undefined
   activeEdits = undefined
+  useEditing(noField)
   pair = undefined
   instanceBoxes = undefined
   focusMode = 'normal'
@@ -2112,6 +2266,7 @@ async function updateInstanceField(keepStatus = false) {
     activeField = Number(field)
     activeEdits = edits
     viewport.setGroups(edits.groups)
+    useEditing(editingFor(activeField))
     if (semantic) {
       classCatalog = table.labels.sort((a, b) => a.label.localeCompare(b.label, undefined, { numeric: true }))
       resolveActiveClasses()
@@ -2260,6 +2415,7 @@ function renderTransaction() {
   const parts = [open.cursor === steps ? steps + (steps === 1 ? ' step' : ' steps') : open.cursor + ' of ' + steps + ' steps']
   if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : 'no label changes')
   element('transaction-summary').textContent = parts.join(' · ')
+  element('show-changes').setAttribute('aria-pressed', String(showingChanges))
   commitMessage.placeholder = editing.changesLabels ? editing.autoMessage() : 'Commit message'
   const busy = pending()
   element<HTMLButtonElement>('commit').disabled = busy
@@ -2277,6 +2433,7 @@ function readHistoryOpen() {
 /** Opens or closes the history drawer, and remembers it in this browser. */
 function toggleHistory(show = historyDrawer.hidden) {
   historyDrawer.hidden = !show
+  viewportContainer.classList.toggle('history-open', show)
   historyButton.setAttribute('aria-pressed', String(show))
   historyShown = ''
   try {
@@ -2297,9 +2454,11 @@ function renderHistory() {
   if (historyDrawer.hidden) return
   const open = editing.transaction
   const busy = pending() || opening || !cloud
-  const key = [cloud?.id, editing.revision, busy].join(':')
+  const key = [cloud?.id, editing.field, editing.revision, busy].join(':')
   if (key === historyShown) return
   historyShown = key
+  const name = cloud?.fields.find(field => field.id === editing.field)?.name
+  historyDrawer.querySelector('h2')!.textContent = name ? 'History · ' + name : 'History'
   const rows: HTMLElement[] = []
   const heading = (text: string) => Object.assign(document.createElement('li'), { className: 'history-heading', textContent: text })
   const row = (list: 'step' | 'commit', position: number, current: number, message: string, detail: string, disabled: boolean) => {
@@ -2458,6 +2617,8 @@ function registerCommands() {
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || !!activeGroup) && !drafting() && !pending(), run: toggleIsolation },
+    { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
+    { id: 'hide-context', keys: ['g'], label: 'Hide the rest of the cloud while held', enabled: () => !!scope && !contextHeld, run: () => holdContext(true) },
     { id: 'extend', keys: ['e'], label: 'Extend the isolated scope on / off', enabled: () => (!!scope || extending) && !drafting(), run: toggleExtend },
     { id: 'hide-others', keys: [], label: 'Hide everything except the selection', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
     { id: 'frame', keys: ['f'], label: 'Frame the selection or instance', enabled: () => !!cloud && !opening && !drafting(), run: frameView },

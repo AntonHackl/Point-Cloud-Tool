@@ -2,10 +2,11 @@
 //! the server applies it to its copy of the labels and appends it to the plot's
 //! edit log. Replaying the log from the original file restores the state.
 //!
-//! Edits form one history per plot, across all fields. A commit is a set of
-//! changes made together; undo and redo move over whole commits. Each commit
-//! keeps which points it changed and their labels before and after, so undoing
-//! and redoing doesn't depend on the tool that made it.
+//! Each field has its own history: its commits, and its open transaction. A commit
+//! is a set of changes of one field made together; undo and redo move over whole
+//! commits. Each commit keeps which points it changed and their labels before and
+//! after, so undoing and redoing doesn't depend on the tool that made it. All
+//! fields share one edit log.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -28,6 +29,12 @@ pub struct EditOperation {
     #[ts(type = "number")]
     pub seq: u64,
     pub kind: EditKind,
+    /// The field whose history the edit belongs to. Edits with changes may leave it
+    /// out, since their changes name it. Logs from before histories were kept per
+    /// field leave it out too.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub field: Option<usize>,
     /// For a commit or a step: what it does, as the history shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
@@ -387,11 +394,13 @@ pub struct CommitInfo {
     pub points: u32,
 }
 
-/// The plot's commits, oldest first. The first `head` are applied; the rest can be redone.
+/// The commits of one field, oldest first. The first `head` are applied; the rest can be redone.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HistoryInfo {
+    #[ts(type = "number")]
+    pub field: usize,
     #[ts(type = "number")]
     pub head: usize,
     pub commits: Vec<CommitInfo>,
@@ -418,15 +427,34 @@ struct Transaction {
     cursor: usize,
 }
 
-/// The edit state of a plot: the last applied `seq`, the edited fields, and the history.
+/// The commits and the open transaction of one field.
 #[derive(Default)]
-pub struct EditState {
-    pub seq: u64,
-    pub fields: HashMap<usize, FieldState>,
+struct History {
     commits: Vec<Commit>,
     /// How many commits are applied.
     head: usize,
     transaction: Option<Transaction>,
+}
+
+/// The edit state of a plot: the last applied `seq`, the edited fields, and their histories.
+#[derive(Default)]
+pub struct EditState {
+    pub seq: u64,
+    pub fields: HashMap<usize, FieldState>,
+    histories: BTreeMap<usize, History>,
+}
+
+impl History {
+    /// Adds a commit after the applied ones. A commit that changes nothing adds no
+    /// history, as in the viewer.
+    fn add_commit(&mut self, commit: Commit) {
+        if commit.changes.is_empty() {
+            return;
+        }
+        self.commits.truncate(self.head);
+        self.commits.push(commit);
+        self.head = self.commits.len();
+    }
 }
 
 impl Commit {
@@ -484,7 +512,9 @@ impl EditState {
             }
             Ok(())
         };
-        let open = self.transaction.is_some();
+        let field = self.field_of(op)?;
+        let history = self.histories.get(&field);
+        let open = history.is_some_and(|history| history.transaction.is_some());
         match op.kind {
             EditKind::Commit if open => {
                 names(false, false)?;
@@ -502,9 +532,8 @@ impl EditState {
                 if op.changes.is_some() || !points.is_empty() {
                     return Err("Moving through a transaction takes no changes.".into());
                 }
-                let transaction = self
-                    .transaction
-                    .as_ref()
+                let transaction = history
+                    .and_then(|history| history.transaction.as_ref())
                     .ok_or("There is no open transaction.")?;
                 let target = match op.kind {
                     EditKind::Back => transaction
@@ -534,11 +563,13 @@ impl EditState {
                     return Err("Undo and redo take no changes or points.".into());
                 }
                 let undo = op.kind == EditKind::Undo;
-                let target = if undo {
-                    self.head.checked_sub(1).map(|index| &self.commits[index])
-                } else {
-                    self.commits.get(self.head)
-                };
+                let target = history.and_then(|history| {
+                    if undo {
+                        history.head.checked_sub(1).map(|index| &history.commits[index])
+                    } else {
+                        history.commits.get(history.head)
+                    }
+                });
                 let target = target.ok_or(if undo {
                     "There is nothing to undo."
                 } else {
@@ -556,6 +587,33 @@ impl EditState {
                 Ok(())
             }
         }
+    }
+
+    /// The field an operation is for: the one its changes name, or `field`. Logs from
+    /// before histories were kept per field don't name it; it is then the field of the
+    /// commit or step the operation names, or of the only open transaction.
+    fn field_of(&self, op: &EditOperation) -> Result<usize, EditError> {
+        if let Some(changes) = &op.changes {
+            let field = changes.first().ok_or("An edit needs changes.")?.field;
+            if changes.iter().any(|change| change.field != field) || op.field.is_some_and(|named| named != field) {
+                return Err("An edit changes one field.".into());
+            }
+            return Ok(field);
+        }
+        if let Some(field) = op.field {
+            return Ok(field);
+        }
+        let found = self.histories.iter().find(|(_, history)| {
+            let steps = history.transaction.iter().flat_map(|transaction| &transaction.steps);
+            match (op.commit, op.step) {
+                (Some(id), _) => history.commits.iter().any(|commit| commit.id == id),
+                (_, Some(id)) => steps.clone().any(|step| step.id == id),
+                _ => history.transaction.is_some(),
+            }
+        });
+        found
+            .map(|(field, _)| *field)
+            .ok_or_else(|| "The edit doesn't name its field.".into())
     }
 
     /// Checks the assignments of a commit or a step against their points.
@@ -594,25 +652,32 @@ impl EditState {
         points: &[u32],
     ) -> Result<(), EditError> {
         self.validate(cloud, op, points)?;
+        let field = self.field_of(op)?;
         let made = |changes| Commit {
             id: op.seq,
             message: op.message.clone().unwrap_or_default(),
             time: op.time,
             changes,
         };
+        let open = self
+            .histories
+            .get(&field)
+            .is_some_and(|history| history.transaction.is_some());
         match op.kind {
-            EditKind::Commit if self.transaction.is_some() => {
-                let changes = self.squash();
-                self.transaction = None;
-                self.add_commit(made(changes));
+            EditKind::Commit if open => {
+                let changes = self.squash(field);
+                let history = self.histories.get_mut(&field).expect("open");
+                history.transaction = None;
+                history.add_commit(made(changes));
             }
             EditKind::Commit => {
                 let changes = self.assign(op, points)?;
-                self.add_commit(made(changes));
+                self.histories.entry(field).or_default().add_commit(made(changes));
             }
             EditKind::Step => {
                 let changes = self.assign(op, points)?;
-                let transaction = self.transaction.get_or_insert_with(Transaction::default);
+                let history = self.histories.entry(field).or_default();
+                let transaction = history.transaction.get_or_insert_with(Transaction::default);
                 // A step that changes nothing adds no step, as in the viewer.
                 if !changes.is_empty() {
                     transaction.steps.truncate(transaction.cursor);
@@ -621,7 +686,8 @@ impl EditState {
                 }
             }
             EditKind::Back => {
-                let transaction = self.transaction.as_mut().expect("validated");
+                let history = self.histories.get_mut(&field).expect("validated");
+                let transaction = history.transaction.as_mut().expect("validated");
                 transaction.cursor -= 1;
                 Self::restore(
                     &mut self.fields,
@@ -630,7 +696,8 @@ impl EditState {
                 );
             }
             EditKind::Forward => {
-                let transaction = self.transaction.as_mut().expect("validated");
+                let history = self.histories.get_mut(&field).expect("validated");
+                let transaction = history.transaction.as_mut().expect("validated");
                 Self::restore(
                     &mut self.fields,
                     &transaction.steps[transaction.cursor],
@@ -639,18 +706,21 @@ impl EditState {
                 transaction.cursor += 1;
             }
             EditKind::Discard => {
-                let transaction = self.transaction.take().expect("validated");
+                let history = self.histories.get_mut(&field).expect("validated");
+                let transaction = history.transaction.take().expect("validated");
                 for step in transaction.steps[..transaction.cursor].iter().rev() {
                     Self::restore(&mut self.fields, step, true);
                 }
             }
             EditKind::Undo => {
-                self.head -= 1;
-                Self::restore(&mut self.fields, &self.commits[self.head], true);
+                let history = self.histories.get_mut(&field).expect("validated");
+                history.head -= 1;
+                Self::restore(&mut self.fields, &history.commits[history.head], true);
             }
             EditKind::Redo => {
-                Self::restore(&mut self.fields, &self.commits[self.head], false);
-                self.head += 1;
+                let history = self.histories.get_mut(&field).expect("validated");
+                Self::restore(&mut self.fields, &history.commits[history.head], false);
+                history.head += 1;
             }
         }
         self.seq = op.seq;
@@ -677,17 +747,6 @@ impl EditState {
         Ok(changes)
     }
 
-    /// Adds a commit after the applied ones. A commit that changes nothing adds no
-    /// history, as in the viewer.
-    fn add_commit(&mut self, commit: Commit) {
-        if commit.changes.is_empty() {
-            return;
-        }
-        self.commits.truncate(self.head);
-        self.commits.push(commit);
-        self.head = self.commits.len();
-    }
-
     /// Puts the points of a commit or step back to their groups before it, or again after it.
     fn restore(fields: &mut HashMap<usize, FieldState>, commit: &Commit, before: bool) {
         let changes: Box<dyn Iterator<Item = &FieldChange>> = if before {
@@ -706,8 +765,12 @@ impl EditState {
     /// The net change of the open transaction's applied steps: the points whose groups
     /// differ from before the transaction, one change per field and group after. A point
     /// changed and then changed back drops out.
-    fn squash(&self) -> Vec<FieldChange> {
-        let Some(transaction) = &self.transaction else {
+    fn squash(&self, field: usize) -> Vec<FieldChange> {
+        let Some(transaction) = self
+            .histories
+            .get(&field)
+            .and_then(|history| history.transaction.as_ref())
+        else {
             return Vec::new();
         };
         let mut first: Vec<(usize, BTreeMap<u32, u32>)> = Vec::new();
@@ -756,32 +819,30 @@ impl EditState {
         Ok(self.fields.get_mut(&field).unwrap())
     }
 
-    pub fn history(&self) -> HistoryInfo {
-        HistoryInfo {
-            head: self.head,
-            commits: self.commits.iter().map(Commit::info).collect(),
-            transaction: self
-                .transaction
-                .as_ref()
-                .map(|transaction| TransactionInfo {
+    /// The history of each field that has commits or an open transaction.
+    pub fn history(&self) -> Vec<HistoryInfo> {
+        self.histories
+            .iter()
+            .filter(|(_, history)| !history.commits.is_empty() || history.transaction.is_some())
+            .map(|(field, history)| HistoryInfo {
+                field: *field,
+                head: history.head,
+                commits: history.commits.iter().map(Commit::info).collect(),
+                transaction: history.transaction.as_ref().map(|transaction| TransactionInfo {
                     cursor: transaction.cursor,
                     steps: transaction.steps.iter().map(Commit::info).collect(),
                 }),
-        }
+            })
+            .collect()
     }
 
     /// The changes of a commit or a step of the open transaction, in the binary
     /// format of `GET …/commits/{id}`.
     pub fn commit_bytes(&self, id: u64) -> Option<Vec<u8>> {
-        let steps = self
-            .transaction
-            .iter()
-            .flat_map(|transaction| &transaction.steps);
-        let commit = self
-            .commits
-            .iter()
-            .chain(steps)
-            .find(|commit| commit.id == id)?;
+        let commit = self.histories.values().find_map(|history| {
+            let steps = history.transaction.iter().flat_map(|transaction| &transaction.steps);
+            history.commits.iter().chain(steps).find(|commit| commit.id == id)
+        })?;
         let size: usize = commit
             .changes
             .iter()

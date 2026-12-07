@@ -122,6 +122,7 @@ pub fn migrate(
                 to,
                 count: count as u32,
             }]),
+            field: None,
             commit: None,
             step: None,
             time: None,

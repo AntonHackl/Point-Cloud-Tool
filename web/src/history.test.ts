@@ -13,7 +13,7 @@ const commit = (id: number) => ({ id, message: 'commit ' + id, time: null, field
 describe('History', () => {
   it('moves over whole commits and drops what could be redone after a new commit', () => {
     const history = new History()
-    history.reset({ head: 1, commits: [commit(1), commit(2)], transaction: null })
+    history.reset({ field: 0, head: 1, commits: [commit(1), commit(2)], transaction: null })
     expect(history.undoTarget?.id).toBe(1)
     expect(history.redoTarget?.id).toBe(2)
     history.step('redo')

@@ -45,8 +45,7 @@ const forceSubsampling = switches.has('subsample')
 /** How long after the first move of a drag its frames count as the drag start. */
 const dragStartWindowMs = 400
 
-/** How much of their color context points keep, and while they can be selected. */
-const CONTEXT_STRENGTH = 0.32
+/** How much of their color context points keep while they can be selected, at least. */
 const CONTEXT_SELECTABLE_STRENGTH = 0.55
 
 const vertex = /* glsl */ `
@@ -64,6 +63,9 @@ const vertex = /* glsl */ `
     in vec3 color;
     in uint group;
     in float lassoSelected;
+    // 1 for points to highlight, such as the ones an edit changed.
+    in float marked;
+    uniform bool showMarked;
     uniform bool useColors;
     uniform bool useLabels;
     uniform sampler2D labelColors;
@@ -87,10 +89,15 @@ const vertex = /* glsl */ `
       // Hidden and context points can't be clicked and don't count for the orbit pivot.
       if (visibility < 200.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     #else
-      if (visibility < 0.5) {
+      bool marking = showMarked && marked > 0.5;
+      // Context at strength 0 is not drawn, except points that are selected or highlighted.
+      bool gone = visibility < 200.0 && contextStrength <= 0.0 && !marking && lassoSelected < 0.5;
+      if (visibility < 0.5 || gone) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
       }
+      // Highlighted points are drawn larger, so they stand out even where they are sparse.
+      if (marking) gl_PointSize = pointSize * 1.6;
       if (useLabels) {
         uint width = uint(${labelTextureWidth});
         pointColor = texelFetch(labelColors, ivec2(int(group % width), int(group / width)), 0).rgb;
@@ -98,15 +105,22 @@ const vertex = /* glsl */ `
         pointColor = useColors ? color : vec3(0.55, 0.59, 0.62);
       }
       // Context is faded on its own; dimming it for the selected instance too would make it black.
-      if (selectedGroup != 0u && visibility > 200.0) {
+      if (selectedGroup != 0u && visibility > 200.0 && !showMarked) {
         // Label colors already tell instances apart, so the selected one keeps its color.
         vec3 selected = useLabels ? pointColor : vec3(1.0, 0.83, 0.37);
         pointColor = group == selectedGroup ? selected : pointColor * 0.40;
       }
-      if (visibility < 200.0) {
+      if (marking) {
+        // Highlighted points: their color, lifted toward a warm white, even in context.
+        pointColor = mix(pointColor, vec3(1.0, 0.92, 0.6), 0.45);
+      } else if (visibility < 200.0) {
         // Context: dark and greyish, with a trace of its color, so neighbours stay apart.
         float grey = dot(pointColor, vec3(0.299, 0.587, 0.114));
-        pointColor = mix(vec3(0.051, 0.090, 0.114), mix(vec3(grey), pointColor, 0.45), contextStrength);
+        pointColor = mix(vec3(0.051, 0.090, 0.114), mix(vec3(grey), pointColor, 0.45), max(contextStrength, 0.0));
+        if (showMarked) pointColor *= 0.6;
+      } else if (showMarked) {
+        // Everything else turns dark grey, so the highlighted points are the only color in view.
+        pointColor = vec3(dot(pointColor, vec3(0.299, 0.587, 0.114)) * 0.3 + 0.03);
       }
       if (lassoSelected > 1.5) pointColor = mix(pointColor, vec3(1.0), flash);
       else if (lassoSelected > 0.5) pointColor = vec3(1.0, 0.42, 0.72);
@@ -195,6 +209,8 @@ export class Viewport {
   private lassoTool = false
   /** Context points can be selected, to extend the scope. */
   private contextSelectable = false
+  /** How much of their color context points keep, from 0 (not drawn) to 1. */
+  private contextStrength = 0.32
   /** The brush stroke in progress: the visible points on screen and the camera when it started. */
   private stroke: StrokeGrid | undefined
   /** The last stroke's grid, reused while the camera, size, and visibility stay the same. */
@@ -385,7 +401,8 @@ export class Viewport {
         labelColors: { value: null as DataTexture | null },
         selectedGroup: { value: 0 },
         flash: { value: 0 },
-        contextStrength: { value: CONTEXT_STRENGTH },
+        contextStrength: { value: 0.32 },
+        showMarked: { value: false },
       },
     })
   }
@@ -460,6 +477,7 @@ export class Viewport {
     this.geometry.setAttribute('color', new BufferAttribute(colors ?? new Uint8Array(positions.length), 3, true))
     this.geometry.setAttribute('group', this.groupAttribute(new Uint32Array(count)))
     this.geometry.setAttribute('lassoSelected', new BufferAttribute(new Uint8Array(count), 1).setUsage(DynamicDrawUsage))
+    this.geometry.setAttribute('marked', new BufferAttribute(new Uint8Array(count), 1).setUsage(DynamicDrawUsage))
     this.geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(255), 1).setUsage(DynamicDrawUsage))
     this.lassoPolygons = []
     this.selectionBase = undefined
@@ -468,6 +486,7 @@ export class Viewport {
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
     this.display.uniforms.useColors.value = colors !== undefined
     this.display.uniforms.selectedGroup.value = 0
+    this.display.uniforms.showMarked.value = false
     this.points = new Points(this.geometry, this.display)
     this.pickPoints = new Points(this.geometry, this.picking)
     this.scene.add(this.points)
@@ -576,6 +595,31 @@ export class Viewport {
     const usable = show && this.display.uniforms.labelColors.value !== null
     if (this.display.uniforms.useLabels.value === usable) return
     this.display.uniforms.useLabels.value = usable
+    this.draw()
+  }
+
+  /** Highlights these points and dims the rest, or ends the highlight. */
+  setMarked(points?: Uint32Array) {
+    if (!this.geometry) return
+    const attribute = this.geometry.getAttribute('marked')
+    const marks = attribute.array as Uint8Array
+    marks.fill(0)
+    if (points) for (const point of points) marks[point] = 1
+    attribute.needsUpdate = true
+    this.display.uniforms.showMarked.value = !!points
+    this.draw()
+  }
+
+  /** Sets how much of their color context points keep, from 0 (not drawn) to 1. */
+  setContextStrength(strength: number) {
+    this.contextStrength = strength
+    this.applyContextStrength()
+  }
+
+  private applyContextStrength() {
+    // While they can be selected, context points must be easy to see.
+    this.display.uniforms.contextStrength.value = this.contextSelectable
+      ? Math.max(this.contextStrength, CONTEXT_SELECTABLE_STRENGTH) : this.contextStrength
     this.draw()
   }
 
@@ -705,8 +749,7 @@ export class Viewport {
     this.freezeSelection()
     this.contextSelectable = selectable
     this.visibilityRevision++
-    this.display.uniforms.contextStrength.value = selectable ? CONTEXT_SELECTABLE_STRENGTH : CONTEXT_STRENGTH
-    this.draw()
+    this.applyContextStrength()
     return this.lassoPolygons.length || this.selectionBase ? this.filterLasso() : this.lassoCount
   }
 

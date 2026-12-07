@@ -91,7 +91,8 @@ pub struct PlotDetails {
     /// The `seq` of the last applied edit. The next edit uses `editSeq + 1`.
     #[ts(type = "number")]
     pub edit_seq: u64,
-    pub history: HistoryInfo,
+    /// The history of each field that has commits or an open transaction.
+    pub history: Vec<HistoryInfo>,
     /// True when an import found an existing workspace for the same file.
     pub resumed: bool,
 }
@@ -606,20 +607,25 @@ mod tests {
     use crate::edits::{Assignment, EditTarget};
     use las::{Builder, Point, Vlr, Writer, point::Format};
 
-    /// Writes a LAS file with an `i64` Extra Bytes field `instance_id` (missing value -1).
+    /// Writes a LAS file with two `i64` Extra Bytes fields, `instance_id` and
+    /// `tree_id`, with the same labels (missing value -1).
     fn fixture(path: &Path, labels: &[i64]) {
         let mut builder = Builder::from((1, 4));
         builder.point_format = Format::new(6).unwrap();
-        builder.point_format.extra_bytes = 8;
-        let mut descriptor = vec![0; 192];
-        descriptor[2] = 8;
-        descriptor[3] = 1;
-        descriptor[4..15].copy_from_slice(b"instance_id");
-        descriptor[40..48].copy_from_slice(&(-1_i64).to_le_bytes());
+        builder.point_format.extra_bytes = 16;
+        let mut descriptors = Vec::new();
+        for name in [&b"instance_id"[..], b"tree_id"] {
+            let mut descriptor = vec![0; 192];
+            descriptor[2] = 8;
+            descriptor[3] = 1;
+            descriptor[4..4 + name.len()].copy_from_slice(name);
+            descriptor[40..48].copy_from_slice(&(-1_i64).to_le_bytes());
+            descriptors.extend(descriptor);
+        }
         builder.vlrs.push(Vlr {
             user_id: "LASF_Spec".into(),
             record_id: 4,
-            data: descriptor,
+            data: descriptors,
             ..Vlr::default()
         });
         let mut writer = Writer::from_path(path, builder.into_header().unwrap()).unwrap();
@@ -628,7 +634,7 @@ mod tests {
                 .write_point(Point {
                     x: index as f64,
                     gps_time: Some(0.0),
-                    extra_bytes: label.to_le_bytes().to_vec(),
+                    extra_bytes: [label.to_le_bytes(), label.to_le_bytes()].concat(),
                     ..Point::default()
                 })
                 .unwrap();
@@ -680,6 +686,7 @@ mod tests {
                     })
                     .collect(),
             ),
+            field: None,
             commit: None,
             step: None,
             time: None,
@@ -692,6 +699,7 @@ mod tests {
             kind,
             message: None,
             changes: None,
+            field: None,
             commit: Some(commit),
             step: None,
             time: None,
@@ -711,13 +719,24 @@ mod tests {
             .collect()
     }
 
-    /// The head and the commit IDs of the history.
+    /// The history of a field.
+    fn field_history(plot: &Plot, field: usize) -> Option<HistoryInfo> {
+        plot.details(false)
+            .history
+            .into_iter()
+            .find(|history| history.field == field)
+    }
+
+    /// The head and the commit IDs of the history of the only edited field.
     fn commit_ids(plot: &Plot) -> (usize, Vec<u64>) {
         let history = plot.details(false).history;
-        (
-            history.head,
-            history.commits.iter().map(|commit| commit.id).collect(),
-        )
+        assert!(history.len() <= 1);
+        history.first().map_or((0, vec![]), |history| {
+            (
+                history.head,
+                history.commits.iter().map(|commit| commit.id).collect(),
+            )
+        })
     }
 
     #[test]
@@ -788,7 +807,7 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2, 2]
         );
-        let info = plot.details(false).history;
+        let info = field_history(&plot, field).unwrap();
         assert_eq!((info.head, info.commits.len()), (2, 3));
         assert_eq!(info.commits[1].message, "commit 2");
         assert_eq!(info.commits[1].points, 2);
@@ -859,6 +878,7 @@ mod tests {
             kind,
             message: Some(format!("edit {seq}")),
             changes: None,
+            field: None,
             commit: None,
             step,
             time: None,
@@ -874,7 +894,9 @@ mod tests {
 
     /// The cursor and step IDs of the open transaction.
     fn steps(plot: &Plot) -> Option<(usize, Vec<u64>)> {
-        let transaction = plot.details(false).history.transaction?;
+        let history = plot.details(false).history;
+        assert!(history.len() <= 1);
+        let transaction = history.into_iter().next()?.transaction?;
         Some((
             transaction.cursor,
             transaction.steps.iter().map(|step| step.id).collect(),
@@ -919,7 +941,7 @@ mod tests {
         ));
         plot.edit(&move_op(9, EditKind::Commit, None), &[]).unwrap();
         assert_eq!(steps(&plot), None);
-        let info = plot.details(false).history;
+        let info = field_history(&plot, field).unwrap();
         assert_eq!(info.head, 1);
         assert_eq!(info.commits[0].id, 9);
         assert_eq!(info.commits[0].message, "edit 9");
@@ -949,6 +971,61 @@ mod tests {
         let plot = workspaces.open(&id).unwrap();
         assert_eq!(groups_as_labels(&plot, field), ["5", "5", "2", "-"]);
         assert_eq!(commit_ids(&plot), (1, vec![9]));
+    }
+
+    #[test]
+    fn each_field_has_its_own_history_and_transaction() {
+        let (_directory, workspaces, id, instances) = workspace(&[1, 1, 2, 2]);
+        let plot = workspaces.open(&id).unwrap();
+        let classes = plot
+            .cloud
+            .meta
+            .fields
+            .iter()
+            .find(|field| field.name == "tree_id")
+            .unwrap()
+            .id;
+        let ops = |history: Option<HistoryInfo>| history.map(|history| (history.head, history.commits.iter().map(|commit| commit.id).collect::<Vec<_>>()));
+        let named = |mut op: EditOperation, field: usize| {
+            op.field = Some(field);
+            op
+        };
+        plot.edit(&commit(1, instances, &[("5", 1)]), &[0]).unwrap();
+        plot.edit(&commit(2, classes, &[("6", 2)]), &[0, 1]).unwrap();
+        // An edit changes one field.
+        let mut both = commit(3, instances, &[("5", 1), ("6", 1)]);
+        both.changes.as_mut().unwrap()[1].field = classes;
+        assert!(matches!(plot.edit(&both, &[1, 2]), Err(EditError::Invalid(_))));
+        // Undo takes back the latest commit of its field, even with a later one in another field.
+        plot.edit(&named(history(3, EditKind::Undo, 1), instances), &[]).unwrap();
+        assert_eq!(groups_as_labels(&plot, instances), ["1", "1", "2", "2"]);
+        assert_eq!(groups_as_labels(&plot, classes), ["6", "6", "2", "2"]);
+        assert_eq!(ops(field_history(&plot, instances)), Some((0, vec![1])));
+        assert_eq!(ops(field_history(&plot, classes)), Some((1, vec![2])));
+        // A commit in one field keeps the redo of another.
+        plot.edit(&commit(4, classes, &[("7", 1)]), &[3]).unwrap();
+        assert_eq!(ops(field_history(&plot, instances)), Some((0, vec![1])));
+
+        // Each field can have an open transaction.
+        plot.edit(&step(5, instances, &[("8", 1)]), &[2]).unwrap();
+        plot.edit(&step(6, classes, &[("9", 1)]), &[2]).unwrap();
+        assert!(matches!(
+            plot.edit(&named(move_op(7, EditKind::Back, Some(6)), instances), &[]),
+            Err(EditError::Invalid(_))
+        ));
+        plot.edit(&named(move_op(7, EditKind::Back, Some(6)), classes), &[]).unwrap();
+        // Without a field, an operation that names a step or commit finds it.
+        plot.edit(&move_op(8, EditKind::Back, Some(5)), &[]).unwrap();
+        plot.edit(&move_op(9, EditKind::Forward, Some(5)), &[]).unwrap();
+        plot.edit(&named(move_op(10, EditKind::Commit, None), instances), &[]).unwrap();
+        assert!(field_history(&plot, instances).unwrap().transaction.is_none());
+        assert_eq!(field_history(&plot, classes).unwrap().transaction.unwrap().cursor, 0);
+        drop(plot);
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(ops(field_history(&plot, instances)), Some((1, vec![10])));
+        assert_eq!(groups_as_labels(&plot, instances), ["1", "1", "8", "2"]);
+        assert_eq!(groups_as_labels(&plot, classes), ["6", "6", "2", "7"]);
+        assert!(field_history(&plot, classes).unwrap().transaction.is_some());
     }
 
     #[test]
@@ -1042,7 +1119,7 @@ mod tests {
         let plot = workspaces.open(&id).unwrap();
         assert_eq!(groups_as_labels(&plot, field), ["2", "1", "2", "3", "3"]);
         assert_eq!(plot.details(false).edit_seq, 2);
-        let info = plot.details(false).history;
+        let info = field_history(&plot, field).unwrap();
         assert_eq!(info.head, 2);
         let messages: Vec<_> = info
             .commits

@@ -160,6 +160,8 @@
         </div>
         <div id="scope-chip" class="hidden-chip scope-chip" role="status" hidden>
           <span id="scope-text"></span>
+          <label class="context-opacity" title="How visible the rest of the cloud is">Context <input id="context-opacity" type="range" min="0" max="1" step="0.05" aria-label="How visible the rest of the cloud is"></label>
+          <button id="hide-context" type="button" aria-pressed="false" aria-keyshortcuts="G" title="Hide the rest of the cloud (hold G to hide it for a moment)">Hide <kbd aria-hidden="true">G</kbd></button>
           <button id="extend-scope" type="button" aria-pressed="false" aria-keyshortcuts="E" title="Lasso or brush faded points to add them to the scope (E)">Extend <kbd aria-hidden="true">E</kbd></button>
           <button id="end-scope" type="button" aria-keyshortcuts="Shift+H" title="Show the whole cloud again (Shift+H with nothing selected)">End</button>
         </div>
@@ -168,6 +170,7 @@
           <div class="transaction-head">
             <b>Editing</b>
             <span id="transaction-summary" class="muted" role="status"></span>
+            <button id="show-changes" type="button" aria-pressed="false" aria-keyshortcuts="D" title="Highlight the points this edit changes (D)">Show <kbd aria-hidden="true">D</kbd></button>
           </div>
           <input id="commit-message" type="text" autocomplete="off" spellcheck="false" aria-label="Commit message">
           <button id="commit" class="primary" type="submit" title="Commit the steps as one change (Ctrl+Enter). Shift with an edit's key commits at once.">Commit <kbd aria-hidden="true">Ctrl ↵</kbd></button>

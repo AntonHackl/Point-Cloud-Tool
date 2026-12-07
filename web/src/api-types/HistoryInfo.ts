@@ -3,9 +3,9 @@ import type { CommitInfo } from "./CommitInfo";
 import type { TransactionInfo } from "./TransactionInfo";
 
 /**
- * The plot's commits, oldest first. The first `head` are applied; the rest can be redone.
+ * The commits of one field, oldest first. The first `head` are applied; the rest can be redone.
  */
-export type HistoryInfo = { head: number, commits: Array<CommitInfo>, 
+export type HistoryInfo = { field: number, head: number, commits: Array<CommitInfo>, 
 /**
  * The open transaction, if any.
  */

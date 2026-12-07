@@ -2,6 +2,7 @@ import type { HistoryInfo } from './api-types/HistoryInfo'
 import type { EditRequest } from './edit-sync'
 import { decodeCommit, fieldsOf, History, squash, type Commit, type Edit, type FieldChange } from './history'
 import type { InstanceEdits } from './instance-edits'
+import { forEachPoint } from './point-history'
 
 /** The kind of edit a step made, for the transaction's summary. */
 export type EditTool = 'class' | 'move' | 'split' | 'unassign' | 'merge'
@@ -60,6 +61,17 @@ type OpenTransaction = {
 }
 
 const NONE = new Uint32Array(0)
+
+/** The points that changes touch, sorted and without repeats. */
+export function pointsOf(changes: readonly FieldChange[]) {
+  const all = new Uint32Array(changes.reduce((sum, change) => sum + change.count, 0))
+  let count = 0
+  for (const change of changes) forEachPoint(change, 'after', point => { all[count++] = point })
+  all.sort()
+  let unique = 0
+  for (let i = 0; i < all.length; i++) if (!i || all[i] !== all[i - 1]) all[unique++] = all[i]
+  return all.slice(0, unique)
+}
 /** The whole cloud with nothing selected. */
 export const PLAIN: View = { selection: NONE }
 const counts = new Intl.NumberFormat()
@@ -72,8 +84,8 @@ const TOOL_NAMES: Record<EditTool, [string, string]> = {
 }
 
 /**
- * The editing history of a plot: commits, and the open transaction whose steps
- * become one commit. Edits and selection changes open a transaction. Inside it,
+ * The editing history of one field: commits, and the open transaction whose steps
+ * become one commit. Each field has its own; switching fields leaves them be. Edits and selection changes open a transaction. Inside it,
  * back and forward move over steps and stop at its first step; undo and redo of
  * commits work only while no transaction is open.
  */
@@ -82,12 +94,14 @@ export class Editing {
   private open: OpenTransaction | undefined
   private working = false
   private summaryCache: { version: number; net?: number } | undefined
+  private changedCache: { version: number; points: Uint32Array } | undefined
   private version = 0
 
-  constructor(private readonly host: EditingHost) {}
+  constructor(private readonly host: EditingHost, readonly field: number) {}
 
-  /** Starts over with a plot's history from the server. */
-  reset(info: HistoryInfo) {
+  /** Starts over with the field's history from the server; none for a field without one. */
+  reset(info?: HistoryInfo) {
+    info ??= { field: this.field, head: 0, commits: [], transaction: null }
     this.history.reset(info)
     this.open = info.transaction ? {
       steps: info.transaction.steps.map(step => ({ kind: 'edit', id: step.id, message: step.message, points: step.points, view: PLAIN })),
@@ -108,6 +122,11 @@ export class Editing {
   /** True when applied steps of the open transaction changed labels. */
   get changesLabels() { return this.appliedEdits().length > 0 }
 
+  /** The selection and the scope at the open transaction's cursor; undefined without one. */
+  get view(): View | undefined {
+    return this.open ? this.viewAt(this.open, this.open.cursor) : undefined
+  }
+
   /** The open transaction's steps, oldest first, and how many are applied. */
   get transaction(): { readonly steps: readonly Step[]; readonly cursor: number } | undefined { return this.open }
 
@@ -123,7 +142,7 @@ export class Editing {
    * the one after it.
    */
   edit(edit: Edit, message: string, tool: EditTool, previous: View, view: View = PLAIN) {
-    const id = this.host.push(edit.request(message))
+    const id = this.send(edit.request(message))
     this.add({ kind: 'edit', id, message, tool, points: edit.count, changes: edit.changes, view }, previous)
     this.open!.server = true
   }
@@ -168,6 +187,29 @@ export class Editing {
     return this.summaryCache.net
   }
 
+  /**
+   * The points whose labels the open transaction changes in all, sorted. A point
+   * changed and changed back is left out. Fetches the changes of steps made before
+   * the plot opened; undefined without a transaction or if another move started.
+   */
+  async changedPoints(): Promise<Uint32Array | undefined> {
+    const open = this.open
+    if (!open) return undefined
+    const version = this.version
+    if (this.changedCache?.version === version) return this.changedCache.points
+    const edits = this.appliedEdits(open)
+    if (!await this.ensure(edits) || this.version !== version) return undefined
+    const points = pointsOf(squash(edits.map(step => step.changes!), field => this.host.labels(field)))
+    this.changedCache = { version, points }
+    return points
+  }
+
+  /** The points a commit or an edit step changed, fetched from the server if needed. */
+  async pointsChangedBy(item: { id: number; changes?: FieldChange[] }) {
+    item.changes ??= decodeCommit(await this.host.fetchCommit(item.id))
+    return pointsOf(item.changes)
+  }
+
   /** A commit message from the applied steps, such as "2 moves, 1 new instance · 4,210 points". */
   autoMessage() {
     const edits = this.appliedEdits()
@@ -200,7 +242,7 @@ export class Editing {
       }
       changes = step.changes!
       this.apply(changes, direction === 'back' ? 'before' : 'after')
-      this.host.push({ kind: direction, step: step.id })
+      this.send({ kind: direction, step: step.id })
     }
     open.cursor += direction === 'back' ? -1 : 1
     this.changedState()
@@ -222,7 +264,7 @@ export class Editing {
     }
     if (!await this.ensure(edits) || this.open !== open) return undefined
     const changes = squash(edits.map(step => step.changes!), field => this.host.labels(field))
-    const id = this.host.push({ kind: 'commit', message: text })
+    const id = this.send({ kind: 'commit', message: text })
     this.close()
     if (!changes.length) return {}
     const commit: Commit = {
@@ -242,7 +284,7 @@ export class Editing {
     if (!await this.ensure(edits) || this.open !== open) return undefined
     const changes = edits.flatMap(step => step.changes!)
     this.apply(changes, 'before')
-    if (open.server) this.host.push({ kind: 'discard' })
+    if (open.server) this.send({ kind: 'discard' })
     this.close()
     return { changes, view: PLAIN, message: 'Discarded the edit' }
   }
@@ -259,9 +301,14 @@ export class Editing {
     if (!await this.ensure([target]) || target !== (direction === 'undo' ? this.undoTarget : this.redoTarget)) return undefined
     this.apply(target.changes!, direction === 'undo' ? 'before' : 'after')
     this.history.step(direction)
-    this.host.push({ kind: direction, commit: target.id })
+    this.send({ kind: direction, commit: target.id })
     this.changedState()
     return { changes: target.changes!, message: target.message }
+  }
+
+  /** Sends an edit for this field's history. */
+  private send(edit: EditRequest) {
+    return this.host.push({ ...edit, field: this.field })
   }
 
   /** Applies changes to the labels: in reverse order to put them back, in order to apply them again. */

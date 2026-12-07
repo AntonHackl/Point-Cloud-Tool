@@ -13,6 +13,12 @@ export type EditOperation = {
  */
 seq: number, kind: EditKind, 
 /**
+ * The field whose history the edit belongs to. Edits with changes may leave it
+ * out, since their changes name it. Logs from before histories were kept per
+ * field leave it out too.
+ */
+field?: number, 
+/**
  * For a commit or a step: what it does, as the history shows it.
  */
 message?: string, 
