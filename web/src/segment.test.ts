@@ -1,18 +1,29 @@
-import { describe, expect, it } from 'vitest'
-import { describeResult, Segmenter, type SegmentInfo, type SegmentResult } from './segment'
+import { afterEach, describe, expect, it, vi } from 'vitest'
+import { describeMap, describeResult, Segmenter, type SegmentInfo, type SegmentMap, type SegmentResult } from './segment'
 import type { SelectionOp } from './polygon'
 
-const info = (points: number, prepared: number | null = null): SegmentInfo => ({
-  score: 0.957, points, clicks: 1, tile: { side: 42.4, cells: 1000, points: 2000, min: [0, 0, 0], max: [42.4, 42.4, 10] }, preparedSeconds: prepared, segmentSeconds: 0.1,
+const info = (points: number, waited: number | null = null): SegmentInfo => ({
+  score: 0.957, points, clicks: 1, window: { side: 42.4, cells: 1000, points: 2000, min: [0, 0, 0], max: [42.4, 42.4, 10] }, waitSeconds: waited, segmentSeconds: 0.1,
+})
+
+const map = (state: SegmentMap['state'], done = 0, total = 0, error: string | null = null): SegmentMap => ({
+  domain: 'Outdoor', state, done, total, error, seconds: 1, tiles: [],
 })
 
 /** A Segmenter whose requests wait until the test answers them. */
-function setup() {
+function setup(maps: (SegmentMap | Error)[] = []) {
   const requests: { clicks: number[]; resolve(result: SegmentResult): void; reject(error: Error): void }[] = []
+  const prepared: string[] = []
   const applied: { points: number[]; op: SelectionOp; replace: boolean }[] = []
   const log: string[] = []
   const segmenter = new Segmenter({
     segment: clicks => new Promise((resolve, reject) => requests.push({ clicks: [...clicks], resolve, reject })),
+    prepare: async domain => {
+      prepared.push(domain)
+      const next = maps.shift() ?? map('ready', 2, 2)
+      if (next instanceof Error) throw next
+      return next
+    },
     apply: (points, op, replace) => applied.push({ points: [...points], op, replace }),
     remove: () => log.push('remove'),
     error: message => log.push('error: ' + message),
@@ -22,7 +33,7 @@ function setup() {
     await Promise.resolve()
     await Promise.resolve()
   }
-  return { segmenter, requests, applied, log, answer }
+  return { segmenter, requests, applied, log, answer, prepared }
 }
 
 describe('Segmenter', () => {
@@ -38,14 +49,14 @@ describe('Segmenter', () => {
     expect(segmenter.state.get().info?.points).toBe(3)
   })
 
-  it('keeps the tile for the next object until reset', async () => {
+  it('keeps the window for the next object until reset', async () => {
     const { segmenter, answer } = setup()
     void segmenter.click(1, 'replace')
     await answer(0, [1])
     segmenter.finish()
-    expect(segmenter.state.get().tile?.side).toBe(42.4)
+    expect(segmenter.state.get().window?.side).toBe(42.4)
     segmenter.reset()
-    expect(segmenter.state.get().tile).toBeUndefined()
+    expect(segmenter.state.get().window).toBeUndefined()
   })
 
   it('shows only the answer to the latest request', async () => {
@@ -98,10 +109,66 @@ describe('Segmenter', () => {
   })
 })
 
+describe('Segmenter.prepare', () => {
+  afterEach(() => vi.useRealTimers())
+
+  it('follows the progress until the plot is ready', async () => {
+    vi.useFakeTimers()
+    const { segmenter, prepared } = setup([map('planning'), map('building', 1, 3), map('ready', 3, 3)])
+    await segmenter.prepare()
+    expect(segmenter.state.get().map?.state).toBe('planning')
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(segmenter.state.get().map?.done).toBe(1)
+    await vi.advanceTimersByTimeAsync(1000)
+    expect(segmenter.state.get().map?.state).toBe('ready')
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(prepared).toEqual(['Outdoor', 'Outdoor', 'Outdoor'])
+  })
+
+  it('stops following an old plot', async () => {
+    vi.useFakeTimers()
+    const { segmenter, prepared } = setup([map('building', 1, 3)])
+    await segmenter.prepare()
+    segmenter.reset()
+    await vi.advanceTimersByTimeAsync(5000)
+    expect(prepared).toHaveLength(1)
+    expect(segmenter.state.get().map).toBeUndefined()
+  })
+
+  it('reports a failure once, and quietly a service that is not running', async () => {
+    const failed = map('failed', 0, 0, 'SNAP needs 9 GB of RAM.')
+    const { segmenter, log } = setup([failed, failed, Error('not running')])
+    await segmenter.prepare()
+    await segmenter.prepare()
+    expect(log).toEqual(['error: SNAP needs 9 GB of RAM.'])
+    await segmenter.prepare()
+    expect(segmenter.state.get().map).toBeUndefined()
+    expect(log).toHaveLength(1)
+  })
+
+  it('prepares again for another scan type', async () => {
+    const { segmenter, prepared } = setup()
+    segmenter.setDomain('Indoor')
+    await Promise.resolve()
+    expect(prepared).toEqual(['Indoor'])
+  })
+})
+
 describe('describeResult', () => {
-  it('mentions the tile only when one was prepared', () => {
+  it('mentions waiting only when it took a while', () => {
     const format = (value: number) => value.toLocaleString('en')
     expect(describeResult(info(4178), format)).toBe('4,178 points · 96 % sure')
-    expect(describeResult(info(12, 2.34), format)).toBe('12 points · 96 % sure · 42 m tile in 2.3 s')
+    expect(describeResult(info(4178, 0.2), format)).toBe('4,178 points · 96 % sure')
+    expect(describeResult(info(12, 2.34), format)).toBe('12 points · 96 % sure · waited 2.3 s')
+  })
+})
+
+describe('describeMap', () => {
+  it('says how far preparing is, until it is ready', () => {
+    expect(describeMap(undefined)).toBeUndefined()
+    expect(describeMap(map('planning'))).toBe('preparing…')
+    expect(describeMap(map('building', 6, 12))).toBe('preparing 6 / 12')
+    expect(describeMap(map('ready', 12, 12))).toBeUndefined()
+    expect(describeMap(map('failed'))).toBe('not prepared, a click tries again')
   })
 })

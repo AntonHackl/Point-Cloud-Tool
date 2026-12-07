@@ -203,10 +203,9 @@ export class Viewport {
   private readonly pivotMarker = createPivotMarker()
   private readonly clickMarkers = createClickMarkers()
   /** The Segment tool's tile, shown with ?debug. */
-  private readonly tileBox = new LineSegments(
-    new EdgesGeometry(new BoxGeometry(1, 1, 1)),
-    new LineBasicMaterial({ color: 0xffc94d, depthTest: false, depthWrite: false }),
-  )
+  /** Boxes drawn over the cloud, such as the Segment tool's tiles with `?debug`. */
+  private readonly outlines = new Group()
+  private readonly outlineGeometry = new EdgesGeometry(new BoxGeometry(1, 1, 1))
   private geometry: BufferGeometry | undefined
   private motionGeometry: BufferGeometry | undefined
   private readonly lassoMask = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
@@ -269,9 +268,8 @@ export class Viewport {
     this.renderer.domElement.setAttribute('aria-label', 'Point cloud canvas')
     container.append(this.renderer.domElement)
     this.centerCrosshair = new Crosshair(container.querySelector<HTMLCanvasElement>('#pivot-crosshair')!, 6, 1, '#fff4d5')
-    this.tileBox.visible = false
-    this.tileBox.frustumCulled = false
-    this.overlayScene.add(this.pivotMarker, this.clickMarkers, this.tileBox)
+    this.outlines.visible = false
+    this.overlayScene.add(this.pivotMarker, this.clickMarkers, this.outlines)
     this.camera.up.set(0, 0, 1)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     this.controls.enableDamping = true
@@ -859,14 +857,19 @@ export class Viewport {
     return !!last && 'mask' in last
   }
 
-  /** Outlines a box, such as the Segment tool's tile, over the cloud; undefined hides it. */
-  setTileBox(box: { min: readonly number[]; max: readonly number[] } | undefined) {
-    this.tileBox.visible = !!box
-    if (box) {
+  /** Outlines boxes over the cloud, such as the Segment tool's tiles; an empty list hides them. */
+  setOutlines(boxes: readonly { min: readonly number[]; max: readonly number[]; color: number }[]) {
+    for (const line of this.outlines.children) ((line as LineSegments).material as LineBasicMaterial).dispose()
+    this.outlines.clear()
+    for (const box of boxes) {
+      const line = new LineSegments(this.outlineGeometry, new LineBasicMaterial({ color: box.color, depthTest: false, depthWrite: false }))
       const size = box.max.map((value, axis) => Math.max(value - box.min[axis], 1e-3))
-      this.tileBox.scale.set(size[0], size[1], size[2])
-      this.tileBox.position.set(...box.min.map((value, axis) => value + size[axis] / 2) as [number, number, number])
+      line.scale.set(size[0], size[1], size[2])
+      line.position.set(...box.min.map((value, axis) => value + size[axis] / 2) as [number, number, number])
+      line.frustumCulled = false
+      this.outlines.add(line)
     }
+    this.outlines.visible = boxes.length > 0
     this.draw()
   }
 
@@ -964,7 +967,7 @@ export class Viewport {
       const camera = this.syncViewCamera()
       if (this.effects) this.effects.render(this.renderer, this.scene, camera)
       else this.renderer.render(this.scene, camera)
-      if (this.pivotMarker.visible || this.clickMarkers.visible || this.tileBox.visible) {
+      if (this.pivotMarker.visible || this.clickMarkers.visible || this.outlines.visible) {
         // Without shading the marker still hides behind nearer points, through the canvas depth.
         this.renderer.autoClear = false
         this.renderer.render(this.overlayScene, camera)

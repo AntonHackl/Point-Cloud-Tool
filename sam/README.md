@@ -24,15 +24,16 @@ The Segment tool needs this service running next to the Point Cloud Tool's serve
 powershell -File scripts/t3-dev.ps1 sam      # from the repository root; or: cd sam; uv run service.py
 ```
 
-It loads the model (about a second), then listens on `127.0.0.1` at `POINT_CLOUD_SAM_PORT`, else the server's `POINT_CLOUD_PORT` + 100 (3100 for the default 3000, 3102 in a worktree with 3002), so each checkout's server finds its own. Only the server talks to it; see [docs/api.md](../docs/api.md#segment). Stop it with Ctrl+C when you don't need it, since it holds about 1 GB of GPU memory, more while a tile is prepared.
+It loads the model (about a second), then listens on `127.0.0.1` at `POINT_CLOUD_SAM_PORT`, else the server's `POINT_CLOUD_PORT` + 100 (3100 for the default 3000, 3102 in a worktree with 3002), so each checkout's server finds its own. Only the server talks to it; see [docs/api.md](../docs/api.md#segment). Stop it with Ctrl+C when you don't need it, since it holds about 1 GB of GPU memory, up to 3.5 GB while it prepares a plot.
 
-How a click is answered:
+How a plot is prepared and a click answered:
 
-1. The server sends the plot's positions once (40 MB for 3.4 million points, a fraction of a second). The service keeps the last two plots in memory.
-2. The first click of an object chooses a square tile around it, as large as fits in **700k grid cells** (at most 100 m), and runs the backbone on it: 1–5 s. On dense drone data that is a tile of about 11–15 m, on Paris-Lille-3D a whole 40 m section.
-3. Every click runs the decoder with all of the object's clicks: about 0.1 s. Clicks inside the tile reuse it; a click outside it, or another scan type, prepares a new tile.
+1. When a plot opens, the viewer asks the server to have it prepared; the server sends the service the plot's positions (40 MB for 3.4 million points, a fraction of a second). The service holds one plot: opening another one replaces it.
+2. **Preparing** (`snap_runtime.FeatureMap`): the plot is thinned to the scan type's grid and split into tiles of at most **700k grid cells**, each a core with 3 m around it (1.5 m Indoor, 10 m Aerial) so the cells near a core's edge still see their surroundings. The backbone runs on one tile after another, from the plot's centre outwards, and every cell keeps the features of the tile whose core holds it: 128 numbers in full precision, about 0.5 GB of RAM per million cells. All tiles use one coordinate frame for the whole plot; a frame per tile made later clicks much worse (below). A dense drone plot takes 10–50 s, a street section or room 1–3 s. The viewer shows the progress.
+3. **A click** copies a window of up to 700k cells (at most 100 m) around the object's clicks to the GPU, 0.1 s, and runs the decoder with all of the object's clicks, 0.1 s. Further clicks inside the window reuse it.
+4. **A click before the plot is ready** moves its window's tiles to the front of the queue, waits only for the tile it is in (about 4 s right after the plot opened), and uses the window without the parts not prepared yet. The next click takes the window again once more of it is done. While the plot is being prepared, a click may also wait up to about 1.5 s for the tile running on the GPU.
 
-`--max-cells` changes the budget, for a smaller or larger GPU. If the GPU runs out of memory anyway, the service retries with a smaller tile. `uv run python -m unittest` runs its tests.
+When the plot doesn't fit in RAM, or the GPU runs out of memory, preparing stops and the viewer shows why; the next click tries again. There is no fallback. `--max-cells` changes the budget, for a smaller or larger GPU. `uv run python -m unittest` runs the tests, with a stand-in for the model.
 
 ## Files
 
@@ -43,7 +44,7 @@ How a click is answered:
 | `spike.py` | Simulates clicks on the labelled objects of a plot and reports IoU per click, timings and GPU memory |
 | `timing.py` | Prepares crops repeatedly in one process, to see where the time goes |
 | `service.py` | The SNAP service for the viewer's Segment tool |
-| `evaluate.py` | Milestone 4: simulates a user of the Segment tool through the service's code, tiles included |
+| `evaluate.py` | Simulates a user of the Segment tool through the service's code, the prepared plot included |
 
 ```powershell
 .venv\Scripts\python.exe spike.py PLOT.laz --domain Outdoor --tile 11 --objects 10 --clicks 5
@@ -161,11 +162,25 @@ The forests in detail, IoU after 1 and 5 clicks: NIBIO 6 plots 14.5 → 43.7; CU
 - **The Aerial scan type doesn't help on forests** (46.3 % against 47.3 % after 5 clicks on 7 plots), though it covers whole plots in one tile with 0.03 s clicks.
 - **The negative-click trick doesn't work.** It emulated a Ctrl+click on extra points: segment what is under the click as an object of its own and remove it. Removed as a whole, that object usually contained the target too (IoU dropped to 0). Removing only the points nearer to the negative click than to the positive ones was still worse than clicking only positive: S3DIS 76.2 against 79.3, Paris-Lille-3D 80.9 against 85.8, forests 28.5 against 47.2 after 5 clicks. So the tool keeps positive clicks only, and Lasso and Brush remove points.
 
+## Preparing the whole plot
+
+Instead of a tile around each object's first click, the service now prepares the whole plot in the background (above). To check that this doesn't hurt accuracy, the same objects as in milestone 4 were clicked again with every plot fully prepared: 6 dense forest plots (NIBIO 17 and 5, SCION 61, LAUTx p1 and p2, Wytham crop 1), 2 Paris-Lille-3D sections and the S3DIS hallway, the only room that needed several tiles.
+
+| Data | Objects | Tile per object: click 1 → 5 | Prepared plot: click 1 → 5 | Change at click 5 |
+|---|---|---|---|---|
+| Forests | 60 | 12.9 → 39.1 | 13.0 → 40.9 | +1.8 ± 2.5 |
+| Paris-Lille-3D | 20 | 72.2 → 86.9 | 70.5 → 86.4 | −0.5 ± 4.4 |
+| S3DIS hallway | 10 | 41.2 → 65.0 | 39.2 → 57.2 | −7.8 ± 5.8 |
+
+- **Accuracy is unchanged**, within the noise of 10 objects per plot. The hallway lost 7.8 points, but that is one plot; rooms that fit in one tile are prepared as before.
+- **One frame for the whole plot is essential.** With a frame per tile, each centred on its own core with the ground from its own points, forests dropped to 19.8 % after 5 clicks: SNAP takes positions as input, so neighbouring tiles and the click window disagreed. The first click was unaffected, which is why this only showed from the second click on.
+- **Cost:** preparing took 9–50 s on the dense forest plots (4–19 tiles of about 2.5 s), 1.4–3.3 s on the others, with 0.9–2.1 GB of RAM and at most 3.5 GB of GPU memory. Opening a window took 0.1–0.14 s, a click 0.1 s.
+
 ## What this means for the tool
 
 - **SNAP is worth building the tool around** for compact objects: cars, bins, poles, signs, people, furniture. One to three clicks get 85–99 % of such an object.
 - **Trees** should come from a dedicated tree segmentation (such as SegmentAnyTree), not from SNAP clicks. SNAP can still help fix parts of them.
-- **Tiles**: prepare a tile around the first click and keep it for further clicks. The tile size should follow the point density so that it stays under the cell budget: 11 m at 5 cm on dense drone data, but far more on sparse mobile scans (an 11 m tile of Paris-Lille-3D has under 100k cells). The service does this.
+- **Tiles**: the cell budget, not a fixed size, sets how much SNAP sees at once: 11 m at 5 cm on dense drone data, but far more on sparse mobile scans (an 11 m tile of Paris-Lille-3D has under 100k cells). The service prepares the whole plot in such tiles in the background, and each click looks at a window of the same budget around the object.
 - **Removing points** has to be done with Lasso and Brush (Ctrl), since SNAP has no negative clicks and emulating them made results worse (milestone 4).
 
 ## Not tried yet

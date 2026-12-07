@@ -20,7 +20,7 @@ use axum::{
 };
 use edits::{EditError, EditOperation};
 use library::{Library, LibraryFolder, LibraryFolders};
-use segment::{SegmentError, SegmentRequest, SegmentStatus, Snap};
+use segment::{SegmentError, SegmentMap, SegmentMapRequest, SegmentRequest, SegmentStatus, Snap};
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 use tokio_util::io::ReaderStream;
@@ -267,6 +267,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             put(put_session).layer(DefaultBodyLimit::max(project::MAX_MANIFEST_BYTES)),
         )
         .route("/api/plots/{id}/segment", post(segment_object))
+        .route("/api/plots/{id}/segment/map", post(segment_map))
         .route("/api/segment/status", get(segment_status))
         .route("/api/plots/{id}/export.laz", get(export_laz))
         .route("/api/plots/{id}/project.pctproject", get(export_project))
@@ -320,28 +321,7 @@ async fn plot(app: &Arc<App>, id: &str) -> Result<Arc<Plot>, ApiError> {
         .map_err(ApiError::internal)?;
     let plot = Arc::new(plot);
     *loaded = Some(Arc::clone(&plot));
-    preload_segment(app, &plot);
     Ok(plot)
-}
-
-/// Sends a newly loaded plot to the SNAP service in the background, so the Segment tool's
-/// first click doesn't wait for it. Nothing happens if the service isn't running.
-fn preload_segment(app: &Arc<App>, plot: &Arc<Plot>) {
-    let app = Arc::clone(app);
-    let plot = Arc::clone(plot);
-    tokio::spawn(async move {
-        let points = segment::PlotPoints {
-            id: &plot.id,
-            positions: &plot.cloud.positions,
-            point_count: plot.cloud.meta.point_count,
-        };
-        match app.snap.preload(&points).await {
-            Ok(()) | Err(SegmentError::Unavailable) => {}
-            Err(SegmentError::Failed(message) | SegmentError::Invalid(message)) => {
-                eprintln!("Segment: could not send the plot to the SNAP service: {message}");
-            }
-        }
-    });
 }
 
 async fn blocking<T: Send + 'static>(
@@ -833,6 +813,45 @@ async fn segment_status(State(app): State<Arc<App>>) -> Json<SegmentStatus> {
     Json(app.snap.status().await)
 }
 
+/// Starts preparing the plot for the Segment tool in the SNAP service unless it is already,
+/// and answers the progress. The viewer asks when a plot opens and then until it is ready.
+async fn segment_map(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(request): Json<SegmentMapRequest>,
+) -> Result<Json<SegmentMap>, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let map = app
+        .snap
+        .map(&plot_points(&plot), &request)
+        .await
+        .map_err(segment_error)?;
+    Ok(Json(map))
+}
+
+fn plot_points(plot: &Plot) -> segment::PlotPoints<'_> {
+    segment::PlotPoints {
+        id: &plot.id,
+        positions: &plot.cloud.positions,
+        point_count: plot.cloud.meta.point_count,
+    }
+}
+
+fn segment_error(error: SegmentError) -> ApiError {
+    match error {
+        SegmentError::Unavailable => ApiError(
+            StatusCode::SERVICE_UNAVAILABLE,
+            segment::NOT_RUNNING.into(),
+            None,
+        ),
+        SegmentError::Invalid(message) => ApiError::invalid(message),
+        SegmentError::Failed(message) => {
+            eprintln!("Segment: {message}");
+            ApiError(StatusCode::BAD_GATEWAY, message, None)
+        }
+    }
+}
+
 /// Segments the object under the clicks with SNAP. Answers its points as little-endian u32
 /// indices, with the `SegmentInfo` as JSON in the `X-Segment-Info` header.
 async fn segment_object(
@@ -844,27 +863,9 @@ async fn segment_object(
     segment::validate(&request, plot.cloud.meta.point_count).map_err(ApiError::invalid)?;
     let (points, info) = app
         .snap
-        .segment(
-            &segment::PlotPoints {
-                id: &plot.id,
-                positions: &plot.cloud.positions,
-                point_count: plot.cloud.meta.point_count,
-            },
-            &request,
-        )
+        .segment(&plot_points(&plot), &request)
         .await
-        .map_err(|error| match error {
-            SegmentError::Unavailable => ApiError(
-                StatusCode::SERVICE_UNAVAILABLE,
-                segment::NOT_RUNNING.into(),
-                None,
-            ),
-            SegmentError::Invalid(message) => ApiError::invalid(message),
-            SegmentError::Failed(message) => {
-                eprintln!("Segment: {message}");
-                ApiError(StatusCode::BAD_GATEWAY, message, None)
-            }
-        })?;
+        .map_err(segment_error)?;
     let info = serde_json::to_string(&info).map_err(ApiError::internal)?;
     let mut response = binary(points, Cache::None);
     response.headers_mut().insert(

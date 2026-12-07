@@ -1,8 +1,8 @@
 """Milestone 4: how well does the Segment tool work, as the viewer uses it?
 
 Simulates a user on the labelled objects of a plot, through the SNAP service's own code
-(`service.Service`: the tile around the first click, its reuse, the cell budget), and reports
-IoU after each click and how much of each object its tile covered.
+(`service.Service`: the plot prepared in the background, the window around the clicks, its reuse,
+the cell budget), and reports IoU after each click and how much of each object its window covered.
 
   cd sam
   .venv/Scripts/python.exe evaluate.py PLOT.laz [...] --domain Outdoor --json results.jsonl
@@ -13,7 +13,8 @@ largest missing part, as in spike.py. With --negative, when the result has more 
 missing ones, the next click is a "negative click" in the middle of the extra points instead: the
 viewer would segment what is under it as an object of its own and remove that from the result.
 
-Runs already in the --json file (same plot, domain, budget and trick) are skipped, so an
+Runs already in the --json file (same plot, domain, budget and trick, with the feature map;
+rows without "method" are from the tile per object before it) are skipped, so an
 interrupted batch continues where it stopped. Stop the SNAP service first: both need the GPU.
 """
 
@@ -43,21 +44,21 @@ class User:
 
     def __init__(self, service: Service, cloud: str, xyz: np.ndarray, domain: str):
         self.service, self.cloud, self.xyz, self.domain = service, cloud, xyz, domain
-        self.prepares = 0
+        self.windows = 0
         self.seconds: list[float] = []
 
     def segment(self, clicks: list[int]) -> tuple[np.ndarray, dict]:
         start = time.perf_counter()
         points, info = self.service.segment(self.cloud, clicks, self.domain)
         self.seconds.append(time.perf_counter() - start)
-        if info["preparedSeconds"] is not None:
-            self.prepares += 1
+        if info["waitSeconds"] is not None:
+            self.windows += 1
         mask = np.zeros(len(self.xyz), bool)
         mask[points] = True
         return mask, info
 
-    def in_tile(self, info: dict) -> np.ndarray:
-        low, high = np.array(info["tile"]["min"]), np.array(info["tile"]["max"])
+    def in_window(self, info: dict) -> np.ndarray:
+        low, high = np.array(info["window"]["min"]), np.array(info["window"]["max"])
         return np.all((self.xyz[:, :2] >= low[:2] - 1e-3) & (self.xyz[:, :2] <= high[:2] + 1e-3), axis=1)
 
     def object(self, truth: np.ndarray, clicks: int, negative: bool) -> dict:
@@ -68,7 +69,7 @@ class User:
         ious, kinds, covered = [], [], None
         for _ in range(clicks):
             mask, info = self.segment(positive)
-            inside = self.in_tile(info)
+            inside = self.in_window(info)
             if covered is None:
                 covered = float(inside[members].mean())
             if negatives:
@@ -98,7 +99,7 @@ class User:
                 positive.append(int(reachable[np.argmax(distance)]))
                 kinds.append("+")
         return {"iou": [round(value, 4) for value in ious], "covered": round(covered, 3), "clicks": "".join(kinds[:-1]),
-                "tileSide": info["tile"]["side"]}
+                "windowSide": info["window"]["side"]}
 
 
 def done(path: Path | None, key: dict) -> bool:
@@ -127,11 +128,11 @@ def main():
     service = None
     for path in args.plots:
         key = {"plot": path.name, "dataset": path.parent.name, "domain": args.domain, "maxCells": args.max_cells,
-               "negative": args.negative}
+               "negative": args.negative, "method": "map"}
         if done(args.json, key):
             print(f"skip {path.name}", flush=True)
             continue
-        service = service or Service(CHECKPOINT, args.max_cells)
+        service = service or Service.load(CHECKPOINT, args.max_cells)
         xyz, instance, _, _, classes = load(path, None)
         if instance is None:
             print(f"skip {path.name}: no instances", flush=True)
@@ -139,6 +140,12 @@ def main():
         xyz = server_positions(xyz)
         cloud = hashlib.sha1(str(path).encode()).hexdigest()[:16]
         service.put_cloud(cloud, xyz.tobytes())
+        # Prepared before the first click, as in the viewer after a while.
+        while (status := service.map(cloud, args.domain))["state"] in ("planning", "building"):
+            time.sleep(0.2)
+        if status["state"] == "failed":
+            print(f"skip {path.name}: {status['error']}", flush=True)
+            continue
         ids, counts = np.unique(instance[instance > 0], return_counts=True)
         ids = ids[counts >= args.min_points]
         kind = object_classes(instance, classes)
@@ -161,7 +168,8 @@ def main():
             "iou": [round(float(value) * 100, 1) for value in np.mean([row["iou"] for row in rows], axis=0)],
             "covered": round(float(np.mean([row["covered"] for row in rows])), 3),
             "cutOff": sum(row["covered"] < 0.99 for row in rows),
-            "prepares": user.prepares, "clickSeconds": round(float(np.median(user.seconds)), 3),
+            "tiles": status["total"], "buildSeconds": status["seconds"], "windows": user.windows,
+            "clickSeconds": round(float(np.median(user.seconds)), 3),
             "seconds": round(time.perf_counter() - start, 1),
             "peakGb": round(torch.cuda.max_memory_allocated() / 2**30, 2),
         }
@@ -169,8 +177,6 @@ def main():
         if args.json:
             with args.json.open("a") as out:
                 out.write(json.dumps({**result, "rows": rows}) + "\n")
-        service.drop_tile()
-        service.clouds.clear()
 
 
 if __name__ == "__main__":

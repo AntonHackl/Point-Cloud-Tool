@@ -1,19 +1,24 @@
 /**
  * The Segment tool: clicks on an object become a selection, computed by SNAP on the server.
  *
- * Each click adds a point on the current object, and the object's whole mask is computed again
- * from all its clicks. The first click's modifiers decide how the object changes the selection,
+ * When a plot opens, the SNAP service prepares it in the background (`prepare`), and the tool
+ * follows the progress. Each click adds a point on the current object, and the object's whole mask
+ * is computed again from all its clicks. The first click's modifiers decide how the object changes the selection,
  * as for the lasso: replace, Shift adds, Ctrl removes. Enter (or an edit) finishes the object, so
  * the next click starts a new one; Escape takes the object back.
  */
 import { RequestError } from './api'
 import type { SegmentDomain } from './api-types/SegmentDomain'
 import type { SegmentInfo } from './api-types/SegmentInfo'
-import type { SegmentTile } from './api-types/SegmentTile'
+import type { SegmentMap } from './api-types/SegmentMap'
+import type { SegmentWindow } from './api-types/SegmentWindow'
 import type { SelectionOp } from './polygon'
 import { createStore } from './store'
 
-export type { SegmentDomain, SegmentInfo, SegmentTile }
+export type { SegmentDomain, SegmentInfo, SegmentMap, SegmentWindow }
+
+/** How often the progress of preparing a plot is asked for. */
+const POLL_MS = 1000
 
 export const DOMAINS: { value: SegmentDomain; label: string; title: string }[] = [
   { value: 'Outdoor', label: 'Outdoor', title: 'Street, terrain and forest scans from the ground or a drone (5 cm grid)' },
@@ -35,13 +40,17 @@ export type SegmentState = {
   /** The last result for the current object. */
   info: SegmentInfo | undefined
   domain: SegmentDomain
-  /** The tile the service holds, from the last result; kept across objects until `reset`. */
-  tile: SegmentTile | undefined
+  /** The window the service holds on the GPU, from the last result; kept across objects until `reset`. */
+  window: SegmentWindow | undefined
+  /** How far the service has prepared the plot; undefined when it can't be reached. */
+  map: SegmentMap | undefined
 }
 
 export type SegmentHandlers = {
   /** Asks the server for the object's points. */
   segment(clicks: readonly number[], domain: SegmentDomain): Promise<SegmentResult>
+  /** Asks the server to prepare the plot for the scan type, and for the progress. */
+  prepare(domain: SegmentDomain): Promise<SegmentMap>
   /** Shows the object's points; `replace` means they take the place of its previous result. */
   apply(points: Uint32Array, op: SelectionOp, replace: boolean): void
   /** Takes the object's result back out of the selection. */
@@ -63,12 +72,16 @@ function storedDomain(): SegmentDomain {
 
 export class Segmenter {
   readonly state = createStore<SegmentState>({
-    tool: false, clicks: [], op: 'replace', busy: false, info: undefined, domain: storedDomain(), tile: undefined,
+    tool: false, clicks: [], op: 'replace', busy: false, info: undefined, domain: storedDomain(), window: undefined,
+    map: undefined,
   })
   /** Whether the current object's result is in the selection. */
   private applied = false
   /** Counts requests, so only the answer to the latest one is shown. */
   private serial = 0
+  /** Counts progress requests, so only the latest one goes on. */
+  private mapSerial = 0
+  private mapTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(private readonly handlers: SegmentHandlers) {}
 
@@ -88,8 +101,26 @@ export class Segmenter {
       // Not remembered then.
     }
     this.state.set({ domain })
+    void this.prepare()
     // The current object is computed again in the new domain.
     if (this.active) void this.request()
+  }
+
+  /** Has the plot prepared for the current scan type, then follows the progress until it is done. */
+  async prepare() {
+    const serial = ++this.mapSerial
+    clearTimeout(this.mapTimer)
+    const previous = this.state.get().map
+    try {
+      const map = await this.handlers.prepare(this.state.get().domain)
+      if (serial !== this.mapSerial) return
+      this.state.set({ map })
+      if (map.state === 'failed' && previous?.state !== 'failed') this.handlers.error(map.error ?? 'SNAP could not prepare the plot.')
+      if (map.state === 'planning' || map.state === 'building') this.mapTimer = setTimeout(() => void this.prepare(), POLL_MS)
+    } catch {
+      // The service isn't running: the tool says so when it is turned on, and a click tries again.
+      if (serial === this.mapSerial) this.state.set({ map: undefined })
+    }
   }
 
   /** A click on `point`. `op` only counts for the first click of an object. */
@@ -126,10 +157,12 @@ export class Segmenter {
     this.finish()
   }
 
-  /** Forgets the object and the tile, for another plot. */
+  /** Forgets the object, the window and the progress, for another plot. */
   reset() {
     this.finish()
-    this.state.set({ tile: undefined })
+    this.mapSerial++
+    clearTimeout(this.mapTimer)
+    this.state.set({ window: undefined, map: undefined })
   }
 
   private async request() {
@@ -141,7 +174,9 @@ export class Segmenter {
       if (serial !== this.serial) return
       this.handlers.apply(points, op, this.applied)
       this.applied = true
-      this.state.set({ busy: false, info, tile: info.tile })
+      this.state.set({ busy: false, info, window: info.window })
+      // A click prepares the plot too, for example again after a failure: follow it.
+      if (this.state.get().map?.state !== 'ready') void this.prepare()
     } catch (error) {
       if (serial !== this.serial) return
       this.handlers.error(error instanceof Error ? error.message : 'Segmenting failed.')
@@ -169,9 +204,30 @@ export async function requestSegment(id: string, clicks: readonly number[], doma
   return { points: new Uint32Array(await response.arrayBuffer()), info }
 }
 
+/** Asks the server to prepare plot `id` for the Segment tool, and for the progress. */
+export async function requestMap(id: string, domain: SegmentDomain): Promise<SegmentMap> {
+  const response = await fetch('/api/plots/' + id + '/segment/map', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ domain }),
+  })
+  if (!response.ok) {
+    const data = await response.json().catch(() => undefined)
+    throw new RequestError(data?.error ?? 'The local server could not reach SNAP.', response.status)
+  }
+  return await response.json() as SegmentMap
+}
+
 /** A short line about the result, such as "4,178 points · 96 % sure". */
 export function describeResult(info: SegmentInfo, format: (value: number) => string) {
   const parts = [format(info.points) + ' points', Math.round(info.score * 100) + ' % sure']
-  if (info.preparedSeconds !== null) parts.push(Math.round(info.tile.side) + ' m tile in ' + info.preparedSeconds.toFixed(1) + ' s')
+  if (info.waitSeconds !== null && info.waitSeconds >= 0.5) parts.push('waited ' + info.waitSeconds.toFixed(1) + ' s')
   return parts.join(' · ')
+}
+
+/** The progress of preparing the plot, such as "preparing 6 / 12", while it isn't ready. */
+export function describeMap(map: SegmentMap | undefined) {
+  if (!map || map.state === 'ready') return undefined
+  if (map.state === 'failed') return 'not prepared, a click tries again'
+  return map.total ? 'preparing ' + map.done + ' / ' + map.total : 'preparing…'
 }

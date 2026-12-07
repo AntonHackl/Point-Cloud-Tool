@@ -36,12 +36,13 @@ The plot ID is the first 16 hex characters of the SHA-256 fingerprint of the LAZ
 
 ### Segment
 
-The Segment tool's requests go to the server, which passes them to the SNAP service (`sam/service.py`, see [sam/README.md](../sam/README.md)) at `POINT_CLOUD_SAM_URL`, else `http://127.0.0.1:{POINT_CLOUD_SAM_PORT}`, else the server's port + 100. The first request for a plot sends the service its positions. The service keeps the tile it prepared for the last object, so further clicks in it are fast.
+The Segment tool's requests go to the server, which passes them to the SNAP service (`sam/service.py`, see [sam/README.md](../sam/README.md)) at `POINT_CLOUD_SAM_URL`, else `http://127.0.0.1:{POINT_CLOUD_SAM_PORT}`, else the server's port + 100. The first request for a plot sends the service its positions; the service holds one plot. It prepares the plot in the background (it runs the model's backbone over all of it, tile by tile), so clicks only need the model's small decoder.
 
 | Method and path | Response |
 |---|---|
 | `GET /api/segment/status` | [`SegmentStatus`](../web/src/api-types/SegmentStatus.ts): whether the service answers, and its GPU |
-| `POST /api/plots/{id}/segment` | Body: [`SegmentRequest`](../web/src/api-types/SegmentRequest.ts) JSON: every click on one object as point indices, and the scan type. `u32` indices of the object's points, with [`SegmentInfo`](../web/src/api-types/SegmentInfo.ts) JSON in the `x-segment-info` header. 400 for invalid clicks or clicks too far apart for one tile, 502 when the service fails, 503 when it isn't running |
+| `POST /api/plots/{id}/segment/map` | Body: [`SegmentMapRequest`](../web/src/api-types/SegmentMapRequest.ts) JSON, the scan type. Starts preparing the plot unless the service is already, and answers the progress as [`SegmentMap`](../web/src/api-types/SegmentMap.ts): the state, tiles done, and why it failed. Asking again doesn't restart a failed plot; a click does. The viewer asks when a plot opens and then every second until it is ready. 502 when the service fails, 503 when it isn't running |
+| `POST /api/plots/{id}/segment` | Body: [`SegmentRequest`](../web/src/api-types/SegmentRequest.ts) JSON: every click on one object as point indices, and the scan type. `u32` indices of the object's points, with [`SegmentInfo`](../web/src/api-types/SegmentInfo.ts) JSON in the `x-segment-info` header. A click before the plot is prepared waits for its part. 400 for invalid clicks, clicks too far apart for one window, or when another plot or scan type took this one's place meanwhile; 502 when the service fails or the plot couldn't be prepared (the message says why), 503 when it isn't running |
 
 ## Per-point data
 

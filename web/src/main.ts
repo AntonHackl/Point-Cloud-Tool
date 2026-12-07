@@ -18,7 +18,7 @@ import { InstanceEdits } from './instance-edits'
 import { Brush, radiusAt, sliderPosition } from './brush'
 import { Lasso } from './lasso'
 import { operationFor, type SelectionOp } from './polygon'
-import { describeResult, DOMAINS, requestSegment, Segmenter, type SegmentDomain } from './segment'
+import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, Segmenter, type SegmentDomain } from './segment'
 import type { SegmentStatus } from './api-types/SegmentStatus'
 import { createStore } from './store'
 import { Toasts } from './toasts'
@@ -29,7 +29,7 @@ import type {
 import { Viewport } from './viewport'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
-/** `?debug` in the URL shows the frame rate and the Segment tool's tile. */
+/** `?debug` in the URL shows the frame rate and, in the Segment tool, the prepared tiles and the click window. */
 const debug = new URLSearchParams(location.search).has('debug')
 const GREY: [number, number, number] = [133, 144, 153]
 /** How far eye-dome lighting looks for depth edges, in CSS pixels. */
@@ -215,13 +215,21 @@ try {
       if (!cloud) return Promise.reject(Error('No plot is open.'))
       return requestSegment(cloud.id, clicks, domain)
     },
+    prepare: domain => {
+      if (!cloud) return Promise.reject(Error('No plot is open.'))
+      return requestMap(cloud.id, domain)
+    },
     apply: (points, op, replace) => showLassoCount(viewport.applyPoints(points, op, replace)),
     remove: () => showLassoCount(viewport.removeLastPoints()),
     error: message => warn(message),
   })
-  segmenter.state.subscribe(({ clicks, tile, tool }) => {
+  segmenter.state.subscribe(({ clicks, window, map, tool }) => {
     viewport.setMarkers(clicks)
-    viewport.setTileBox(debug && tool ? tile : undefined)
+    viewport.setOutlines(debug && tool ? [
+      // The prepared tiles in blue, the window on the GPU in yellow.
+      ...(map?.tiles ?? []).filter(tile => tile.done).map(tile => ({ ...tile, color: 0x4da3ff })),
+      ...(window ? [{ ...window, color: 0xffc94d }] : []),
+    ] : [])
     renderUi()
   })
   segmentDomain.replaceChildren(...DOMAINS.map(({ value, label, title }) => {
@@ -550,8 +558,10 @@ function renderHint() {
     parts.push(['Click', 'add a corner'], ['Right-click / Enter', 'finish'], ['Click 1st corner', 'close'],
       ['Backspace', 'remove corner'], ['Esc', 'cancel'])
   } else if (segmentTool()) {
-    const { op, busy, info, clicks } = segmenter!.state.get()
+    const { op, busy, info, clicks, map } = segmenter!.state.get()
     title = clicks.length && op === 'add' ? 'Segment +' : clicks.length && op === 'subtract' ? 'Segment −' : 'Segment'
+    const progress = describeMap(map)
+    if (progress) title += ' · ' + progress
     if (busy) title += ' · working…'
     else if (info && clicks.length) title += ' · ' + describeResult(info, value => counts.format(value))
     if (clicks.length) {
@@ -1745,6 +1755,8 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     // A distance from one plot rarely suits another.
     setFarLimit(undefined)
     cloud = dataset
+    // SNAP prepares the plot in the background, so the Segment tool's clicks are quick.
+    void segmenter?.prepare()
     autosaver.reset()
     editQueue.reset(url + '/edits', dataset.editSeq)
     toasts.clear()

@@ -34,18 +34,18 @@ pub struct SegmentRequest {
     pub domain: SegmentDomain,
 }
 
-/// The tile around the clicks that the model saw.
+/// The window around the clicks that the model looked at: the part of the prepared plot it
+/// moved to the GPU for this object.
 #[derive(Deserialize, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
-pub struct SegmentTile {
-    /// Side of the square tile in metres.
+pub struct SegmentWindow {
+    /// Side of the square window in metres.
     pub side: f64,
     /// Grid cells, the points the model works on.
     pub cells: u32,
     pub points: u32,
-    /// The box the tile's points fill, in the coordinates of `positions`: the square clipped
-    /// to the points, over their full height.
+    /// The box the window's points fill, in the coordinates of `positions`.
     pub min: [f64; 3],
     pub max: [f64; 3],
 }
@@ -59,10 +59,57 @@ pub struct SegmentInfo {
     pub score: f64,
     pub points: u32,
     pub clicks: u32,
-    pub tile: SegmentTile,
-    /// Seconds spent preparing a new tile, if this request needed one.
-    pub prepared_seconds: Option<f64>,
+    pub window: SegmentWindow,
+    /// Seconds spent opening a new window, including waiting for its part of the plot to be
+    /// prepared, if this request needed one.
+    pub wait_seconds: Option<f64>,
     pub segment_seconds: f64,
+}
+
+/// The body of `POST /api/plots/{id}/segment/map`.
+#[derive(Deserialize, Serialize, TS)]
+#[ts(export)]
+pub struct SegmentMapRequest {
+    #[serde(default)]
+    pub domain: SegmentDomain,
+}
+
+#[derive(Clone, Copy, Debug, Deserialize, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SegmentMapState {
+    /// Thinning the plot and planning its tiles.
+    Planning,
+    Building,
+    Ready,
+    Failed,
+}
+
+/// A tile of the prepared plot: the part whose features it gives.
+#[derive(Deserialize, Serialize, TS)]
+#[ts(export)]
+pub struct SegmentMapTile {
+    /// In the coordinates of `positions`.
+    pub min: [f64; 3],
+    pub max: [f64; 3],
+    pub done: bool,
+}
+
+/// How far the SNAP service has prepared a plot: it runs the model's backbone over the whole
+/// plot in the background, tile by tile, so clicks only need the small decoder.
+#[derive(Deserialize, Serialize, TS)]
+#[ts(export)]
+pub struct SegmentMap {
+    pub domain: SegmentDomain,
+    pub state: SegmentMapState,
+    /// Tiles done, of `total`.
+    pub done: u32,
+    pub total: u32,
+    /// Why preparing failed. A click tries again.
+    pub error: Option<String>,
+    /// Seconds since preparing started, or how long it took.
+    pub seconds: f64,
+    pub tiles: Vec<SegmentMapTile>,
 }
 
 /// The answer of `GET /api/segment/status`.
@@ -165,22 +212,7 @@ impl Snap {
         plot: &PlotPoints<'_>,
         request: &SegmentRequest,
     ) -> Result<(Bytes, SegmentInfo), SegmentError> {
-        let body =
-            serde_json::to_vec(request).map_err(|error| SegmentError::Failed(error.to_string()))?;
-        let url = format!("{}/clouds/{}/segment", self.base, plot.id);
-        let mut response = self.post(&url, body.clone()).await?;
-        if response.status() == reqwest::StatusCode::NOT_FOUND {
-            // The service doesn't have this plot yet, or has dropped it: send its positions.
-            self.preload(plot).await?;
-            response = self.post(&url, body).await?;
-        }
-        let status = response.status();
-        if status == reqwest::StatusCode::BAD_REQUEST {
-            return Err(SegmentError::Invalid(error_text(response).await));
-        }
-        if !status.is_success() {
-            return Err(SegmentError::Failed(error_text(response).await));
-        }
+        let response = self.post(plot, "segment", request).await?;
         let info = response
             .headers()
             .get("x-snap")
@@ -202,8 +234,21 @@ impl Snap {
         Ok((points, info))
     }
 
-    /// Sends a plot's positions to the service ahead of the first click, if it is running.
-    pub async fn preload(&self, plot: &PlotPoints<'_>) -> Result<(), SegmentError> {
+    /// Starts preparing the plot for the scan type unless the service is already, and returns
+    /// its progress.
+    pub async fn map(
+        &self,
+        plot: &PlotPoints<'_>,
+        request: &SegmentMapRequest,
+    ) -> Result<SegmentMap, SegmentError> {
+        let response = self.post(plot, "map", request).await?;
+        read_json(response).await.map_err(|error| {
+            SegmentError::Failed(format!("The SNAP service answered oddly: {error}"))
+        })
+    }
+
+    /// Sends a plot's positions to the service; it then holds this plot instead of the last.
+    async fn upload(&self, plot: &PlotPoints<'_>) -> Result<(), SegmentError> {
         let upload = self
             .client
             .put(format!("{}/clouds/{}", self.base, plot.id))
@@ -218,14 +263,39 @@ impl Snap {
         Ok(())
     }
 
-    async fn post(&self, url: &str, body: Vec<u8>) -> Result<reqwest::Response, SegmentError> {
-        self.client
-            .post(url)
-            .header("content-type", "application/json")
-            .body(body)
-            .send()
-            .await
-            .map_err(connection)
+    /// Posts `request` to `/clouds/{id}/{path}`, sending the plot's positions first when the
+    /// service doesn't have them. Errors become `SegmentError`s.
+    async fn post(
+        &self,
+        plot: &PlotPoints<'_>,
+        path: &str,
+        request: &impl Serialize,
+    ) -> Result<reqwest::Response, SegmentError> {
+        let body =
+            serde_json::to_vec(request).map_err(|error| SegmentError::Failed(error.to_string()))?;
+        let url = format!("{}/clouds/{}/{path}", self.base, plot.id);
+        let send = |body: Vec<u8>| {
+            self.client
+                .post(&url)
+                .header("content-type", "application/json")
+                .body(body)
+                .send()
+        };
+        let mut response = send(body.clone()).await.map_err(connection)?;
+        if response.status() == reqwest::StatusCode::NOT_FOUND {
+            // The service doesn't have this plot yet, or holds another one now: send its positions.
+            self.upload(plot).await?;
+            response = send(body).await.map_err(connection)?;
+        }
+        let status = response.status();
+        // Wrong clicks, or another plot or scan type took this one's place meanwhile.
+        if status == reqwest::StatusCode::BAD_REQUEST || status == reqwest::StatusCode::CONFLICT {
+            return Err(SegmentError::Invalid(error_text(response).await));
+        }
+        if !status.is_success() {
+            return Err(SegmentError::Failed(error_text(response).await));
+        }
+        Ok(response)
     }
 }
 
@@ -329,11 +399,27 @@ mod tests {
                         }
                         let points: Vec<u8> = fake.answer.iter().flat_map(|point| point.to_le_bytes()).collect();
                         let info = format!(
-                            r#"{{"score": 0.9, "points": {}, "clicks": {}, "tile": {{"side": 10.0, "cells": 3, "points": 4, "min": [0, 0, 0], "max": [1, 1, 1]}}, "preparedSeconds": null, "segmentSeconds": 0.01}}"#,
+                            r#"{{"score": 0.9, "points": {}, "clicks": {}, "window": {{"side": 10.0, "cells": 3, "points": 4, "min": [0, 0, 0], "max": [1, 1, 1]}}, "waitSeconds": null, "segmentSeconds": 0.01}}"#,
                             fake.answer.len(),
                             request.clicks.len()
                         );
                         ([("x-snap", info)], points).into_response()
+                    },
+                ),
+            )
+            .route(
+                "/clouds/{id}/map",
+                post(
+                    |State(fake): State<Arc<Mutex<Fake>>>, Path(id): Path<String>| async move {
+                        if !fake.lock().unwrap().uploads.iter().any(|(uploaded, _)| *uploaded == id) {
+                            return (StatusCode::NOT_FOUND, r#"{"error": "Unknown cloud."}"#).into_response();
+                        }
+                        (
+                            [("content-type", "application/json")],
+                            r#"{"domain": "Outdoor", "state": "building", "done": 1, "total": 2, "error": null, "seconds": 1.5,
+                                "tiles": [{"min": [0, 0, 0], "max": [1, 1, 1], "done": true}, {"min": [1, 0, 0], "max": [2, 1, 1], "done": false}]}"#,
+                        )
+                            .into_response()
                     },
                 ),
             )
@@ -375,6 +461,28 @@ mod tests {
             assert_eq!(points(&bytes), [0, 2]);
             assert_eq!(info.points, 2);
         }
+        assert_eq!(fake.lock().unwrap().uploads, [("abc".to_owned(), 48)]);
+    }
+
+    #[tokio::test]
+    async fn starts_preparing_a_plot_and_reads_the_progress() {
+        let fake = Arc::new(Mutex::new(Fake::default()));
+        let snap = Snap::new(&fake_service(Arc::clone(&fake)).await);
+        let positions = Bytes::from(vec![0; 4 * 12]);
+        let plot = PlotPoints {
+            id: "abc",
+            positions: &positions,
+            point_count: 4,
+        };
+        let request = SegmentMapRequest {
+            domain: SegmentDomain::Outdoor,
+        };
+        for _ in 0..2 {
+            let map = snap.map(&plot, &request).await.ok().unwrap();
+            assert_eq!(map.state, SegmentMapState::Building);
+            assert_eq!((map.done, map.total, map.tiles.len()), (1, 2, 2));
+        }
+        // The positions went once, when the service didn't know the plot.
         assert_eq!(fake.lock().unwrap().uploads, [("abc".to_owned(), 48)]);
     }
 
@@ -428,10 +536,10 @@ mod tests {
     #[test]
     fn reads_the_service_info() {
         let info: SegmentInfo = serde_json::from_str(
-            r#"{"score": 0.959, "points": 4178, "clicks": 1, "tile": {"side": 100.0, "cells": 841763, "points": 5227305, "min": [-20, -20, -3], "max": [20, 20, 12]}, "preparedSeconds": null, "segmentSeconds": 0.114}"#,
+            r#"{"score": 0.959, "points": 4178, "clicks": 1, "window": {"side": 100.0, "cells": 841763, "points": 5227305, "min": [-20, -20, -3], "max": [20, 20, 12]}, "waitSeconds": null, "segmentSeconds": 0.114}"#,
         )
         .unwrap();
         assert_eq!(info.points, 4178);
-        assert!(info.prepared_seconds.is_none());
+        assert!(info.wait_seconds.is_none());
     }
 }
