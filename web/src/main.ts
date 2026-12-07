@@ -167,9 +167,14 @@ let quickMove = false
 let scope: { points: Uint32Array; mask: Uint8Array } | undefined
 /** The lasso and the brush add context points to the scope. */
 let extending = false
-/** The context is hidden: by the Hide button, or while G is held. */
-let contextHidden = false
+/**
+ * The context shows, faded, around the isolation: switched on by tapping G or the
+ * Context button. Holding G flips it while held; extending always shows it.
+ */
+let contextShown = false
 let contextHeld = false
+/** When G went down, to tell a tap from a hold. */
+let contextPressed = 0
 /** Highlight the points the open edit changes. */
 let showingChanges = false
 /** The commit or step of the history drawer under the pointer, whose points are highlighted. */
@@ -310,18 +315,14 @@ try {
     viewportContainer.focus({ preventScroll: true })
   })
   element('extend-scope').addEventListener('click', toggleExtend)
-  element('hide-context').addEventListener('click', () => {
-    contextHidden = !contextHidden
-    applyContext()
-  })
+  element('show-context').addEventListener('click', () => setContextShown(!contextShown))
   element('context-opacity').addEventListener('input', event => {
-    contextHidden = false
     display.set({ contextStrength: clampContextStrength(Number((event.target as HTMLInputElement).value)) })
   })
   window.addEventListener('keyup', event => {
-    if (event.key.toLowerCase() === 'g' && contextHeld) holdContext(false)
+    if (event.key.toLowerCase() === 'g' && contextHeld) releaseContext(performance.now() - contextPressed < TAP_MS)
   })
-  window.addEventListener('blur', () => { if (contextHeld) holdContext(false) })
+  window.addEventListener('blur', () => { if (contextHeld) releaseContext(false) })
   element('show-changes').addEventListener('click', toggleShowChanges)
   historyList.addEventListener('pointerover', event => {
     const item = historyItemAt(event.target as HTMLElement)
@@ -498,20 +499,45 @@ function showDisplay(settings: DisplaySettings) {
   applyContext()
 }
 
-/** Draws the context faded as set, or not at all while it is hidden. */
-function applyContext() {
-  const { contextStrength } = display.get()
-  viewport.setContextStrength(contextHidden || contextHeld ? 0 : contextStrength)
-  const slider = element<HTMLInputElement>('context-opacity')
-  if (Number(slider.value) !== contextStrength) slider.value = String(contextStrength)
-  element('hide-context').setAttribute('aria-pressed', String(contextHidden || contextHeld))
+/** A press of G shorter than this switches the context on or off; a longer one only shows it while held. */
+const TAP_MS = 250
+
+/** Whether the context shows now: as switched, flipped while G is held, and always while extending. */
+function contextVisible() {
+  return extending || contextShown !== contextHeld
 }
 
-/** G: hides the context while the key is held. */
-function holdContext(held: boolean) {
-  contextHeld = held
+/** Draws the context faded as set, or not at all while it doesn't show. */
+function applyContext() {
+  const { contextStrength } = display.get()
+  const visible = contextVisible()
+  viewport.setContextStrength(visible ? contextStrength : 0)
+  const slider = element<HTMLInputElement>('context-opacity')
+  if (Number(slider.value) !== contextStrength) slider.value = String(contextStrength)
+  element('show-context').setAttribute('aria-pressed', String(visible))
+  element('context-options').hidden = !visible
+}
+
+/** Switches the context on or off, as tapping G or the Context button does. */
+function setContextShown(shown: boolean) {
+  contextShown = shown
   applyContext()
 }
+
+/** G went down: flips the context until it comes up. */
+function pressContext() {
+  contextHeld = true
+  contextPressed = performance.now()
+  applyContext()
+}
+
+/** G came up: a tap keeps the flip, a hold undoes it. */
+function releaseContext(tap: boolean) {
+  contextHeld = false
+  if (tap) contextShown = !contextShown
+  applyContext()
+}
+
 
 /** D: highlights the points the open edit changes, or stops. */
 function toggleShowChanges() {
@@ -704,7 +730,7 @@ function renderHint() {
   } else {
     title = 'View'
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'hold to hide the rest'] as [string, string]] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'] as [string, string]] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
   if (extending && !moveSelection) {
@@ -1486,14 +1512,14 @@ function setScope(points: Uint32Array | undefined) {
     scope = { points, mask }
   } else {
     scope = undefined
-    if (contextHidden) {
-      contextHidden = false
-      applyContext()
-    }
     if (extending) {
       extending = false
       showLassoCount(viewport.setContextSelectable(false))
     }
+    // The next isolation starts with only the isolated points.
+    contextShown = false
+    contextHeld = false
+    applyContext()
   }
   updateVisibility()
 }
@@ -1543,11 +1569,8 @@ function endIsolation() {
 function toggleExtend() {
   if (!scope && !extending) return
   extending = !extending
-  if (extending && contextHidden) {
-    // Faded points must be seen to be picked up.
-    contextHidden = false
-    applyContext()
-  }
+  // Faded points must be seen to be picked up; when extending ends, the context shows as before.
+  applyContext()
   showLassoCount(viewport.setContextSelectable(extending))
   if (extending && !lassoTool() && !brushTool()) setTool('lasso')
   renderUi()
@@ -2128,6 +2151,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     hiddenPoints = undefined
     scope = undefined
     extending = false
+    contextShown = false
     viewport.setContextSelectable(false)
     const session = dataset.session ?? undefined
     for (const field of dataset.fields) {
@@ -2618,7 +2642,7 @@ function registerCommands() {
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || !!activeGroup) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
-    { id: 'hide-context', keys: ['g'], label: 'Hide the rest of the cloud while held', enabled: () => !!scope && !contextHeld, run: () => holdContext(true) },
+    { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },
     { id: 'extend', keys: ['e'], label: 'Extend the isolated scope on / off', enabled: () => (!!scope || extending) && !drafting(), run: toggleExtend },
     { id: 'hide-others', keys: [], label: 'Hide everything except the selection', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
     { id: 'frame', keys: ['f'], label: 'Frame the selection or instance', enabled: () => !!cloud && !opening && !drafting(), run: frameView },

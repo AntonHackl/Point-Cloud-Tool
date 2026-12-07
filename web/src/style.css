@@ -187,9 +187,12 @@ kbd {
 .hidden-chip { justify-self: center; display: flex; align-items: center; gap: .6rem; padding: .3rem .35rem .3rem .75rem; border: 1px solid var(--line); border-radius: 999px; background: var(--raised); font-size: .88rem; font-variant-numeric: tabular-nums; }
 .hidden-chip button { padding: .15rem .6rem; border-radius: 999px; color: var(--accent); }
 .scope-chip { border-color: #3a5a58; }
+#scope-text { white-space: nowrap; }
 .scope-chip button[aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0d2a22; }
-.context-opacity { display: flex; align-items: center; gap: .4rem; color: var(--muted); }
-.context-opacity input { width: 5.5rem; }
+.context-options { display: flex; align-items: center; gap: .5rem; }
+.context-options[hidden] { display: none; }
+.context-options input { width: 5.5rem; }
+
 .status[data-error="true"], .gpu-warning { background: var(--error-bg); color: var(--error); }
 .transaction-bar {
   display: grid;

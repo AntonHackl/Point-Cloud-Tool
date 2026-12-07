@@ -160,8 +160,10 @@
         </div>
         <div id="scope-chip" class="hidden-chip scope-chip" role="status" hidden>
           <span id="scope-text"></span>
-          <label class="context-opacity" title="How visible the rest of the cloud is">Context <input id="context-opacity" type="range" min="0" max="1" step="0.05" aria-label="How visible the rest of the cloud is"></label>
-          <button id="hide-context" type="button" aria-pressed="false" aria-keyshortcuts="G" title="Hide the rest of the cloud (hold G to hide it for a moment)">Hide <kbd aria-hidden="true">G</kbd></button>
+          <button id="show-context" type="button" aria-pressed="false" aria-keyshortcuts="G" title="Show the rest of the cloud faded around the isolation (tap G; hold G to show it while held)">Context <kbd aria-hidden="true">G</kbd></button>
+          <span id="context-options" class="context-options" hidden>
+            <input id="context-opacity" type="range" min="0" max="1" step="0.05" aria-label="How visible the context is" title="How visible the context is">
+          </span>
           <button id="extend-scope" type="button" aria-pressed="false" aria-keyshortcuts="E" title="Lasso or brush faded points to add them to the scope (E)">Extend <kbd aria-hidden="true">E</kbd></button>
           <button id="end-scope" type="button" aria-keyshortcuts="Shift+H" title="Show the whole cloud again (Shift+H with nothing selected)">End</button>
         </div>
