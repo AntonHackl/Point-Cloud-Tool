@@ -1,6 +1,8 @@
 //! The Segment tool's link to the SNAP service (`sam/service.py`), a separate Python process
 //! that runs the model on the GPU. The browser only talks to this server.
 
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -133,8 +135,7 @@ pub enum SegmentError {
     Failed(String),
 }
 
-pub const NOT_RUNNING: &str =
-    "The SNAP service isn't running. Start it with scripts/t3-dev.ps1 sam (see sam/README.md).";
+pub const NOT_RUNNING: &str = "The SNAP service isn't running. The server starts it once it is set up as described in sam/README.md; it may still be loading.";
 
 /// What the service needs to know about a plot.
 pub struct PlotPoints<'a> {
@@ -154,13 +155,8 @@ impl Snap {
     /// POINT_CLOUD_SAM_URL, else 127.0.0.1 at POINT_CLOUD_SAM_PORT, else POINT_CLOUD_PORT + 100,
     /// the same default as the service.
     pub fn from_env(server_port: u16) -> Self {
-        let base = std::env::var("POINT_CLOUD_SAM_URL").unwrap_or_else(|_| {
-            let port = std::env::var("POINT_CLOUD_SAM_PORT")
-                .ok()
-                .and_then(|value| value.parse::<u16>().ok())
-                .unwrap_or(server_port.saturating_add(100));
-            format!("http://127.0.0.1:{port}")
-        });
+        let base = std::env::var("POINT_CLOUD_SAM_URL")
+            .unwrap_or_else(|_| format!("http://127.0.0.1:{}", service_port(server_port)));
         Self::new(&base)
     }
 
@@ -296,6 +292,99 @@ impl Snap {
             return Err(SegmentError::Failed(error_text(response).await));
         }
         Ok(response)
+    }
+}
+
+/// The port of this server's own SNAP service: POINT_CLOUD_SAM_PORT, else the server's + 100.
+fn service_port(server_port: u16) -> u16 {
+    std::env::var("POINT_CLOUD_SAM_PORT")
+        .ok()
+        .and_then(|value| value.parse::<u16>().ok())
+        .unwrap_or(server_port.saturating_add(100))
+}
+
+/// Starts the SNAP service (`sam/service.py`) next to the server, so the Segment tool works
+/// without starting it by hand. Nothing happens when POINT_CLOUD_SAM is `off`, when
+/// POINT_CLOUD_SAM_URL names another service, when one already answers at its port, or when
+/// `sam/` isn't set up. The service stops with the server: it watches the server's process and
+/// exits when it ends, however it ends, even when it is killed.
+pub async fn start_service(server_port: u16, executable: &Path) {
+    if std::env::var("POINT_CLOUD_SAM").is_ok_and(|value| value.eq_ignore_ascii_case("off"))
+        || std::env::var_os("POINT_CLOUD_SAM_URL").is_some()
+    {
+        return;
+    }
+    let port = service_port(server_port);
+    if Snap::from_env(server_port).status().await.available {
+        println!("SNAP: using the service already running at port {port}");
+        return;
+    }
+    let Some((directory, python)) = service_dir(executable) else {
+        println!("SNAP: not set up, so the Segment tool is off (see sam/README.md)");
+        return;
+    };
+    let spawned = tokio::process::Command::new(&python)
+        .arg("service.py")
+        .arg("--port")
+        .arg(port.to_string())
+        .arg("--parent")
+        .arg(std::process::id().to_string())
+        .current_dir(&directory)
+        // Deprecation warnings from SNAP's dependencies are noise here.
+        .env("PYTHONWARNINGS", "ignore")
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true)
+        .spawn();
+    let mut child = match spawned {
+        Ok(child) => child,
+        Err(error) => {
+            eprintln!("SNAP: could not start {}: {error}", python.display());
+            return;
+        }
+    };
+    println!("SNAP: starting the service at port {port}");
+    if let Some(output) = child.stdout.take() {
+        tokio::spawn(forward(output));
+    }
+    if let Some(output) = child.stderr.take() {
+        tokio::spawn(forward(output));
+    }
+    // The task owns the process, so it is also killed when the server exits normally.
+    tokio::spawn(async move {
+        match child.wait().await {
+            Ok(status) => eprintln!("SNAP: the service stopped ({status})"),
+            Err(error) => eprintln!("SNAP: lost the service: {error}"),
+        }
+    });
+}
+
+/// `sam/` with its virtual environment's Python, next to the server or in the source checkout.
+fn service_dir(executable: &Path) -> Option<(PathBuf, PathBuf)> {
+    let python = if cfg!(windows) {
+        ".venv/Scripts/python.exe"
+    } else {
+        ".venv/bin/python"
+    };
+    executable
+        .ancestors()
+        .skip(1)
+        .chain(std::iter::once(Path::new(env!("CARGO_MANIFEST_DIR"))))
+        .map(|directory| directory.join("sam"))
+        .find(|sam| sam.join("service.py").is_file() && sam.join(python).is_file())
+        .map(|sam| {
+            let python = sam.join(python);
+            (sam, python)
+        })
+}
+
+/// Prints the service's output in the server's console.
+async fn forward(output: impl tokio::io::AsyncRead + Unpin) {
+    use tokio::io::AsyncBufReadExt;
+    let mut lines = tokio::io::BufReader::new(output).lines();
+    while let Ok(Some(line)) = lines.next_line().await {
+        println!("SNAP: {line}");
     }
 }
 

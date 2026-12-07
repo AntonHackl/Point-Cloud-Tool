@@ -18,13 +18,19 @@ The checkpoint is SNAP-C (199 MB), the model trained on all domains together.
 
 ## The SNAP service
 
-The Segment tool needs this service running next to the Point Cloud Tool's server:
+The Segment tool needs this service running next to the Point Cloud Tool's server. Once `sam/.venv` is set up (above), **the server starts it** with that environment's Python and prints its output with a `SNAP:` prefix. The service watches the server's process and stops when it ends, however it ends, even when it is killed. The server doesn't start it when:
+
+- `POINT_CLOUD_SAM=off` is set: the server runs without it, and the Segment tool says the service isn't running. Use this when you don't need the tool, since the service holds about 1 GB of GPU memory, up to 3.5 GB while it prepares a plot, and each checkout's server starts its own.
+- `POINT_CLOUD_SAM_URL` names a service elsewhere.
+- A service already answers at its port, for example one started by hand: the server uses it.
+
+To run it by hand, for example to try changes to it without restarting the server:
 
 ```powershell
 powershell -File scripts/t3-dev.ps1 sam      # from the repository root; or: cd sam; uv run service.py
 ```
 
-It loads the model (about a second), then listens on `127.0.0.1` at `POINT_CLOUD_SAM_PORT`, else the server's `POINT_CLOUD_PORT` + 100 (3100 for the default 3000, 3102 in a worktree with 3002), so each checkout's server finds its own. Only the server talks to it; see [docs/api.md](../docs/api.md#segment). Stop it with Ctrl+C when you don't need it, since it holds about 1 GB of GPU memory, up to 3.5 GB while it prepares a plot.
+It loads the model (about 10 s with the imports), then listens on `127.0.0.1` at `POINT_CLOUD_SAM_PORT`, else the server's `POINT_CLOUD_PORT` + 100 (3100 for the default 3000, 3102 in a worktree with 3002), so each checkout's server finds its own. Only the server talks to it; see [docs/api.md](../docs/api.md#segment).
 
 How a plot is prepared and a click answered:
 

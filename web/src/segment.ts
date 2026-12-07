@@ -19,6 +19,9 @@ export type { SegmentDomain, SegmentInfo, SegmentMap, SegmentWindow }
 
 /** How often the progress of preparing a plot is asked for. */
 const POLL_MS = 1000
+/** While the SNAP service can't be reached, for example while it still loads after the server started, how often and how many times to ask again. */
+const RETRY_MS = 2000
+const RETRIES = 15
 
 export const DOMAINS: { value: SegmentDomain; label: string; title: string }[] = [
   { value: 'Outdoor', label: 'Outdoor', title: 'Street, terrain and forest scans from the ground or a drone (5 cm grid)' },
@@ -84,6 +87,8 @@ export class Segmenter {
   /** Counts progress requests, so only the latest one goes on. */
   private mapSerial = 0
   private mapTimer: ReturnType<typeof setTimeout> | undefined
+  /** Failed progress requests in a row. */
+  private mapFailures = 0
 
   constructor(private readonly handlers: SegmentHandlers) {}
 
@@ -116,12 +121,16 @@ export class Segmenter {
     try {
       const map = await this.handlers.prepare(this.state.get().domain)
       if (serial !== this.mapSerial) return
+      this.mapFailures = 0
       this.state.set({ map })
       if (map.state === 'failed' && previous?.state !== 'failed') this.handlers.error(map.error ?? 'SNAP could not prepare the plot.')
       if (map.state === 'planning' || map.state === 'building') this.mapTimer = setTimeout(() => void this.prepare(), POLL_MS)
     } catch {
-      // The service isn't running: the tool says so when it is turned on, and a click tries again.
-      if (serial === this.mapSerial) this.state.set({ map: undefined })
+      // The service isn't running, or is still loading: ask again for a while. The tool says so
+      // when it is turned on, and a click tries again.
+      if (serial !== this.mapSerial) return
+      this.state.set({ map: undefined })
+      if (++this.mapFailures <= RETRIES) this.mapTimer = setTimeout(() => void this.prepare(), RETRY_MS)
     }
   }
 
@@ -166,6 +175,7 @@ export class Segmenter {
     this.applied = false
     this.finish()
     this.mapSerial++
+    this.mapFailures = 0
     clearTimeout(this.mapTimer)
     this.state.set({ window: undefined, map: undefined })
   }

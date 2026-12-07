@@ -28,6 +28,7 @@ import argparse
 import json
 import os
 import re
+import sys
 import threading
 import time
 import traceback
@@ -417,12 +418,41 @@ def handler(service: Service):
     return Handler
 
 
+def exit_with(parent: int) -> None:
+    """Exits once process `parent` has ended, however it ended, even when it was killed."""
+    if sys.platform == "win32":
+        import ctypes
+
+        kernel = ctypes.windll.kernel32
+        synchronize, infinite = 0x00100000, 0xFFFFFFFF
+        handle = kernel.OpenProcess(synchronize, False, parent)
+        if handle:
+            kernel.WaitForSingleObject(handle, infinite)
+    else:
+        while True:
+            try:
+                os.kill(parent, 0)
+            except ProcessLookupError:
+                break
+            except PermissionError:
+                pass
+            time.sleep(2)
+    # The output went to the server, so it may be gone too.
+    try:
+        print("The server stopped, so SNAP stops too.", flush=True)
+    finally:
+        os._exit(0)
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--port", type=int, default=default_port())
     parser.add_argument("--checkpoint", type=Path, default=CHECKPOINT)
     parser.add_argument("--max-cells", type=int, default=MAX_CELLS, help="grid cells per tile; lower it on a smaller GPU")
+    parser.add_argument("--parent", type=int, help="exit when this process (the server that started the service) ends")
     args = parser.parse_args()
+    if args.parent:
+        threading.Thread(target=exit_with, args=(args.parent,), daemon=True).start()
     if not args.checkpoint.exists():
         raise SystemExit(f"No checkpoint at {args.checkpoint}. See sam/README.md for the download.")
     service = Service.load(args.checkpoint, args.max_cells)

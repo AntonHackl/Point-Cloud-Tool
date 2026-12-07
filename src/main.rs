@@ -301,6 +301,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         "Point Cloud Tool is running at http://{}",
         listener.local_addr()?
     );
+    let executable = std::env::current_exe()?;
+    tokio::spawn(async move { segment::start_service(port, &executable).await });
     axum::serve(listener, app).await?;
     Ok(())
 }

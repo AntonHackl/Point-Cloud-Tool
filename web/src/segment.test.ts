@@ -163,6 +163,22 @@ describe('Segmenter.prepare', () => {
     await segmenter.prepare()
     expect(segmenter.state.get().map).toBeUndefined()
     expect(log).toHaveLength(1)
+    segmenter.reset()
+  })
+
+  it('asks again for a while when the service is still loading, then stops', async () => {
+    vi.useFakeTimers()
+    const { segmenter, prepared } = setup([Error('loading'), Error('loading'), map('building', 1, 3)])
+    await segmenter.prepare()
+    await vi.advanceTimersByTimeAsync(4000)
+    expect(segmenter.state.get().map?.state).toBe('building')
+    segmenter.reset()
+
+    const down = setup(Array.from({ length: 40 }, () => Error('not running')))
+    await down.segmenter.prepare()
+    await vi.advanceTimersByTimeAsync(120_000)
+    expect(down.prepared).toHaveLength(16)
+    expect(prepared).toHaveLength(3)
   })
 
   it('prepares again for another scan type', async () => {
