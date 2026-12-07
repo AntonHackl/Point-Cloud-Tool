@@ -1,42 +1,72 @@
 //! Server-side edit state. The viewer sends each edit once as a small operation;
 //! the server applies it to its copy of the labels and appends it to the plot's
 //! edit log. Replaying the log from the original file restores the state.
+//!
+//! Edits form one history per plot, across all fields. A commit is a set of
+//! changes made together; undo and redo move over whole commits. Each commit
+//! keeps which points it changed and their labels before and after, so undoing
+//! and redoing doesn't depend on the tool that made it.
 
 use std::{
     collections::HashMap,
-    io::{self, Read, Write},
+    io::{self, Write},
 };
 
-use serde::{Deserialize, Serialize};
+use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ts_rs::TS;
 
 use crate::cloud::{Cloud, FieldEdits, LabelInfo, LabelRules};
 
-/// One edit as the viewer sends it. Assignments carry their points in a separate
-/// binary part: little-endian `u32` point indices in strictly increasing order.
+/// One edit as the viewer sends it. The points of a commit's assignments follow
+/// one another in a separate binary part: little-endian `u32` point indices,
+/// strictly increasing within each assignment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
-#[serde(rename_all = "camelCase")]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
 pub struct EditOperation {
     /// Position in the plot's edit log, starting at 1.
     #[ts(type = "number")]
     pub seq: u64,
-    #[ts(type = "number")]
-    pub field: usize,
     pub kind: EditKind,
-    /// Destination of an assignment.
+    /// For a commit: what it does, as the history shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
-    pub to: Option<EditTarget>,
+    pub message: Option<String>,
+    /// For a commit: its assignments, applied in order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub changes: Option<Vec<Assignment>>,
+    /// For undo and redo: the ID of the commit to undo or redo, so the viewer and
+    /// the server can't disagree about it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub commit: Option<u64>,
+    /// When the server stored a commit, in milliseconds since the Unix epoch. The
+    /// server sets it; a value from the viewer is ignored.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub time: Option<u64>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
 pub enum EditKind {
-    Assign,
+    Commit,
     Undo,
     Redo,
+}
+
+/// Gives points of one field a label. The points are the next `count` entries of
+/// the request's points part.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct Assignment {
+    #[ts(type = "number")]
+    pub field: usize,
+    pub to: EditTarget,
+    pub count: u32,
 }
 
 /// A label as text, so 64-bit labels stay exact, or the field's unassigned value.
@@ -75,13 +105,16 @@ struct Label {
     color: [u8; 3],
 }
 
-struct Change {
-    points: Vec<u32>,
-    before: Vec<u32>,
-    after: u32,
+/// What one commit did to one field: the points whose group changed, their groups
+/// before, and the group they got.
+pub struct FieldChange {
+    pub field: usize,
+    pub points: Vec<u32>,
+    pub before: Vec<u32>,
+    pub after: u32,
 }
 
-/// The current labels of one edited field, with undo and redo history.
+/// The current labels of one edited field.
 pub struct FieldState {
     original: Vec<u32>,
     groups: Vec<u32>,
@@ -89,12 +122,10 @@ pub struct FieldState {
     labels: Vec<Label>,
     by_text: HashMap<String, u32>,
     rules: LabelRules,
-    undo: Vec<Change>,
-    redo: Vec<Change>,
 }
 
 /// What an assignment resolves to before anything changes.
-enum Destination {
+pub enum Destination {
     Group(u32),
     NewLabel(i128),
 }
@@ -133,13 +164,18 @@ impl FieldState {
             labels,
             by_text,
             rules: cloud.label_rules(field)?,
-            undo: Vec::new(),
-            redo: Vec::new(),
         })
     }
 
     pub fn groups(&self) -> &[u32] {
         &self.groups
+    }
+
+    /// The label of a group as text, or None for unassigned points.
+    pub fn label_text(&self, group: u32) -> Option<&str> {
+        group
+            .checked_sub(1)
+            .map(|index| self.labels[index as usize].text.as_str())
     }
 
     /// Labels in group order with their current point counts.
@@ -165,7 +201,7 @@ impl FieldState {
         self.labels.iter().filter_map(|label| label.value)
     }
 
-    fn destination(&self, target: &EditTarget) -> Result<Destination, EditError> {
+    pub fn destination(&self, target: &EditTarget) -> Result<Destination, EditError> {
         match target {
             EditTarget::Unassigned => {
                 if self.rules.unassigned.is_none() {
@@ -192,106 +228,72 @@ impl FieldState {
         }
     }
 
-    /// Checks an operation without changing anything.
-    fn validate(
-        &self,
-        kind: EditKind,
-        target: Option<&EditTarget>,
-        points: &[u32],
-    ) -> Result<Option<Destination>, EditError> {
-        match kind {
-            EditKind::Undo | EditKind::Redo => {
-                if target.is_some() || !points.is_empty() {
-                    return Err("Undo and redo take no destination or points.".into());
-                }
-                let stack = if kind == EditKind::Undo {
-                    &self.undo
-                } else {
-                    &self.redo
-                };
-                if stack.is_empty() {
-                    return Err(format!(
-                        "There is nothing to {}.",
-                        if kind == EditKind::Undo {
-                            "undo"
-                        } else {
-                            "redo"
-                        }
-                    )
-                    .into());
-                }
-                Ok(None)
-            }
-            EditKind::Assign => {
-                let target = target.ok_or("An assignment needs a destination.")?;
-                if points.is_empty() {
-                    return Err("An assignment needs points.".into());
-                }
-                if points.windows(2).any(|pair| pair[0] >= pair[1])
-                    || *points.last().unwrap() as usize >= self.groups.len()
-                {
-                    return Err("Points must be in increasing order and inside the plot.".into());
-                }
-                Ok(Some(self.destination(target)?))
+    /// The group of a destination. A new label gets the next group.
+    pub fn group_of(&mut self, destination: Destination) -> u32 {
+        match destination {
+            Destination::Group(group) => group,
+            Destination::NewLabel(value) => {
+                let text = value.to_string();
+                self.labels.push(Label {
+                    color: self.rules.color(value),
+                    text: text.clone(),
+                    value: Some(value),
+                    representative: None,
+                });
+                let group = self.labels.len() as u32;
+                self.by_text.insert(text, group);
+                group
             }
         }
     }
 
-    fn apply(&mut self, kind: EditKind, destination: Option<Destination>, points: &[u32]) {
-        match kind {
-            EditKind::Undo => {
-                let change = self.undo.pop().expect("validated");
-                for (point, before) in change.points.iter().zip(&change.before) {
-                    self.groups[*point as usize] = *before;
-                }
-                self.redo.push(change);
+    pub fn check_points(&self, points: &[u32]) -> Result<(), EditError> {
+        if points.is_empty() {
+            return Err("An assignment needs points.".into());
+        }
+        if points.windows(2).any(|pair| pair[0] >= pair[1])
+            || *points.last().unwrap() as usize >= self.groups.len()
+        {
+            return Err("Points must be in increasing order and inside the plot.".into());
+        }
+        Ok(())
+    }
+
+    /// Gives the points a group. Points that already have it are left out, as in
+    /// the viewer. Returns None when nothing changed.
+    pub fn set(&mut self, field: usize, points: &[u32], after: u32) -> Option<FieldChange> {
+        let points: Vec<u32> = points
+            .iter()
+            .copied()
+            .filter(|point| self.groups[*point as usize] != after)
+            .collect();
+        if points.is_empty() {
+            return None;
+        }
+        let before = points
+            .iter()
+            .map(|point| self.groups[*point as usize])
+            .collect();
+        for point in &points {
+            self.groups[*point as usize] = after;
+        }
+        Some(FieldChange {
+            field,
+            points,
+            before,
+            after,
+        })
+    }
+
+    /// Puts the points of a change back to their groups before it, or again after it.
+    pub fn restore(&mut self, change: &FieldChange, before: bool) {
+        if before {
+            for (point, group) in change.points.iter().zip(&change.before) {
+                self.groups[*point as usize] = *group;
             }
-            EditKind::Redo => {
-                let change = self.redo.pop().expect("validated");
-                for point in &change.points {
-                    self.groups[*point as usize] = change.after;
-                }
-                self.undo.push(change);
-            }
-            EditKind::Assign => {
-                let after = match destination.expect("validated") {
-                    Destination::Group(group) => group,
-                    Destination::NewLabel(value) => {
-                        let text = value.to_string();
-                        self.labels.push(Label {
-                            color: self.rules.color(value),
-                            text: text.clone(),
-                            value: Some(value),
-                            representative: None,
-                        });
-                        let group = self.labels.len() as u32;
-                        self.by_text.insert(text, group);
-                        group
-                    }
-                };
-                // Mirrors the viewer: points that already have the label are left out,
-                // and an assignment that changes nothing adds no undo step.
-                let points: Vec<u32> = points
-                    .iter()
-                    .copied()
-                    .filter(|point| self.groups[*point as usize] != after)
-                    .collect();
-                if points.is_empty() {
-                    return;
-                }
-                let before = points
-                    .iter()
-                    .map(|point| self.groups[*point as usize])
-                    .collect();
-                for point in &points {
-                    self.groups[*point as usize] = after;
-                }
-                self.undo.push(Change {
-                    points,
-                    before,
-                    after,
-                });
-                self.redo.clear();
+        } else {
+            for point in &change.points {
+                self.groups[*point as usize] = change.after;
             }
         }
     }
@@ -344,16 +346,56 @@ pub struct LabelEntry {
     pub count: u32,
 }
 
-/// The edit state of a plot: the last applied `seq` and the edited fields.
+/// Changes made together, undone and redone as one.
+pub struct Commit {
+    /// The `seq` of the edit that made it.
+    pub id: u64,
+    pub message: String,
+    pub time: Option<u64>,
+    pub changes: Vec<FieldChange>,
+}
+
+/// A commit in the history, without its points.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CommitInfo {
+    #[ts(type = "number")]
+    pub id: u64,
+    pub message: String,
+    /// Milliseconds since the Unix epoch; null for edits from before commits had times.
+    #[ts(type = "number | null")]
+    pub time: Option<u64>,
+    /// The fields it changes.
+    #[ts(type = "number[]")]
+    pub fields: Vec<usize>,
+    /// How many point labels it changes, over all fields.
+    pub points: u32,
+}
+
+/// The plot's commits, oldest first. The first `head` are applied; the rest can be redone.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HistoryInfo {
+    #[ts(type = "number")]
+    pub head: usize,
+    pub commits: Vec<CommitInfo>,
+}
+
+/// The edit state of a plot: the last applied `seq`, the edited fields, and the history.
 #[derive(Default)]
 pub struct EditState {
     pub seq: u64,
     pub fields: HashMap<usize, FieldState>,
+    commits: Vec<Commit>,
+    /// How many commits are applied.
+    head: usize,
 }
 
 impl EditState {
-    /// Checks an operation against the log position and the field. Returns false for
-    /// an operation that was already applied, so retries are harmless.
+    /// Checks an operation against the log position and the state. Returns false
+    /// for an operation that was already applied, so retries are harmless.
     pub fn check(
         &mut self,
         cloud: &Cloud,
@@ -366,9 +408,68 @@ impl EditState {
         if op.seq != self.seq + 1 {
             return Err(EditError::OutOfOrder(self.seq + 1));
         }
-        self.field(cloud, op.field)?
-            .validate(op.kind, op.to.as_ref(), points)?;
+        self.validate(cloud, op, points)?;
         Ok(true)
+    }
+
+    fn validate(
+        &mut self,
+        cloud: &Cloud,
+        op: &EditOperation,
+        points: &[u32],
+    ) -> Result<(), EditError> {
+        match op.kind {
+            EditKind::Commit => {
+                if op.commit.is_some() {
+                    return Err("A commit doesn't name another commit.".into());
+                }
+                let changes = op.changes.as_deref().unwrap_or_default();
+                if changes.is_empty() {
+                    return Err("A commit needs changes.".into());
+                }
+                let mut offset = 0_usize;
+                for assignment in changes {
+                    let end = offset
+                        .checked_add(assignment.count as usize)
+                        .filter(|end| *end <= points.len())
+                        .ok_or("The commit has fewer points than its changes count.")?;
+                    let state = self.field(cloud, assignment.field)?;
+                    state.check_points(&points[offset..end])?;
+                    state.destination(&assignment.to)?;
+                    offset = end;
+                }
+                if offset != points.len() {
+                    return Err("The commit has more points than its changes count.".into());
+                }
+                Ok(())
+            }
+            EditKind::Undo | EditKind::Redo => {
+                if op.changes.is_some() || !points.is_empty() {
+                    return Err("Undo and redo take no changes or points.".into());
+                }
+                let undo = op.kind == EditKind::Undo;
+                let target = if undo {
+                    self.head.checked_sub(1).map(|index| &self.commits[index])
+                } else {
+                    self.commits.get(self.head)
+                };
+                let target = target.ok_or(if undo {
+                    "There is nothing to undo."
+                } else {
+                    "There is nothing to redo."
+                })?;
+                if op.commit != Some(target.id) {
+                    return Err(format!(
+                        "The edit to {} is {}, not {}.",
+                        if undo { "undo" } else { "redo" },
+                        target.id,
+                        op.commit.map_or("missing".into(), |id| id.to_string())
+                    )
+                    .into());
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Applies an operation that passed `check`.
@@ -378,19 +479,114 @@ impl EditState {
         op: &EditOperation,
         points: &[u32],
     ) -> Result<(), EditError> {
-        let state = self.field(cloud, op.field)?;
-        let destination = state.validate(op.kind, op.to.as_ref(), points)?;
-        state.apply(op.kind, destination, points);
+        self.validate(cloud, op, points)?;
+        match op.kind {
+            EditKind::Commit => {
+                let mut changes = Vec::new();
+                let mut offset = 0;
+                for assignment in op.changes.as_deref().unwrap_or_default() {
+                    let end = offset + assignment.count as usize;
+                    let state = self.fields.get_mut(&assignment.field).expect("validated");
+                    // An earlier change of the same commit may have created the label.
+                    let destination = state.destination(&assignment.to)?;
+                    let group = state.group_of(destination);
+                    changes.extend(state.set(assignment.field, &points[offset..end], group));
+                    offset = end;
+                }
+                // A commit that changes nothing adds no history, as in the viewer.
+                if !changes.is_empty() {
+                    self.commits.truncate(self.head);
+                    self.commits.push(Commit {
+                        id: op.seq,
+                        message: op.message.clone().unwrap_or_default(),
+                        time: op.time,
+                        changes,
+                    });
+                    self.head = self.commits.len();
+                }
+            }
+            EditKind::Undo => {
+                self.head -= 1;
+                let commit = &self.commits[self.head];
+                for change in commit.changes.iter().rev() {
+                    self.fields
+                        .get_mut(&change.field)
+                        .expect("changed field")
+                        .restore(change, true);
+                }
+            }
+            EditKind::Redo => {
+                let commit = &self.commits[self.head];
+                for change in &commit.changes {
+                    self.fields
+                        .get_mut(&change.field)
+                        .expect("changed field")
+                        .restore(change, false);
+                }
+                self.head += 1;
+            }
+        }
         self.seq = op.seq;
         Ok(())
     }
 
-    fn field(&mut self, cloud: &Cloud, field: usize) -> Result<&mut FieldState, EditError> {
+    pub fn field(&mut self, cloud: &Cloud, field: usize) -> Result<&mut FieldState, EditError> {
         if !self.fields.contains_key(&field) {
             let state = FieldState::new(cloud, field).ok_or("The edited field does not exist.")?;
             self.fields.insert(field, state);
         }
         Ok(self.fields.get_mut(&field).unwrap())
+    }
+
+    pub fn history(&self) -> HistoryInfo {
+        HistoryInfo {
+            head: self.head,
+            commits: self
+                .commits
+                .iter()
+                .map(|commit| {
+                    let mut fields: Vec<usize> =
+                        commit.changes.iter().map(|change| change.field).collect();
+                    fields.dedup();
+                    CommitInfo {
+                        id: commit.id,
+                        message: commit.message.clone(),
+                        time: commit.time,
+                        fields,
+                        points: commit
+                            .changes
+                            .iter()
+                            .map(|change| change.points.len() as u32)
+                            .sum(),
+                    }
+                })
+                .collect(),
+        }
+    }
+
+    /// The changes of a commit in the binary format of `GET …/commits/{id}`.
+    pub fn commit_bytes(&self, id: u64) -> Option<Vec<u8>> {
+        let commit = self.commits.iter().find(|commit| commit.id == id)?;
+        let size: usize = commit
+            .changes
+            .iter()
+            .map(|change| 12 + 8 * change.points.len())
+            .sum();
+        let mut bytes = Vec::with_capacity(4 + size);
+        bytes.extend_from_slice(&(commit.changes.len() as u32).to_le_bytes());
+        for change in &commit.changes {
+            for value in [
+                change.field as u32,
+                change.after,
+                change.points.len() as u32,
+            ] {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            for value in change.points.iter().chain(&change.before) {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+        }
+        Some(bytes)
     }
 
     pub fn export(&self) -> Vec<FieldEdits> {
@@ -404,8 +600,11 @@ impl EditState {
     }
 }
 
+/// The first bytes of the history log, so it can't be mistaken for an older log.
+pub const LOG_MAGIC: &[u8; 8] = b"PCTLOG02";
+
 /// Writes one log record: header length, JSON header, points length, points.
-pub fn write_record(out: &mut impl Write, op: &EditOperation, points: &[u32]) -> io::Result<()> {
+pub fn write_record(out: &mut impl Write, op: &impl Serialize, points: &[u32]) -> io::Result<()> {
     let header = serde_json::to_vec(op)?;
     let mut record = Vec::with_capacity(8 + header.len() + points.len() * 4);
     record.extend_from_slice(&(header.len() as u32).to_le_bytes());
@@ -417,13 +616,19 @@ pub fn write_record(out: &mut impl Write, op: &EditOperation, points: &[u32]) ->
     out.write_all(&record)
 }
 
-/// Reads log records until the end. Returns the records and the length of the
-/// complete ones, so a record cut short by a crash can be dropped.
-pub fn read_records(input: &mut impl Read) -> io::Result<(Vec<(EditOperation, Vec<u32>)>, u64)> {
-    let mut bytes = Vec::new();
-    input.read_to_end(&mut bytes)?;
+/// A log record: the operation and its points.
+pub type Record<T> = (T, Vec<u32>);
+
+/// Reads log records from `start` until the end. Returns the records and the end of
+/// the complete ones, so a record cut short by a crash can be dropped. A complete
+/// record that doesn't parse is an error, so a log is never cut at a record that
+/// another version wrote.
+pub fn read_records<T: DeserializeOwned>(
+    bytes: &[u8],
+    start: usize,
+) -> Result<(Vec<Record<T>>, u64), String> {
     let mut records = Vec::new();
-    let mut offset = 0;
+    let mut offset = start;
     let take = |offset: &mut usize, length: usize| -> Option<&[u8]> {
         let slice = bytes.get(*offset..offset.checked_add(length)?)?;
         *offset += length;
@@ -431,24 +636,26 @@ pub fn read_records(input: &mut impl Read) -> io::Result<(Vec<(EditOperation, Ve
     };
     loop {
         let start = offset;
-        let Some(record) = (|| {
+        let Some((header, points)) = (|| {
             let header_length = u32::from_le_bytes(take(&mut offset, 4)?.try_into().ok()?) as usize;
-            let op: EditOperation =
-                serde_json::from_slice(take(&mut offset, header_length)?).ok()?;
+            let header = take(&mut offset, header_length)?;
             let points_length = u32::from_le_bytes(take(&mut offset, 4)?.try_into().ok()?) as usize;
             let points = take(&mut offset, points_length)?
                 .chunks_exact(4)
                 .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
-                .collect();
-            Some((op, points))
+                .collect::<Vec<u32>>();
+            Some((header, points))
         })() else {
             return Ok((records, start as u64));
         };
-        records.push(record);
+        let op = serde_json::from_slice(header).map_err(|error| {
+            format!("The edit log has a record this version can't read: {error}")
+        })?;
+        records.push((op, points));
     }
 }
 
-/// Decodes the points part of an assignment request.
+/// Decodes the points part of a commit request.
 pub fn decode_points(bytes: &[u8]) -> Result<Vec<u32>, EditError> {
     if !bytes.len().is_multiple_of(4) {
         return Err("The points part must hold whole u32 values.".into());

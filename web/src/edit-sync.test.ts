@@ -10,18 +10,18 @@ describe('EditQueue', () => {
     const sent: EditOperation[] = []
     const send: SendEdit = async (url, op, points) => {
       expect(url).toBe('/api/plots/a/edits')
-      if (op.kind === 'assign') expect([...points!]).toEqual([1, 2])
+      if (op.kind === 'commit') expect([...points!]).toEqual([1, 2])
       sent.push(op)
     }
     const queue = new EditQueue(vi.fn(), send)
     queue.reset('/api/plots/a/edits', 4)
-    queue.push({ field: 2, kind: 'assign', to: { label: '7' }, points: new Uint32Array([1, 2]) })
-    queue.push({ field: 2, kind: 'undo' })
+    expect(queue.push({ kind: 'commit', message: 'm', changes: [{ field: 2, to: { label: '7' }, count: 2 }], points: new Uint32Array([1, 2]) })).toBe(5)
+    expect(queue.push({ kind: 'undo', commit: 5 })).toBe(6)
     expect(queue.unsaved).toBe(true)
     expect(await queue.flush()).toBe(true)
     expect(sent).toEqual([
-      { seq: 5, field: 2, kind: 'assign', to: { label: '7' } },
-      { seq: 6, field: 2, kind: 'undo' },
+      { seq: 5, kind: 'commit', message: 'm', changes: [{ field: 2, to: { label: '7' }, count: 2 }] },
+      { seq: 6, kind: 'undo', commit: 5 },
     ])
     expect(queue.unsaved).toBe(false)
     expect(queue.state.get()).toMatchObject({ pending: 0, retrying: false })
@@ -33,7 +33,7 @@ describe('EditQueue', () => {
       .mockResolvedValue(undefined)
     const queue = new EditQueue(vi.fn(), send, [500])
     queue.reset('/edits', 0)
-    queue.push({ field: 0, kind: 'redo' })
+    queue.push({ kind: 'redo', commit: 1 })
     expect(await queue.flush()).toBe(false)
     expect(queue.state.get()).toMatchObject({ retrying: true, error: 'offline', pending: 1 })
     await vi.advanceTimersByTimeAsync(500)
@@ -48,8 +48,8 @@ describe('EditQueue', () => {
     const send = vi.fn<SendEdit>().mockRejectedValue(new EditRejected('The server expected edit 3.'))
     const queue = new EditQueue(onRejected, send)
     queue.reset('/edits', 0)
-    queue.push({ field: 0, kind: 'undo' })
-    queue.push({ field: 0, kind: 'redo' })
+    queue.push({ kind: 'undo', commit: 1 })
+    queue.push({ kind: 'redo', commit: 1 })
     expect(await queue.flush()).toBe(false)
     expect(onRejected).toHaveBeenCalledWith('The server expected edit 3.')
     expect(send).toHaveBeenCalledOnce()
@@ -61,14 +61,14 @@ describe('EditQueue', () => {
     const send = vi.fn<SendEdit>(() => new Promise<void>(resolve => { finish = resolve }))
     const queue = new EditQueue(vi.fn(), send)
     queue.reset('/a', 0)
-    queue.push({ field: 0, kind: 'undo' })
+    queue.push({ kind: 'undo', commit: 1 })
     queue.reset('/b', 9)
     finish()
     await vi.runAllTimersAsync()
     expect(queue.state.get().savedAt).toBeUndefined()
-    queue.push({ field: 0, kind: 'redo' })
+    queue.push({ kind: 'redo', commit: 1 })
     finish()
     expect(await queue.flush()).toBe(true)
-    expect(send.mock.calls[1]).toEqual(['/b', { seq: 10, field: 0, kind: 'redo' }, undefined])
+    expect(send.mock.calls[1]).toEqual(['/b', { seq: 10, kind: 'redo', commit: 1 }, undefined])
   })
 })

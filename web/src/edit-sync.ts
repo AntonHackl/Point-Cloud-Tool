@@ -2,7 +2,7 @@ import type { EditOperation } from './api-types/EditOperation'
 import type { ErrorBody } from './api-types/ErrorBody'
 import { createStore } from './store'
 
-/** An edit before it gets its place in the log. Assignments carry their points. */
+/** An edit before it gets its place in the log. A commit carries the points of its assignments. */
 export type EditRequest = Omit<EditOperation, 'seq'> & { points?: Uint32Array }
 export type QueueState = { pending: number; retrying: boolean; error?: string; savedAt?: number }
 
@@ -63,11 +63,14 @@ export class EditQueue {
     this.state.set({ pending: 0, retrying: false, error: undefined, savedAt: undefined })
   }
 
+  /** Queues an edit. Returns its `seq`, which is also the ID of a commit. */
   push(edit: EditRequest) {
     const { points, ...rest } = edit
-    this.queue.push({ op: { ...rest, seq: ++this.seq }, points })
+    const seq = ++this.seq
+    this.queue.push({ op: { ...rest, seq }, points })
     this.state.set({ pending: this.queue.length })
     void this.run()
+    return seq
   }
 
   /** Resolves true once every edit is stored, or false when sending fails for now. */

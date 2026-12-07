@@ -5,7 +5,8 @@
 //!   source.laz     the original file, never modified
 //!   plot.json      name, fingerprint, creation time, point count
 //!   session.json   editing mode, selected field, review progress, class lists
-//!   edits.log      append-only edit operations
+//!   history.log    append-only edit operations
+//!   edits.v1.log   the edit log of earlier versions, kept after moving it into history.log
 //! ```
 //!
 //! The plot ID is the start of the file's SHA-256 fingerprint, so importing the
@@ -13,7 +14,7 @@
 
 use std::{
     fs::{File, OpenOptions},
-    io::{BufReader, Seek, SeekFrom, Write},
+    io::{Seek, SeekFrom, Write},
     path::{Path, PathBuf},
     sync::Mutex,
     time::{SystemTime, UNIX_EPOCH},
@@ -24,14 +25,20 @@ use ts_rs::TS;
 
 use crate::{
     cloud::{Cloud, FieldEdits, FieldInfo, fingerprint},
-    edits::{self, EditError, EditOperation, EditState, LabelEntry},
+    edits::{
+        self, EditError, EditKind, EditOperation, EditState, HistoryInfo, LOG_MAGIC, LabelEntry,
+    },
+    legacy::{self, LegacyOperation},
     project::ProjectManifest,
 };
 
 const SOURCE: &str = "source.laz";
 const INFO: &str = "plot.json";
 const SESSION: &str = "session.json";
-const LOG: &str = "edits.log";
+const LOG: &str = "history.log";
+/// The edit log of earlier versions. Opening a plot moves it into the history log
+/// and renames it, so servers of earlier versions don't see the old edits as current.
+const LEGACY_LOG: &str = "edits.log";
 const ID_LENGTH: usize = 16;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +91,7 @@ pub struct PlotDetails {
     /// The `seq` of the last applied edit. The next edit uses `editSeq + 1`.
     #[ts(type = "number")]
     pub edit_seq: u64,
+    pub history: HistoryInfo,
     /// True when an import found an existing workspace for the same file.
     pub resumed: bool,
 }
@@ -134,6 +142,54 @@ fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     temp.write_all(bytes).map_err(|error| error.to_string())?;
     temp.persist(path).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Writes the history log of a plot without one: empty, or with the edits of an
+/// earlier version's log as commits.
+fn migrate_legacy_log(cloud: &Cloud, directory: &Path) -> Result<(), String> {
+    let legacy = match std::fs::read(directory.join(LEGACY_LOG)) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Vec::new(),
+        Err(error) => return Err(error.to_string()),
+    };
+    let mut bytes = LOG_MAGIC.to_vec();
+    if !legacy.is_empty() {
+        let (records, _) = edits::read_records::<LegacyOperation>(&legacy, 0)?;
+        let (_, log) = legacy::migrate(cloud, records)?;
+        for (op, points) in &log {
+            edits::write_record(&mut bytes, op, points).map_err(|error| error.to_string())?;
+        }
+        eprintln!(
+            "Moved {} edits of {} into the history",
+            log.len(),
+            directory.display()
+        );
+    }
+    write_atomic(&directory.join(LOG), &bytes)
+}
+
+/// Renames an earlier version's edit log once the history log holds its edits. A
+/// server of an earlier version may also have written one since; it is kept too.
+fn set_aside_legacy_log(directory: &Path) -> Result<(), String> {
+    let legacy = directory.join(LEGACY_LOG);
+    let Ok(meta) = legacy.metadata() else {
+        return Ok(());
+    };
+    if meta.len() == 0 {
+        return std::fs::remove_file(&legacy).map_err(|error| error.to_string());
+    }
+    let backup = (1..)
+        .map(|number| {
+            directory.join(if number == 1 {
+                "edits.v1.log".to_owned()
+            } else {
+                format!("edits.v1-{number}.log")
+            })
+        })
+        .find(|path| !path.exists())
+        .unwrap();
+    eprintln!("Keeping the earlier edit log as {}", backup.display());
+    std::fs::rename(&legacy, &backup).map_err(|error| error.to_string())
 }
 
 impl Workspaces {
@@ -190,17 +246,25 @@ impl Workspaces {
                 let info: PlotInfo =
                     serde_json::from_slice(&std::fs::read(directory.join(INFO)).ok()?).ok()?;
                 let log = directory.join(LOG);
-                let updated_at = [modified(&log), modified(&directory.join(SESSION))]
-                    .into_iter()
-                    .flatten()
-                    .max()
-                    .unwrap_or(info.created_at);
+                let legacy = directory.join(LEGACY_LOG);
+                let updated_at = [
+                    modified(&log),
+                    modified(&legacy),
+                    modified(&directory.join(SESSION)),
+                ]
+                .into_iter()
+                .flatten()
+                .max()
+                .unwrap_or(info.created_at);
                 Some(PlotSummary {
                     id,
                     name: info.name,
                     point_count: info.point_count,
                     updated_at,
-                    edited: log.metadata().is_ok_and(|meta| meta.len() > 0),
+                    edited: log
+                        .metadata()
+                        .is_ok_and(|meta| meta.len() > LOG_MAGIC.len() as u64)
+                        || legacy.metadata().is_ok_and(|meta| meta.len() > 0),
                 })
             })
             .collect();
@@ -270,7 +334,7 @@ impl Workspaces {
                 serde_json::to_vec(&session).map_err(|error| error.to_string())?,
             )?;
         }
-        write(LOG, Vec::new())?;
+        write(LOG, LOG_MAGIC.to_vec())?;
         write(
             INFO,
             serde_json::to_vec(&info).map_err(|error| error.to_string())?,
@@ -329,16 +393,23 @@ impl Plot {
             Err(error) => return Err(error.to_string()),
         };
         let log_path = directory.join(LOG);
-        let mut log = OpenOptions::new()
+        if !log_path.exists() {
+            migrate_legacy_log(&cloud, &directory)
+                .map_err(|error| format!("Could not open the edits of {}: {error}", info.name))?;
+        }
+        set_aside_legacy_log(&directory)?;
+        let bytes = std::fs::read(&log_path).map_err(|error| error.to_string())?;
+        if !bytes.starts_with(LOG_MAGIC) {
+            return Err(format!("The edit log of {} is damaged.", info.name));
+        }
+        let (records, complete) = edits::read_records::<EditOperation>(&bytes, LOG_MAGIC.len())
+            .map_err(|error| format!("Could not open the edits of {}: {error}", info.name))?;
+        let log = OpenOptions::new()
             .read(true)
             .write(true)
-            .create(true)
-            .truncate(false)
             .open(&log_path)
             .map_err(|error| error.to_string())?;
-        let (records, complete) = edits::read_records(&mut BufReader::new(&mut log))
-            .map_err(|error| error.to_string())?;
-        if complete < log.metadata().map_err(|error| error.to_string())?.len() {
+        if complete < bytes.len() as u64 {
             eprintln!(
                 "Dropping an incomplete record at the end of {}",
                 log_path.display()
@@ -390,6 +461,7 @@ impl Plot {
             fields: self.cloud.meta.fields.clone(),
             session: state.session.clone(),
             edit_seq: state.edits.seq,
+            history: state.edits.history(),
             resumed,
         }
     }
@@ -402,6 +474,10 @@ impl Plot {
     pub fn edit(&self, op: &EditOperation, points: &[u32]) -> Result<u64, EditError> {
         let mut state = self.state();
         if state.edits.check(&self.cloud, op, points)? {
+            let op = &EditOperation {
+                time: (op.kind == EditKind::Commit).then(now),
+                ..op.clone()
+            };
             // Log first: an edit counts once it is on disk.
             let log = &mut state.log;
             let stored = (|| {
@@ -418,9 +494,17 @@ impl Plot {
     /// Removes all edits and returns to the original file.
     pub fn discard_edits(&self) -> Result<(), String> {
         let mut state = self.state();
-        state.log.set_len(0).map_err(|error| error.to_string())?;
+        state
+            .log
+            .set_len(LOG_MAGIC.len() as u64)
+            .map_err(|error| error.to_string())?;
         state.edits = EditState::default();
         Ok(())
+    }
+
+    /// The changes of a commit in the binary format of `GET …/commits/{id}`.
+    pub fn commit_bytes(&self, id: u64) -> Option<Vec<u8>> {
+        self.state().edits.commit_bytes(id)
     }
 
     pub fn set_session(&self, session: ProjectManifest) -> Result<(), String> {
@@ -519,7 +603,7 @@ impl Plot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edits::{EditKind, EditTarget};
+    use crate::edits::{Assignment, EditTarget};
     use las::{Builder, Point, Vlr, Writer, point::Format};
 
     /// Writes a LAS file with an `i64` Extra Bytes field `instance_id` (missing value -1).
@@ -552,21 +636,63 @@ mod tests {
         writer.close().unwrap();
     }
 
-    fn assign(seq: u64, field: usize, label: &str) -> EditOperation {
+    /// Imports a fixture. Returns the folder to keep, the workspaces, the plot ID,
+    /// and the instance field.
+    fn workspace(labels: &[i64]) -> (tempfile::TempDir, Workspaces, String, usize) {
+        let directory = tempfile::tempdir().unwrap();
+        let source = directory.path().join("trees.las");
+        fixture(&source, labels);
+        let workspaces = Workspaces::new(directory.path().join("plots")).unwrap();
+        let (id, _) = workspaces
+            .import(&source, "trees.las".into(), Import::Cloud)
+            .unwrap();
+        let field = instance_field(&workspaces.open(&id).unwrap());
+        (directory, workspaces, id, field)
+    }
+
+    fn instance_field(plot: &Plot) -> usize {
+        plot.cloud
+            .meta
+            .fields
+            .iter()
+            .find(|field| field.name == "instance_id")
+            .unwrap()
+            .id
+    }
+
+    /// A commit of assignments, each a label ("-" for unassigned) and a point count.
+    fn commit(seq: u64, field: usize, changes: &[(&str, u32)]) -> EditOperation {
         EditOperation {
             seq,
-            field,
-            kind: EditKind::Assign,
-            to: Some(EditTarget::Label(label.into())),
+            kind: EditKind::Commit,
+            message: Some(format!("commit {seq}")),
+            changes: Some(
+                changes
+                    .iter()
+                    .map(|(label, count)| Assignment {
+                        field,
+                        to: if *label == "-" {
+                            EditTarget::Unassigned
+                        } else {
+                            EditTarget::Label((*label).into())
+                        },
+                        count: *count,
+                    })
+                    .collect(),
+            ),
+            commit: None,
+            time: None,
         }
     }
 
-    fn history(seq: u64, field: usize, kind: EditKind) -> EditOperation {
+    fn history(seq: u64, kind: EditKind, commit: u64) -> EditOperation {
         EditOperation {
             seq,
-            field,
             kind,
-            to: None,
+            message: None,
+            changes: None,
+            commit: Some(commit),
+            time: None,
         }
     }
 
@@ -581,6 +707,15 @@ mod tests {
                 },
             )
             .collect()
+    }
+
+    /// The head and the commit IDs of the history.
+    fn commit_ids(plot: &Plot) -> (usize, Vec<u64>) {
+        let history = plot.details(false).history;
+        (
+            history.head,
+            history.commits.iter().map(|commit| commit.id).collect(),
+        )
     }
 
     #[test]
@@ -600,46 +735,44 @@ mod tests {
             (id.clone(), true)
         );
         assert_eq!(Workspaces::id_for(&source).unwrap(), id);
+        assert!(!workspaces.list()[0].edited);
 
         let plot = workspaces.open(&id).unwrap();
-        let field = plot
-            .cloud
-            .meta
-            .fields
-            .iter()
-            .find(|field| field.name == "instance_id")
-            .unwrap()
-            .id;
+        let field = instance_field(&plot);
         assert_eq!(groups_as_labels(&plot, field), ["1", "1", "2", "2", "-"]);
 
-        assert_eq!(plot.edit(&assign(1, field, "2"), &[0]).unwrap(), 1);
+        assert_eq!(plot.edit(&commit(1, field, &[("2", 1)]), &[0]).unwrap(), 1);
         // A new label, as after a split, and points that already have the label.
-        assert_eq!(plot.edit(&assign(2, field, "3"), &[3, 4]).unwrap(), 2);
-        let unassign = EditOperation {
-            seq: 3,
-            field,
-            kind: EditKind::Assign,
-            to: Some(EditTarget::Unassigned),
-        };
-        plot.edit(&unassign, &[1]).unwrap();
-        plot.edit(&history(4, field, EditKind::Undo), &[]).unwrap();
-        // Retrying an applied edit is harmless; skipping ahead is rejected.
         assert_eq!(
-            plot.edit(&history(4, field, EditKind::Undo), &[]).unwrap(),
-            4
+            plot.edit(&commit(2, field, &[("3", 2)]), &[3, 4]).unwrap(),
+            2
         );
+        plot.edit(&commit(3, field, &[("-", 1)]), &[1]).unwrap();
+        // Undo names the commit it takes back.
         assert!(matches!(
-            plot.edit(&history(9, field, EditKind::Undo), &[]),
+            plot.edit(&history(4, EditKind::Undo, 2), &[]),
+            Err(EditError::Invalid(_))
+        ));
+        plot.edit(&history(4, EditKind::Undo, 3), &[]).unwrap();
+        // Retrying an applied edit is harmless; skipping ahead is rejected.
+        assert_eq!(plot.edit(&history(4, EditKind::Undo, 3), &[]).unwrap(), 4);
+        assert!(matches!(
+            plot.edit(&history(9, EditKind::Undo, 2), &[]),
             Err(EditError::OutOfOrder(5))
         ));
-        assert!(matches!(
-            plot.edit(&assign(5, field, "1.5"), &[0]),
-            Err(EditError::Invalid(_))
-        ));
-        assert!(matches!(
-            plot.edit(&assign(5, field, "1"), &[2, 1]),
-            Err(EditError::Invalid(_))
-        ));
+        for (op, points) in [
+            (commit(5, field, &[("1.5", 1)]), vec![0]),
+            (commit(5, field, &[("1", 2)]), vec![2, 1]),
+            (commit(5, field, &[("1", 2)]), vec![1]),
+            (commit(5, field, &[("1", 1)]), vec![1, 2]),
+            (commit(5, field, &[]), vec![]),
+            (history(5, EditKind::Redo, 2), vec![]),
+        ] {
+            assert!(matches!(
+                plot.edit(&op, &points),
+                Err(EditError::Invalid(_))
+            ));
+        }
         let expected = ["2", "1", "2", "3", "3"];
         assert_eq!(groups_as_labels(&plot, field), expected);
         assert_eq!(plot.free_labels(field).unwrap().next.as_deref(), Some("4"));
@@ -653,6 +786,21 @@ mod tests {
                 .collect::<Vec<_>>(),
             [1, 2, 2]
         );
+        let info = plot.details(false).history;
+        assert_eq!((info.head, info.commits.len()), (2, 3));
+        assert_eq!(info.commits[1].message, "commit 2");
+        assert_eq!(info.commits[1].points, 2);
+        assert_eq!(info.commits[1].fields, [field]);
+        assert!(info.commits[1].time.is_some());
+        // One change: point 1 went from group 1 to unassigned.
+        let words: Vec<u32> = plot
+            .commit_bytes(3)
+            .unwrap()
+            .chunks_exact(4)
+            .map(|chunk| u32::from_le_bytes(chunk.try_into().unwrap()))
+            .collect();
+        assert_eq!(words, [1, field as u32, 0, 1, 1, 1]);
+        assert!(plot.commit_bytes(7).is_none());
         plot.set_session(
             ProjectManifest::decode(
                 br#"{"version":1,"selectedInstanceField":null,"mode":"instances"}"#,
@@ -665,11 +813,10 @@ mod tests {
         let reopened = workspaces.open(&id).unwrap();
         assert_eq!(groups_as_labels(&reopened, field), expected);
         assert_eq!(reopened.details(false).edit_seq, 4);
+        assert_eq!(commit_ids(&reopened), (2, vec![1, 2, 3]));
         assert!(reopened.details(false).session.is_some());
         // Redo still works after replaying, since the history is part of the log.
-        reopened
-            .edit(&history(5, field, EditKind::Redo), &[])
-            .unwrap();
+        reopened.edit(&history(5, EditKind::Redo, 3), &[]).unwrap();
         assert_eq!(
             groups_as_labels(&reopened, field),
             ["2", "-", "2", "3", "3"]
@@ -695,24 +842,44 @@ mod tests {
             groups_as_labels(&reopened, field),
             ["1", "1", "2", "2", "-"]
         );
+        assert_eq!(commit_ids(&reopened), (0, vec![]));
         drop(reopened);
         assert_eq!(workspaces.open(&id).unwrap().details(false).edit_seq, 0);
+        assert!(!workspaces.list()[0].edited);
         workspaces.delete(&id).unwrap();
         assert!(workspaces.list().is_empty() && workspaces.open(&id).is_err());
     }
 
     #[test]
-    fn drops_a_cut_off_log_record_and_rejects_bad_ids() {
-        let directory = tempfile::tempdir().unwrap();
-        let source = directory.path().join("trees.las");
-        fixture(&source, &[1, 2]);
-        let workspaces = Workspaces::new(directory.path().join("plots")).unwrap();
-        let (id, _) = workspaces
-            .import(&source, "trees.las".into(), Import::Cloud)
-            .unwrap();
+    fn commits_undo_and_redo_their_changes_together() {
+        let (_directory, workspaces, id, field) = workspace(&[1, 1, 2, 2]);
         let plot = workspaces.open(&id).unwrap();
-        let field = plot.cloud.field_count() - 1;
-        plot.edit(&assign(1, field, "2"), &[0]).unwrap();
+        // The first change creates label 5; the second one finds it.
+        let op = commit(1, field, &[("5", 2), ("5", 1), ("2", 1)]);
+        plot.edit(&op, &[0, 1, 3, 1]).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["5", "2", "2", "5"]);
+        plot.edit(&history(2, EditKind::Undo, 1), &[]).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["1", "1", "2", "2"]);
+        plot.edit(&history(3, EditKind::Redo, 1), &[]).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["5", "2", "2", "5"]);
+        // A commit that changes nothing adds no history.
+        plot.edit(&commit(4, field, &[("2", 1)]), &[1]).unwrap();
+        assert_eq!(commit_ids(&plot), (1, vec![1]));
+        // A new commit drops the commits that could be redone.
+        plot.edit(&history(5, EditKind::Undo, 1), &[]).unwrap();
+        plot.edit(&commit(6, field, &[("-", 1)]), &[0]).unwrap();
+        assert_eq!(commit_ids(&plot), (1, vec![6]));
+        drop(plot);
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["-", "1", "2", "2"]);
+        assert_eq!(commit_ids(&plot), (1, vec![6]));
+    }
+
+    #[test]
+    fn drops_a_cut_off_log_record_and_rejects_bad_ids() {
+        let (_directory, workspaces, id, field) = workspace(&[1, 2]);
+        let plot = workspaces.open(&id).unwrap();
+        plot.edit(&commit(1, field, &[("2", 1)]), &[0]).unwrap();
         drop(plot);
         let log = workspaces.root().join(&id).join(LOG);
         let complete = std::fs::metadata(&log).unwrap().len();
@@ -723,10 +890,108 @@ mod tests {
         let plot = workspaces.open(&id).unwrap();
         assert_eq!(plot.details(false).edit_seq, 1);
         assert_eq!(std::fs::metadata(&log).unwrap().len(), complete);
-        assert_eq!(plot.edit(&assign(2, field, "1"), &[1]).unwrap(), 2);
+        assert_eq!(plot.edit(&commit(2, field, &[("1", 1)]), &[1]).unwrap(), 2);
+        drop(plot);
+
+        // A complete record this version can't read stops the plot from opening
+        // instead of cutting the log there.
+        let mut file = OpenOptions::new().append(true).open(&log).unwrap();
+        let unknown = serde_json::json!({ "seq": 3, "kind": "branch" });
+        edits::write_record(&mut file, &unknown, &[]).unwrap();
+        drop(file);
+        let length = std::fs::metadata(&log).unwrap().len();
+        assert!(workspaces.open(&id).is_err());
+        assert_eq!(std::fs::metadata(&log).unwrap().len(), length);
 
         for id in ["", "../etc", "zzzzzzzzzzzzzzzz", "0123456789abcdef"] {
             assert!(workspaces.open(id).is_err());
         }
+    }
+
+    #[test]
+    fn moves_an_earlier_edit_log_into_the_history() {
+        let (_directory, workspaces, id, field) = workspace(&[1, 1, 2, 2, -1]);
+        let directory = workspaces.root().join(&id);
+        std::fs::remove_file(directory.join(LOG)).unwrap();
+        let assign = |seq: u64, to: serde_json::Value| serde_json::json!({ "seq": seq, "field": field, "kind": "assign", "to": to });
+        let step =
+            |seq: u64, kind: &str| serde_json::json!({ "seq": seq, "field": field, "kind": kind });
+        let records = [
+            (assign(1, serde_json::json!({ "label": "2" })), vec![0]),
+            (assign(2, serde_json::json!({ "label": "3" })), vec![3, 4]),
+            (assign(3, serde_json::json!("unassigned")), vec![1]),
+            (step(4, "undo"), vec![]),
+            // Clears the redo of 3 and creates label 9, which ends up unused.
+            (assign(5, serde_json::json!({ "label": "9" })), vec![2]),
+            (step(6, "undo"), vec![]),
+            (step(7, "redo"), vec![]),
+            (step(8, "undo"), vec![]),
+            // A resent record is skipped, as earlier versions did.
+            (step(8, "undo"), vec![]),
+        ];
+        let mut legacy = Vec::new();
+        for (op, points) in &records {
+            edits::write_record(&mut legacy, op, points).unwrap();
+        }
+        // A record cut short by a crash.
+        legacy.extend_from_slice(&[40, 0, 0, 0]);
+        std::fs::write(directory.join(LEGACY_LOG), &legacy).unwrap();
+        assert!(workspaces.list()[0].edited);
+
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["2", "1", "2", "3", "3"]);
+        assert_eq!(plot.details(false).edit_seq, 2);
+        let info = plot.details(false).history;
+        assert_eq!(info.head, 2);
+        let messages: Vec<_> = info
+            .commits
+            .iter()
+            .map(|commit| commit.message.as_str())
+            .collect();
+        assert_eq!(
+            messages,
+            ["1 points → 2 (instance_id)", "2 points → 3 (instance_id)"]
+        );
+        assert!(info.commits.iter().all(|commit| commit.time.is_none()));
+        assert!(!directory.join(LEGACY_LOG).exists());
+        assert_eq!(
+            std::fs::read(directory.join("edits.v1.log")).unwrap(),
+            legacy
+        );
+
+        plot.edit(&history(3, EditKind::Undo, 2), &[]).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["2", "1", "2", "2", "-"]);
+        drop(plot);
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["2", "1", "2", "2", "-"]);
+        assert_eq!(commit_ids(&plot), (1, vec![1, 2]));
+        drop(plot);
+
+        // A server of an earlier version finds no edits. An empty log it leaves is
+        // removed, and one with edits is kept aside.
+        std::fs::write(directory.join(LEGACY_LOG), b"").unwrap();
+        drop(workspaces.open(&id).unwrap());
+        assert!(!directory.join(LEGACY_LOG).exists());
+        std::fs::write(directory.join(LEGACY_LOG), b"later").unwrap();
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(
+            std::fs::read(directory.join("edits.v1-2.log")).unwrap(),
+            b"later"
+        );
+        assert_eq!(groups_as_labels(&plot, field), ["2", "1", "2", "2", "-"]);
+    }
+
+    #[test]
+    fn keeps_an_earlier_log_it_cannot_replay() {
+        let (_directory, workspaces, id, field) = workspace(&[1, 2]);
+        let directory = workspaces.root().join(&id);
+        std::fs::remove_file(directory.join(LOG)).unwrap();
+        let mut legacy = Vec::new();
+        let undo = serde_json::json!({ "seq": 1, "field": field, "kind": "undo" });
+        edits::write_record(&mut legacy, &undo, &[]).unwrap();
+        std::fs::write(directory.join(LEGACY_LOG), &legacy).unwrap();
+        assert!(workspaces.open(&id).is_err());
+        assert_eq!(std::fs::read(directory.join(LEGACY_LOG)).unwrap(), legacy);
+        assert!(!directory.join(LOG).exists());
     }
 }

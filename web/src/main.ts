@@ -10,6 +10,7 @@ import {
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import { EditQueue } from './edit-sync'
+import { decodeCommit, History, Transaction, type FieldChange } from './history'
 import { boxOf, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
 import { openPalette, type PaletteItem } from './palette'
 import { InstanceEdits } from './instance-edits'
@@ -20,7 +21,7 @@ import { createStore } from './store'
 import { Toasts } from './toasts'
 import { compareTreeIds, loadReview, type ReviewProgress, type ReviewTree } from './tree-review'
 import type {
-  Cloud, EditKind, EditMode, EditTarget, Field, FreeLabels, LabelEntry, LabelTable, PlotList, ProjectManifest,
+  Cloud, EditMode, Field, FreeLabels, LabelEntry, LabelTable, PlotList, ProjectManifest,
 } from './types'
 import { Viewport } from './viewport'
 
@@ -88,6 +89,8 @@ const toasts = new Toasts(element('toasts'))
 const autosaver = new Autosaver(() => saveSession())
 /** Sends every edit to the server as it happens. */
 const editQueue = new EditQueue(message => editRejected(message))
+/** The plot's commits across all fields, for undo and redo. */
+const history = new History()
 
 type SelectionState = {
   /** The Lasso tool is on. */
@@ -118,7 +121,8 @@ let lasso: Lasso
 let brush: Brush
 let opening = false
 let downloading: 'project' | 'laz' | undefined
-let treeEditPending = false
+/** An edit or an undo waits for the server, so no other edit can start. */
+let editPending = false
 let activeField: number | undefined
 /** The class or instance selected in the view, or 0. */
 let activeGroup = 0
@@ -135,7 +139,8 @@ let reviewProgress: ReviewProgress | undefined
 let reviewRows: ReviewTree[] = []
 let reviewRequest = 0
 let reviewLoading = false
-const editedFields = new Map<number, InstanceEdits>()
+/** The labels of every field loaded since the plot opened, kept up to date by edits, undo, and redo. */
+const fieldLabels = new Map<number, InstanceEdits>()
 let moveSelection: Uint32Array | undefined
 let colorRequest = 0
 let groupRequest = 0
@@ -181,12 +186,12 @@ try {
   ssaoStrengthSlider.addEventListener('input', () => display.set({ ssaoStrength: clampSsaoStrength(Number(ssaoStrengthSlider.value)) }))
   ssaoRadiusSlider.addEventListener('input', () => display.set({ ssaoRadius: clampSsaoRadius(Number(ssaoRadiusSlider.value)) }))
   lasso = new Lasso(viewportContainer, {
-    canStart: () => !!cloud && !opening && !treeEditPending && !moveSelection && !brushTool(),
+    canStart: () => !!cloud && !opening && !editPending && !moveSelection && !brushTool(),
     finish: (path, op) => showLassoCount(viewport.applyLasso(path, op)),
     change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
   })
   brush = new Brush(viewportContainer, {
-    canStart: () => !!cloud && !opening && !treeEditPending && !moveSelection,
+    canStart: () => !!cloud && !opening && !editPending && !moveSelection,
     begin: () => viewport.beginStroke(),
     paint: (mask, op) => viewport.paintStroke(mask, op),
     end: (mask, op) => showLassoCount(viewport.endStroke(mask, op)),
@@ -411,7 +416,7 @@ function closeMenu() {
 
 /** Updates every control from the current state. */
 function renderUi() {
-  const busy = opening || treeEditPending
+  const busy = opening || editPending
   const loaded = !!cloud && !opening
   open.disabled = plotPicker.disabled = opening
   reset.disabled = color.disabled = scale.disabled = instanceField.disabled = !loaded
@@ -433,8 +438,11 @@ function renderUi() {
   }
   finishLassoButton.hidden = !drafting()
   finishLassoButton.disabled = selection.get().corners < 3
-  undoButton.disabled = busy || !activeEdits?.canUndo
-  redoButton.disabled = busy || !activeEdits?.canRedo
+  const { undoTarget, redoTarget } = history
+  undoButton.disabled = busy || !cloud || !undoTarget
+  redoButton.disabled = busy || !cloud || !redoTarget
+  undoButton.title = undoTarget ? 'Undo: ' + undoTarget.message : 'Undo'
+  redoButton.title = redoTarget ? 'Redo: ' + redoTarget.message : 'Redo'
   exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = busy || !!downloading || !cloud
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
@@ -451,7 +459,7 @@ function renderUi() {
 
 function actionModel(): ActionBarModel {
   const edits = activeEdits
-  if (!edits || opening || treeEditPending) return { kind: 'hidden' }
+  if (!edits || opening || editPending) return { kind: 'hidden' }
   if (moveSelection) return { kind: 'move', count: moveSelection.length }
   if (selectedCount() > 0) {
     if (mode === 'semantic') {
@@ -751,15 +759,15 @@ function renderNeighbours() {
 function moveSelectionTo(group: number) {
   const edits = activeEdits
   const field = activeField
-  if (!edits || field === undefined || mode !== 'instances' || opening || !selectedCount()) return
+  if (!edits || field === undefined || mode !== 'instances' || opening || editPending || !selectedCount()) return
   const selection = viewport.lassoSelection()
-  const changed = edits.move(selection, group)
+  const transaction = new Transaction()
+  const changed = transaction.assign(field, edits, selection, group)
   if (!changed) {
     notify('These points already belong to instance ' + edits.instances.get(group)!.label + '.')
     return
   }
-  recordEdit(field, 'assign', selection, { label: edits.instances.get(group)!.label })
-  finishEdit(edits, selection, counts.format(changed) + ' points → ' + groupName(edits, group))
+  commit(transaction, selection, counts.format(changed) + ' points → ' + groupName(edits, group))
 }
 
 /** I, in Instances mode: the selected instance with its neighbours, then alone, then everything. */
@@ -1024,7 +1032,7 @@ function applyClassLists() {
 }
 
 function reviewControls() {
-  const busy = opening || treeEditPending || reviewLoading || !!moveSelection
+  const busy = opening || editPending || reviewLoading || !!moveSelection
   const index = reviewRows.findIndex(row => row.group === activeGroup)
   startReviewButton.disabled = busy || !activeEdits
   previousTreeButton.disabled = busy || !reviewProgress || index <= 0
@@ -1136,7 +1144,7 @@ function renderReview() {
 }
 
 function focusReviewTree(group: number) {
-  if (!activeEdits || opening || treeEditPending || moveSelection) return
+  if (!activeEdits || opening || editPending || moveSelection) return
   pickRequest++
   setTool('view')
   clearLasso()
@@ -1168,35 +1176,41 @@ function markReviewed() {
   }
 }
 
-/** Shared ending of every edit: updates the view, flashes the changed points, and offers Undo. */
-function finishEdit(edits: InstanceEdits, points: Uint32Array, message: string) {
-  if (activeField !== undefined) editedFields.set(activeField, edits)
+/**
+ * Commits the changes of a transaction: sends them to the server, adds them to the
+ * history, updates the view, flashes the changed points, and offers Undo.
+ */
+function commit(transaction: Transaction, points: Uint32Array, message: string) {
+  const id = editQueue.push(transaction.request(message))
+  const { changes } = transaction
+  history.add({ id, message, time: Date.now(), fields: transaction.fields, points: transaction.count, changes })
   pickRequest++
   clearLasso()
-  refreshEditedField(edits)
+  afterChanges(changes)
   viewport.flash(points)
   confirmEdit(message)
 }
 
 function assignClass(group: number) {
   const edits = activeEdits
-  if (mode !== 'semantic' || !edits || activeField === undefined || opening || !selectedCount()) return
+  const field = activeField
+  if (mode !== 'semantic' || !edits || field === undefined || opening || editPending || !selectedCount()) return
   const selection = viewport.lassoSelection()
-  const changed = edits.move(selection, group)
+  const transaction = new Transaction()
+  const changed = transaction.assign(field, edits, selection, group)
   const name = className(edits.instances.get(group)!.label)
   if (!changed) {
     notify('The selected points are already ' + name + '.')
     return
   }
-  recordEdit(activeField, 'assign', selection, { label: edits.instances.get(group)!.label })
-  finishEdit(edits, selection, counts.format(changed) + ' points → ' + name)
+  commit(transaction, selection, counts.format(changed) + ' points → ' + name)
 }
 
 async function applyTreeEdit(operation: 'split' | 'unassign') {
   const dataset = cloud
   const field = activeField
   const edits = activeEdits
-  if (!dataset || field === undefined || !edits || treeEditPending || mode !== 'instances') return
+  if (!dataset || field === undefined || !edits || editPending || mode !== 'instances') return
   if (!activeFieldInfo()?.treeEdits) {
     warn('New instances and Unassign need an integer LAS Extra Bytes field.')
     return
@@ -1205,7 +1219,7 @@ async function applyTreeEdit(operation: 'split' | 'unassign') {
   if (!selection.length) return
   setTool('view')
   pickRequest++
-  treeEditPending = true
+  editPending = true
   renderUi()
   try {
     // The server picks a free label from the labels it knows, so earlier edits must arrive first.
@@ -1213,28 +1227,27 @@ async function applyTreeEdit(operation: 'split' | 'unassign') {
     const response = await request(cloudUrl(dataset) + '/fields/' + field + '/free-label')
     const labels: FreeLabels = await response.json()
     if (cloud !== dataset || activeEdits !== edits || opening) return
-    treeEditPending = false
+    editPending = false
+    const transaction = new Transaction()
     if (operation === 'split') {
       if (labels.next === null) throw Error('This field has no free instance IDs.')
-      const split = edits.split(selection, labels.next)
+      const split = transaction.split(field, edits, selection, labels.next)
       if (!split.count) return
-      recordEdit(field, 'assign', selection, { label: labels.next })
       activeGroup = split.group
-      finishEdit(edits, selection, counts.format(split.count) + ' points → new instance ' + labels.next)
+      commit(transaction, selection, counts.format(split.count) + ' points → new instance ' + labels.next)
     } else {
       if (labels.unassigned === null) throw Error('This field has no free value for unassigned points.')
-      const changed = edits.unassign(selection)
+      const changed = transaction.assign(field, edits, selection, 0)
       if (!changed) {
         notify('The selection is already unassigned.')
         return
       }
-      recordEdit(field, 'assign', selection, 'unassigned')
-      finishEdit(edits, selection, counts.format(changed) + ' points unassigned')
+      commit(transaction, selection, counts.format(changed) + ' points unassigned')
     }
   } catch (error) {
     if (cloud === dataset && activeEdits === edits) warn(error instanceof Error ? error.message : 'Could not edit instance assignments.')
   } finally {
-    treeEditPending = false
+    editPending = false
     renderUi()
   }
 }
@@ -1257,11 +1270,6 @@ function buildManifest(): ProjectManifest {
 /** Schedules a session save after a change to review progress, classes, or the editing setup. */
 function sessionChanged() {
   if (cloud && !opening) autosaver.markDirty()
-}
-
-/** Queues an edit for the server. The viewer has already applied it. */
-function recordEdit(field: number, kind: EditKind, points?: Uint32Array, to?: EditTarget) {
-  editQueue.push({ field, kind, to, points })
 }
 
 async function saveSession() {
@@ -1366,40 +1374,90 @@ function cancelMove() {
   renderUi()
 }
 
-function refreshEditedField(edits: InstanceEdits) {
-  const progress = activeField === undefined ? undefined : reviewByField.get(activeField)
-  if (progress) {
-    for (const group of edits.affectedGroups) {
+/**
+ * Updates everything that depends on labels after an edit, undo, or redo, which
+ * may have changed fields other than the active one. Instances whose points
+ * changed go back to the unfinished review queue.
+ */
+function afterChanges(changes: readonly FieldChange[]) {
+  for (const change of changes) {
+    const progress = reviewByField.get(change.field)
+    const labels = fieldLabels.get(change.field)
+    if (!progress || !labels) continue
+    for (const group of change.affected) {
       if (!group) continue
-      const label = edits.instances.get(group)?.label
+      const label = labels.instances.get(group)?.label
       if (label === undefined) progress.reviewed.clear()
       else progress.reviewed.delete(label)
     }
   }
-  if (reviewProgress) updateReviewRows(edits)
-  if (mode === 'semantic') renderClasses(edits)
-  viewport.setGroups(edits.groups)
-  refreshLabelColors()
+  const edits = activeEdits
+  if (edits && changes.some(change => change.field === activeField)) {
+    if (reviewProgress) updateReviewRows(edits)
+    if (mode === 'semantic') renderClasses(edits)
+    viewport.setGroups(edits.groups)
+    refreshLabelColors()
+    if (mode === 'instances' && instanceBoxes) computeInstanceBoxes()
+  }
   editRevision++
-  if (mode === 'instances' && instanceBoxes) computeInstanceBoxes()
   if (focusMode !== 'normal' || hiddenSet()?.size) updateVisibility()
-  if (activeGroup) showInstance(edits, activeGroup)
+  if (edits && activeGroup) showInstance(edits, activeGroup)
   else renderReview()
   renderUi()
   sessionChanged()
 }
 
-function changeHistory(direction: 'undo' | 'redo') {
-  const edits = activeEdits
-  if (!edits) return
-  const changed = edits[direction]()
-  if (!changed) return
-  if (activeField !== undefined) recordEdit(activeField, direction)
+/** The commit that undo or redo would take back or apply again. */
+function historyTarget(direction: 'undo' | 'redo') {
+  return direction === 'undo' ? history.undoTarget : history.redoTarget
+}
+
+/**
+ * Undoes or redoes the latest commit as a whole, whichever fields it changed. A
+ * commit made before the plot was opened gets its changes from the server first.
+ */
+async function changeHistory(direction: 'undo' | 'redo') {
+  const dataset = cloud
+  const target = historyTarget(direction)
+  if (!dataset || !target || opening || editPending) return
+  let changes = target.changes
+  const unloaded = () => changes!.some(change => !fieldLabels.has(change.field))
+  if (!changes || unloaded()) {
+    editPending = true
+    renderUi()
+    try {
+      changes = target.changes ??= decodeCommit(await buffer(cloudUrl(dataset) + '/commits/' + target.id))
+      for (const field of new Set(changes.map(change => change.field))) {
+        if (fieldLabels.has(field) || cloud !== dataset) continue
+        // The server's labels must include every earlier edit before the viewer takes them over.
+        if (!await editQueue.flush()) throw Error('Earlier edits are not stored on the server yet. Try again in a moment.')
+        await loadField(dataset, field)
+      }
+    } catch (error) {
+      if (cloud === dataset) warn(error instanceof Error ? error.message : 'Could not ' + direction + ' the edit.')
+      return
+    } finally {
+      editPending = false
+      renderUi()
+    }
+    if (cloud !== dataset || opening || target !== historyTarget(direction) || unloaded()) return
+  }
+  for (const change of changes) {
+    const labels = fieldLabels.get(change.field)!
+    if ([...change.affected].some(group => group !== 0 && !labels.instances.has(group))) {
+      void openPlot(dataset.id, 'The viewer did not know a label of this edit. The plot was reloaded from the server.')
+      return
+    }
+  }
+  const ordered = direction === 'undo' ? [...changes].reverse() : changes
+  for (const change of ordered) fieldLabels.get(change.field)!.apply(change, direction === 'undo' ? 'before' : 'after')
+  history.step(direction)
+  editQueue.push({ kind: direction, commit: target.id })
   toasts.clear('edit')
   pickRequest++
   clearLasso()
-  refreshEditedField(edits)
-  notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + counts.format(changed) + ' points')
+  afterChanges(changes)
+  notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + target.message)
 }
 
 function showInstance(edits: InstanceEdits, group: number) {
@@ -1591,7 +1649,8 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     }
     activeField = undefined
     activeEdits = undefined
-    editedFields.clear()
+    fieldLabels.clear()
+    history.reset(dataset.history)
     reviewByField.clear()
     classLists.clear()
     hiddenPoints = undefined
@@ -1726,16 +1785,8 @@ async function updateInstanceField(keepStatus = false) {
   const noteIsError = element('status').dataset.error === 'true'
   status(semantic ? 'Loading classes…' : 'Indexing instances…')
   try {
-    const edited = editedFields.get(Number(field))
-    const url = cloudUrl(dataset) + '/fields/' + field
-    const [edits, table] = await Promise.all([
-      edited ?? buffer(url + '/groups', dataset.pointCount * 4).then(bytes => new InstanceEdits(new Uint32Array(bytes))),
-      request(url + '/labels').then(response => response.json() as Promise<LabelTable>),
-    ])
+    const { edits, table } = await loadField(dataset, Number(field))
     if (serial !== groupRequest) return
-    for (const { group, label, color } of table.labels) {
-      if (!edits.instances.has(group)) edits.instances.set(group, { label, color })
-    }
     activeField = Number(field)
     activeEdits = edits
     viewport.setGroups(edits.groups)
@@ -1765,20 +1816,37 @@ async function updateInstanceField(keepStatus = false) {
   }
 }
 
+/**
+ * The labels of a field, loaded from the server the first time and then kept in
+ * `fieldLabels`, where edits, undo, and redo keep them current. The label table
+ * comes from the server every time, for the current counts.
+ */
+async function loadField(dataset: Cloud, field: number) {
+  const url = cloudUrl(dataset) + '/fields/' + field
+  const [groups, table] = await Promise.all([
+    fieldLabels.has(field) ? undefined : buffer(url + '/groups', dataset.pointCount * 4),
+    request(url + '/labels').then(response => response.json() as Promise<LabelTable>),
+  ])
+  if (cloud !== dataset) throw Error('Another plot was opened.')
+  // Another request may have loaded the field in the meantime; keep the one in use.
+  let edits = fieldLabels.get(field)
+  if (!edits) fieldLabels.set(field, edits = new InstanceEdits(new Uint32Array(groups!)))
+  for (const { group, label, color } of table.labels) {
+    if (!edits.instances.has(group)) edits.instances.set(group, { label, color })
+  }
+  return { edits, table }
+}
+
 /** Loads the class field paired with the instance field, to hide classes in Instances mode. */
 async function loadPair(dataset: Cloud, serial: number) {
   if (mode !== 'instances') return
   const id = pairFieldId()
   if (id === undefined || !dataset.fields.some(field => field.id === id)) return
   try {
-    const url = cloudUrl(dataset) + '/fields/' + id
-    const edited = editedFields.get(id)
-    const [groups, table] = await Promise.all([
-      edited ? edited.groups : buffer(url + '/groups', dataset.pointCount * 4).then(bytes => new Uint32Array(bytes)),
-      request(url + '/labels').then(response => response.json() as Promise<LabelTable>),
-    ])
+    const { edits, table } = await loadField(dataset, id)
     if (serial !== groupRequest || cloud !== dataset) return
-    pair = { id, groups, labels: table.labels }
+    // The same groups as the field's labels, so undo and redo keep them current.
+    pair = { id, groups: edits.groups, labels: table.labels }
     renderClassToggles()
     if (hiddenSet()?.size) updateVisibility()
   } catch (error) {
@@ -1791,7 +1859,7 @@ async function selectPoint(x: number, y: number) {
   const dataset = cloud
   const field = activeField
   const edits = activeEdits
-  if (!dataset || !edits || field === undefined || opening || treeEditPending) return
+  if (!dataset || !edits || field === undefined || opening || editPending) return
   const serial = ++pickRequest
   const start = performance.now()
   try {
@@ -1806,15 +1874,15 @@ async function selectPoint(x: number, y: number) {
     if (!edits.instances.has(group)) throw Error('This point has a label the viewer does not know. Reload the plot.')
     if (moveSelection) {
       const selection = moveSelection
-      const changed = edits.move(selection, group)
+      const transaction = new Transaction()
+      const changed = transaction.assign(field, edits, selection, group)
       if (!changed) {
         notify('These points already belong to instance ' + edits.instances.get(group)!.label + '. Click another instance.')
         return
       }
-      recordEdit(field, 'assign', selection, { label: edits.instances.get(group)!.label })
       moveSelection = undefined
       activeGroup = group
-      finishEdit(edits, selection, counts.format(changed) + ' points → ' + groupName(edits, group))
+      commit(transaction, selection, counts.format(changed) + ' points → ' + groupName(edits, group))
       return
     }
     if (activeGroup !== group) clearLasso()
@@ -1923,7 +1991,7 @@ function showPalette() {
 }
 
 function registerCommands() {
-  const editing = () => !!activeEdits && !opening && !treeEditPending
+  const editing = () => !!activeEdits && !opening && !editPending
   const instances = () => editing() && mode === 'instances'
   commands.register(
     {
