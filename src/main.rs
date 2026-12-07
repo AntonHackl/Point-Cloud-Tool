@@ -1,8 +1,10 @@
 mod cloud;
 mod edits;
 mod export;
+mod library;
 mod project;
 mod review;
+mod segment;
 mod workspace;
 
 use std::path::{Path as FilePath, PathBuf};
@@ -17,18 +19,23 @@ use axum::{
     routing::{get, post, put},
 };
 use edits::{EditError, EditOperation};
+use library::{Library, LibraryFolder, LibraryFolders};
+use segment::{SegmentError, SegmentRequest, SegmentStatus, Snap};
 use serde::{Deserialize, Serialize};
 use tokio::{io::AsyncWriteExt, sync::Mutex};
 use tokio_util::io::ReaderStream;
 use tower_http::{CompressionLevel, compression::CompressionLayer, services::ServeDir};
 use ts_rs::TS;
-use workspace::{Import, Plot, PlotList, Workspaces};
+use workspace::{Import, Plot, PlotDetails, Workspaces};
 
 struct App {
     workspaces: Workspaces,
+    library: Arc<Library>,
     default_plot: Option<String>,
     /// The one plot kept in memory. Opening another plot replaces it.
     loaded: Mutex<Option<Arc<Plot>>>,
+    /// The SNAP service, for the Segment tool.
+    snap: Snap,
 }
 
 struct ApiError(StatusCode, String, Option<u64>);
@@ -85,6 +92,59 @@ impl IntoResponse for ApiError {
     }
 }
 
+/// A plot in the list: a library file, or a workspace without one, such as an upload.
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+struct PlotEntry {
+    /// Library files: the key for `POST /api/library/open`. Other workspaces: the plot ID.
+    key: String,
+    library: bool,
+    name: String,
+    /// The collection's groups from the outside in, such as `["for-instance", "NIBIO"]`.
+    groups: Vec<String>,
+    /// The groups joined with " / ".
+    collection: String,
+    description: Option<String>,
+    #[ts(type = "number")]
+    point_count: u64,
+    /// Unknown for workspaces outside the library.
+    has_rgb: Option<bool>,
+    instances: Option<bool>,
+    workspace: Option<WorkspaceStatus>,
+    /// Another library file with the same content. Both share one workspace.
+    same_as: Option<String>,
+}
+
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+struct WorkspaceStatus {
+    id: String,
+    edited: bool,
+    /// Milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    updated_at: u64,
+}
+
+#[derive(Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+struct PlotList {
+    default_plot: Option<String>,
+    entries: Vec<PlotEntry>,
+    folders: Vec<LibraryFolder>,
+    /// Fingerprints are still being computed, so some files don't show their workspace yet.
+    indexing: bool,
+}
+
+/// The body of `POST /api/library/open`.
+#[derive(Deserialize, TS)]
+#[ts(export)]
+struct OpenLibraryPlot {
+    key: String,
+}
+
 const FRONTEND_BUILD_HINT: &str = "Viewer files are missing. From the project root, run pnpm --dir web install --frozen-lockfile and pnpm --dir web build, then restart the server.";
 
 fn frontend_dir(executable: &FilePath) -> Option<PathBuf> {
@@ -109,13 +169,7 @@ fn import_kind(name: &str) -> Option<Import> {
 
 /// Imports the default plot into its workspace. Returns its plot ID.
 fn import_default(workspaces: &Workspaces) -> Option<String> {
-    let path = std::env::var_os("POINT_CLOUD_DEFAULT_FILE")
-        .map(PathBuf::from)
-        .or_else(|| {
-            let path = PathBuf::from(std::env::var_os("USERPROFILE")?)
-                .join("Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz");
-            path.is_file().then_some(path)
-        })?;
+    let path = PathBuf::from(std::env::var_os("POINT_CLOUD_DEFAULT_FILE")?);
     let name = path.file_name()?.to_string_lossy().into_owned();
     let kind = import_kind(&name)?;
     let imported = match kind {
@@ -147,6 +201,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
     let workspaces = Workspaces::from_env()?;
     println!("Storing plots in {}", workspaces.root().display());
+    // The library's configuration sits next to the plots folder.
+    let library = Arc::new(Library::new(
+        workspaces
+            .root()
+            .parent()
+            .unwrap_or(workspaces.root())
+            .to_path_buf(),
+    ));
+    let scan = Arc::clone(&library);
+    tokio::task::spawn_blocking(move || scan.rescan()).await?;
+    println!(
+        "Library: {} files in {} folders",
+        library.entries().len(),
+        library.folders().len()
+    );
+    index_in_background(&library);
     let (workspaces, default_plot, loaded) = tokio::task::spawn_blocking(move || {
         let default_plot = import_default(&workspaces);
         // Load the default plot now so the first page load is fast.
@@ -178,6 +248,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .layer(DefaultBodyLimit::disable()),
         )
         .route("/api/plots/{id}", get(plot_details).delete(delete_plot))
+        .route("/api/library/open", post(open_library_plot))
+        .route("/api/library/folders", put(set_library_folders))
         .route("/api/plots/{id}/positions", get(positions))
         .route("/api/plots/{id}/rgb", get(rgb))
         .route("/api/plots/{id}/fields/{field}/colors", get(colors))
@@ -194,6 +266,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/plots/{id}/session",
             put(put_session).layer(DefaultBodyLimit::max(project::MAX_MANIFEST_BYTES)),
         )
+        .route("/api/plots/{id}/segment", post(segment_object))
+        .route("/api/segment/status", get(segment_status))
         .route("/api/plots/{id}/export.laz", get(export_laz))
         .route("/api/plots/{id}/project.pctproject", get(export_project))
         .layer(
@@ -203,8 +277,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         )
         .with_state(Arc::new(App {
             workspaces,
+            library,
             default_plot,
             loaded: Mutex::new(loaded),
+            snap: Snap::from_env(port),
         }));
     let app = match frontend_dir(&std::env::current_exe()?) {
         Some(directory) => api.fallback_service(ServeDir::new(directory)),
@@ -281,13 +357,154 @@ fn no_store(response: impl IntoResponse) -> Response {
     ([(header::CACHE_CONTROL, "no-store")], response).into_response()
 }
 
-async fn list_plots(State(app): State<Arc<App>>) -> Result<Response, ApiError> {
+/// Computes missing library fingerprints on a separate thread.
+fn index_in_background(library: &Arc<Library>) {
+    if library.indexing() {
+        let library = Arc::clone(library);
+        std::thread::spawn(move || library.index_pending());
+    }
+}
+
+/// Plot details with the class names from the library's manifest.
+fn details(app: &App, plot: &Plot, resumed: bool) -> PlotDetails {
+    let mut details = plot.details(resumed);
+    details.class_names = app.library.class_names(&details.fingerprint);
+    details
+}
+
+#[derive(Deserialize)]
+struct ListQuery {
+    #[serde(default)]
+    rescan: bool,
+}
+
+/// Library files, matched to their workspaces by fingerprint, then the other workspaces.
+async fn list_plots(
+    State(app): State<Arc<App>>,
+    Query(query): Query<ListQuery>,
+) -> Result<Response, ApiError> {
     let state = Arc::clone(&app);
-    let plots = blocking(move || Ok(state.workspaces.list())).await?;
+    let (files, workspaces) = blocking(move || {
+        if query.rescan {
+            state.library.rescan();
+        }
+        Ok((state.library.entries(), state.workspaces.list()))
+    })
+    .await?;
+    if query.rescan {
+        index_in_background(&app.library);
+    }
+    let status = |plot: &workspace::PlotSummary| WorkspaceStatus {
+        id: plot.id.clone(),
+        edited: plot.edited,
+        updated_at: plot.updated_at,
+    };
+    let by_id: std::collections::HashMap<_, _> = workspaces
+        .iter()
+        .map(|plot| (plot.id.as_str(), plot))
+        .collect();
+    let mut matched = std::collections::HashSet::new();
+    let mut entries: Vec<PlotEntry> = files
+        .iter()
+        .map(|file| {
+            let id = file.fingerprint.as_deref().map(workspace::plot_id);
+            let workspace = id.as_deref().and_then(|id| by_id.get(id)).map(|plot| {
+                matched.insert(plot.id.clone());
+                status(plot)
+            });
+            // Identical files share one workspace, so say which file it also belongs to.
+            let same_as = file.fingerprint.as_ref().and_then(|print| {
+                files
+                    .iter()
+                    .find(|other| {
+                        other.key != file.key && other.fingerprint.as_ref() == Some(print)
+                    })
+                    .map(|other| other.collection.clone() + " / " + &other.name)
+            });
+            PlotEntry {
+                key: file.key.clone(),
+                library: true,
+                name: file.name.clone(),
+                groups: file.groups.clone(),
+                collection: file.collection.clone(),
+                description: file.description.clone(),
+                point_count: file.point_count,
+                has_rgb: Some(file.has_rgb),
+                instances: Some(file.instances),
+                workspace,
+                same_as,
+            }
+        })
+        .collect();
+    entries.extend(
+        workspaces
+            .iter()
+            .filter(|plot| !matched.contains(&plot.id))
+            .map(|plot| PlotEntry {
+                key: plot.id.clone(),
+                library: false,
+                name: plot.name.clone(),
+                groups: vec!["Uploaded".into()],
+                collection: "Uploaded".into(),
+                description: None,
+                point_count: plot.point_count as u64,
+                has_rgb: None,
+                instances: None,
+                workspace: Some(status(plot)),
+                same_as: None,
+            }),
+    );
     Ok(no_store(Json(PlotList {
         default_plot: app.default_plot.clone(),
-        plots,
+        entries,
+        folders: app.library.folders(),
+        indexing: app.library.indexing(),
     })))
+}
+
+/// Opens a library file: creates its workspace on first use, else resumes it.
+async fn open_library_plot(
+    State(app): State<Arc<App>>,
+    Json(body): Json<OpenLibraryPlot>,
+) -> Result<Response, ApiError> {
+    let state = Arc::clone(&app);
+    let id = blocking(move || {
+        let file = state
+            .library
+            .resolve(&body.key)
+            .map_err(ApiError::invalid)?;
+        let id = workspace::plot_id(file.fingerprint.as_deref().unwrap_or_default());
+        if !state.workspaces.exists(&id) {
+            let name = file
+                .path
+                .file_name()
+                .map_or_else(String::new, |name| name.to_string_lossy().into_owned());
+            state
+                .workspaces
+                .import(&file.path, name, Import::Cloud)
+                .map_err(ApiError::invalid)?;
+        }
+        Ok(id)
+    })
+    .await?;
+    let plot = plot(&app, &id).await?;
+    Ok(no_store(Json(details(&app, &plot, false))))
+}
+
+async fn set_library_folders(
+    State(app): State<Arc<App>>,
+    Json(body): Json<LibraryFolders>,
+) -> Result<StatusCode, ApiError> {
+    let state = Arc::clone(&app);
+    blocking(move || {
+        state
+            .library
+            .set_folders(body.folders)
+            .map_err(ApiError::invalid)
+    })
+    .await?;
+    index_in_background(&app.library);
+    Ok(StatusCode::NO_CONTENT)
 }
 
 async fn import_plot(
@@ -327,14 +544,15 @@ async fn import_plot(
     })
     .await?;
     let plot = plot(&app, &id).await?;
-    Ok(no_store(Json(plot.details(resumed))))
+    Ok(no_store(Json(details(&app, &plot, resumed))))
 }
 
 async fn plot_details(
     State(app): State<Arc<App>>,
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
-    Ok(no_store(Json(plot(&app, &id).await?.details(false))))
+    let plot = plot(&app, &id).await?;
+    Ok(no_store(Json(details(&app, &plot, false))))
 }
 
 async fn delete_plot(
@@ -588,6 +806,51 @@ async fn download(app: Arc<App>, id: String, project: bool) -> Result<Response, 
         Body::from_stream(ReaderStream::new(tokio::fs::File::from_std(file))),
     )
         .into_response())
+}
+
+async fn segment_status(State(app): State<Arc<App>>) -> Json<SegmentStatus> {
+    Json(app.snap.status().await)
+}
+
+/// Segments the object under the clicks with SNAP. Answers its points as little-endian u32
+/// indices, with the `SegmentInfo` as JSON in the `X-Segment-Info` header.
+async fn segment_object(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(request): Json<SegmentRequest>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    segment::validate(&request, plot.cloud.meta.point_count).map_err(ApiError::invalid)?;
+    let (points, info) = app
+        .snap
+        .segment(
+            &segment::PlotPoints {
+                id: &plot.id,
+                positions: &plot.cloud.positions,
+                point_count: plot.cloud.meta.point_count,
+            },
+            &request,
+        )
+        .await
+        .map_err(|error| match error {
+            SegmentError::Unavailable => ApiError(
+                StatusCode::SERVICE_UNAVAILABLE,
+                segment::NOT_RUNNING.into(),
+                None,
+            ),
+            SegmentError::Invalid(message) => ApiError::invalid(message),
+            SegmentError::Failed(message) => {
+                eprintln!("Segment: {message}");
+                ApiError(StatusCode::BAD_GATEWAY, message, None)
+            }
+        })?;
+    let info = serde_json::to_string(&info).map_err(ApiError::internal)?;
+    let mut response = binary(points, Cache::None);
+    response.headers_mut().insert(
+        "x-segment-info",
+        HeaderValue::from_str(&info).map_err(ApiError::internal)?,
+    );
+    Ok(response)
 }
 
 async fn export_laz(

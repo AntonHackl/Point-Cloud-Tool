@@ -16,17 +16,32 @@ The server keeps every opened plot in a workspace under `POINT_CLOUD_DATA_DIR` (
   edits.log      append-only edit log
 ```
 
+### Library
+
+The library lists LAS/LAZ files in folders without importing them (see `src/library.rs`). The folders come from `<data>/library.json` (`<data>` is the folder that holds `plots`) and `POINT_CLOUD_LIBRARY`. The server reads only each file's header for the list and computes fingerprints on a background thread, cached in `<data>/library-index.json` by path, size and change time; `indexing` in the list is true until all are known. A library file matches a workspace when their fingerprints match. Requests name library files by the `key` from the list, never by path, so the server opens only files it found. A `manifest.json` in a library folder gives collection names, descriptions and class names, which `PlotDetails.classNames` passes on.
+
 The plot ID is the first 16 hex characters of the SHA-256 fingerprint of the LAZ, so importing the same file again resumes its workspace (`resumed: true`). Importing a `.pctproject` uses its embedded `cloud.laz` and starts the session from its `project.json`. The server keeps one plot in memory and loads another one on its first request.
 
 | Method and path | Response |
 |---|---|
-| `GET /api/plots` | [`PlotList`](../web/src/api-types/PlotList.ts), most recently changed first |
+| `GET /api/plots` | [`PlotList`](../web/src/api-types/PlotList.ts): library files matched to their workspaces, then the other workspaces, most recently changed first. `?rescan=true` reads the library folders again |
+| `POST /api/library/open` | Body: [`OpenLibraryPlot`](../web/src/api-types/OpenLibraryPlot.ts) JSON with a library `key` from the list. Creates the file's workspace on first use. [`PlotDetails`](../web/src/api-types/PlotDetails.ts) |
+| `PUT /api/library/folders` | Body: [`LibraryFolders`](../web/src/api-types/LibraryFolders.ts) JSON with full folder paths. 204, or 400 for a missing or relative folder |
 | `POST /api/plots` | Upload one `file` part (`.las`, `.laz`, or `.pctproject`). [`PlotDetails`](../web/src/api-types/PlotDetails.ts) |
 | `GET /api/plots/{id}` | [`PlotDetails`](../web/src/api-types/PlotDetails.ts) |
 | `DELETE /api/plots/{id}` | 204. Deletes the workspace |
 | `PUT /api/plots/{id}/session` | Body: [`ProjectManifest`](../web/src/api-types/ProjectManifest.ts) JSON. 204. Last write wins |
 | `GET /api/plots/{id}/export.laz` | The original LAZ with all edits applied |
 | `GET /api/plots/{id}/project.pctproject` | A project: the edited LAZ and the session |
+
+### Segment
+
+The Segment tool's requests go to the server, which passes them to the SNAP service (`sam/service.py`, see [sam/README.md](../sam/README.md)) at `POINT_CLOUD_SAM_URL`, else `http://127.0.0.1:{POINT_CLOUD_SAM_PORT}`, else the server's port + 100. The first request for a plot sends the service its positions. The service keeps the tile it prepared for the last object, so further clicks in it are fast.
+
+| Method and path | Response |
+|---|---|
+| `GET /api/segment/status` | [`SegmentStatus`](../web/src/api-types/SegmentStatus.ts): whether the service answers, and its GPU |
+| `POST /api/plots/{id}/segment` | Body: [`SegmentRequest`](../web/src/api-types/SegmentRequest.ts) JSON: every click on one object as point indices, and the scan type. `u32` indices of the object's points, with [`SegmentInfo`](../web/src/api-types/SegmentInfo.ts) JSON in the `x-segment-info` header. 400 for invalid clicks or clicks too far apart for one tile, 502 when the service fails, 503 when it isn't running |
 
 ## Per-point data
 

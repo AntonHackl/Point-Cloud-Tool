@@ -21,7 +21,12 @@ const lasClassNames = [
   'Wire structure connector', 'Bridge deck', 'High noise',
 ]
 
-export function defaultClassName(fieldName: string, value: string) {
+/** Class names known for a field, such as those from a dataset's manifest, by label. */
+export type ClassNames = { [label in string]?: string }
+
+export function defaultClassName(fieldName: string, value: string, names?: ClassNames) {
+  const known = names?.[value]
+  if (known) return known
   const standard = fieldName.toLowerCase() === 'classification' && /^\d+$/.test(value)
     ? lasClassNames[Number(value)] : undefined
   return standard ?? 'Class ' + value
@@ -36,12 +41,12 @@ export function compareValues(a: string, b: string) {
  * list, classes get default names, the plot's colors, and keys 1–9, 0 in order.
  */
 export function resolveClasses(
-  fieldName: string, labels: readonly { label: string; color: Rgb }[], saved?: readonly ClassDefinition[],
+  fieldName: string, labels: readonly { label: string; color: Rgb }[], saved?: readonly ClassDefinition[], names?: ClassNames,
 ): ResolvedClass[] {
   const sorted = [...labels].sort((a, b) => compareValues(a.label, b.label))
   if (!saved) {
     return sorted.map(({ label, color }, index) => ({
-      value: label, name: defaultClassName(fieldName, label), color: [...color], key: CLASS_KEYS[index], present: true,
+      value: label, name: defaultClassName(fieldName, label, names), color: [...color], key: CLASS_KEYS[index], present: true,
     }))
   }
   const byValue = new Map(saved.map(entry => [entry.value, entry]))
@@ -49,7 +54,7 @@ export function resolveClasses(
   const classes: ResolvedClass[] = sorted.map(({ label, color }) => {
     const entry = byValue.get(label)
     return entry ? { ...entry, color: [...entry.color], present: true }
-      : { value: label, name: defaultClassName(fieldName, label), color: [...color], present: true }
+      : { value: label, name: defaultClassName(fieldName, label, names), color: [...color], present: true }
   })
   for (const entry of saved) {
     if (!present.has(entry.value)) classes.push({ ...entry, color: [...entry.color], present: false })

@@ -5,3 +5,5 @@
 /test-results/
 /.worktree-env.ps1
 /.worktree-env.sh
+/sam/.venv/
+__pycache__/

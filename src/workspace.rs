@@ -58,14 +58,6 @@ pub struct PlotSummary {
     pub edited: bool,
 }
 
-#[derive(Debug, Clone, Serialize, TS)]
-#[serde(rename_all = "camelCase")]
-#[ts(export)]
-pub struct PlotList {
-    pub default_plot: Option<String>,
-    pub plots: Vec<PlotSummary>,
-}
-
 /// Everything the viewer needs to open a plot.
 #[derive(Clone, Serialize, TS)]
 #[serde(rename_all = "camelCase")]
@@ -86,6 +78,8 @@ pub struct PlotDetails {
     pub edit_seq: u64,
     /// True when an import found an existing workspace for the same file.
     pub resumed: bool,
+    /// Class names from the library's manifest, by field name and label.
+    pub class_names: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -117,6 +111,11 @@ pub enum Import {
     Project,
 }
 
+/// The plot ID for a file's SHA-256 fingerprint.
+pub fn plot_id(fingerprint: &str) -> String {
+    fingerprint.chars().take(ID_LENGTH).collect()
+}
+
 fn now() -> u64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -128,7 +127,7 @@ fn modified(path: &Path) -> Option<u64> {
     Some(time.duration_since(UNIX_EPOCH).ok()?.as_millis() as u64)
 }
 
-fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
+pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     let directory = path.parent().ok_or("Invalid workspace path.")?;
     let mut temp = tempfile::NamedTempFile::new_in(directory).map_err(|error| error.to_string())?;
     temp.write_all(bytes).map_err(|error| error.to_string())?;
@@ -225,7 +224,7 @@ impl Workspaces {
         };
         let source = laz.as_ref().map_or(file, |laz| laz.path());
         let print = fingerprint(source).map_err(|error| error.to_string())?;
-        let id = print[..ID_LENGTH].to_owned();
+        let id = plot_id(&print);
         let directory = self.root.join(&id);
         if directory.join(INFO).is_file() {
             return Ok((id, true));
@@ -285,7 +284,9 @@ impl Workspaces {
 
     /// The plot ID a local LAS/LAZ file would get, without copying it.
     pub fn id_for(path: &Path) -> Result<String, String> {
-        Ok(fingerprint(path).map_err(|error| error.to_string())?[..ID_LENGTH].to_owned())
+        Ok(plot_id(
+            &fingerprint(path).map_err(|error| error.to_string())?,
+        ))
     }
 
     pub fn exists(&self, id: &str) -> bool {
@@ -391,6 +392,7 @@ impl Plot {
             session: state.session.clone(),
             edit_seq: state.edits.seq,
             resumed,
+            class_names: Default::default(),
         }
     }
 

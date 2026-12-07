@@ -12,7 +12,7 @@ pnpm --dir web build
 cargo run --release
 ```
 
-Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in a browser with WebGL 2. Pick a plot from the list at the top left, or choose **⋯ → Open file…** to import LAS/LAZ or a `.pctproject`. Drag to orbit, right-drag to pan, and scroll to zoom. The line at the bottom of the view shows what the mouse and keys do at the moment.
+Open [http://127.0.0.1:3000](http://127.0.0.1:3000) in a browser with WebGL 2. Click the plot name at the top left or press **Ctrl+O** to choose a plot (see [Plots](#plots)), or drop a LAS/LAZ or `.pctproject` file on the window. Drag to orbit, right-drag to pan, and scroll to zoom. The line at the bottom of the view shows what the mouse and keys do at the moment.
 
 After building, you can also double-click target/release/point-cloud-tool.exe in Explorer. Keep its terminal open while using the viewer.
 
@@ -22,7 +22,24 @@ The viewer draws in the browser, so the browser's GPU sets the speed, not the se
 
 The server keeps each plot in a workspace on the server, in `%LOCALAPPDATA%\point-cloud-tool\plots` (set `POINT_CLOUD_DATA_DIR` to use another folder). A workspace holds the original file, the editing session, and a log of every edit. Edits are stored on the server as you make them, so a refresh, a closed tab, or a server restart loses nothing. Importing the same file again opens its workspace with your earlier work; use **⋯ → Discard all edits…** to return to the original labels. The top bar shows whether all changes are saved, and the browser asks before leaving the page while one is still on its way. See [docs/api.md](docs/api.md) for the API.
 
-On startup, the server imports `Documents/Uni/Spatial_Data_Analysis/for-instance/NIBIO/dev_plot.laz` from your Windows user profile as the default plot if the file exists. This is the working copy of `plot_22_annotated.laz`. Set `POINT_CLOUD_DEFAULT_FILE` before starting the server to use a different LAS/LAZ or project file. The viewer opens the plot you used last in this browser, or the default plot.
+The viewer opens the plot you used last in this browser. Set `POINT_CLOUD_DEFAULT_FILE` to a LAS/LAZ or project file to open that one when the browser has none yet.
+
+### Plots
+
+**Ctrl+O** (or the plot name at the top left) opens the plot list. It shows every LAS/LAZ file in the *library folders* as a tree of collections and their subfolders (for example **for-instance** → **NIBIO**), plus files you uploaded. **Recent** at the top lists the plots you worked on last. Groups start folded: click one, or choose it with the arrow keys and press **→** or **Enter**, to open it; **←** folds it again. The list remembers which groups you opened. Typing searches all plots by name or collection; **Enter** opens the chosen plot.
+
+- A dot shows each plot's state: empty for not opened yet, grey for opened, orange for edited. The right column says when it last changed.
+- A library file is copied into its workspace the first time you open it, so the file itself is never changed. Files with the same content share one workspace; the list says "same file as …".
+- **✕** on a row removes your work on that plot (edits, review progress, class lists). A library file stays in the list and opens fresh; an uploaded file disappears. The plot that is open can't be removed; use **⋯ → Discard all edits…** for it.
+- **Folders…** in the list, or **⋯ → Library folders…**, sets the library folders, one full path per line. They are stored in `library.json` next to the plots folder and shared by every checkout. `POINT_CLOUD_LIBRARY` adds folders (separated by `;`) that the viewer can't remove.
+- **Add files…**, **⋯ → Open file…**, or dropping a file on the window uploads it. Uploads that aren't in a library folder appear under **Uploaded**.
+
+A library folder can hold a `manifest.json` that names its subfolders and their classes. The list then shows the collection's name and description, and the class names replace the standard LAS names for `classification` until you save your own class list:
+
+```json
+{ "lautx": { "name": "LAUTx", "domain": "forest, handheld scanner", "licence": "CC BY 4.0",
+             "classification": { "2": "non-tree", "3": "unlabelled", "4": "tree" } } }
+```
 
 ### Editing
 
@@ -32,9 +49,11 @@ Press **X** or choose **Lasso** and left-click the corners of a polygon. It sele
 
 Press **B** or choose **Brush** to paint the selection instead. Left-drag selects the points under the circle, through the depth of the view, and every stroke adds to the selection; **Ctrl**+drag erases. To change the size, use **Shift+scroll**, the **Size** slider next to the Brush button, or **[** and **]** (also **-** and **+**). The size is in screen pixels, shows next to the cursor while it changes, and is remembered. The view stays still during a stroke; between strokes, navigation works as in the Lasso tool. **Esc** clears the selection first, then leaves the tool. Like the lasso, the brush only takes visible points, so hide what is in front first.
 
+Press **S** or choose **Segment** to select whole objects with a click. The [SNAP](https://github.com/neu-3dvi/SNAP) model finds the object under the click, and the selection shows it; it works best on compact objects such as cars, poles, signs, bins and furniture, and poorly on trees (see [sam/README.md](sam/README.md)). If parts are missing, click them: each click adds to the same object and the whole object is computed again. **Enter** finishes the object, so the next click starts a new one; **Backspace** takes back the last click, and **Esc** takes the object back out of the selection. As with the lasso, the first click replaces the selection, **Shift**+click adds an object, and **Ctrl**+click removes one. SNAP can't remove points, so fix extra points with the Lasso or Brush. Dragging rotates as in the normal view. **Scan** next to the button tells SNAP what kind of scan it sees: **Outdoor** for street, terrain and forest scans from the ground or a drone, **Indoor** for rooms, **Aerial** for airborne scans of large areas. The first click in a new area takes a few seconds, while SNAP prepares a tile of about 10–40 m around it; further clicks in that tile take a fraction of a second. SNAP only sees that tile, so a large object can be cut off at its edge; with `?debug` in the URL, a yellow box shows the tile while the Segment tool is on. The Segment tool needs the SNAP service, a separate program that runs the model on the graphics card: set it up once as described in [sam/README.md](sam/README.md), then start it with `powershell -File scripts/t3-dev.ps1 sam` next to the server.
+
 To keep the lasso and brush from reaching through to the back of the plot, pull in **Depth** next to the Lasso and Brush buttons, or use **Alt+scroll** in either tool (up brings the limit closer). Points farther from the camera than the limit are not drawn and not selected while the tool is on. The slider starts at the camera's far plane, which limits nothing; its range runs to the far side of the plot from where the camera stands. Leaving the tool shows everything again and keeps the limit for next time; opening another plot resets it. **Depth limit: off** in the command search removes it.
 
-The crosshair marks where the view looks for the orbit pivot. When both mouse buttons are held, the most recently pressed button controls navigation. **Esc** steps back: it cancels a polygon, then a move, leaves the Lasso or Brush tool, clears the selection, ends the focus, shows hidden points again, and then deselects the class or instance.
+The crosshair marks where the view looks for the orbit pivot. When both mouse buttons are held, the most recently pressed button controls navigation. **Esc** steps back: it cancels a polygon, then a move, takes back a Segment object, leaves the Lasso, Brush or Segment tool, clears the selection, ends the focus, shows hidden points again, and then deselects the class or instance.
 
 **Ctrl+K** (or **Commands** in the top bar) searches every action that can run at the moment, with its key: edits, view and file actions, classes to assign or show, neighbours to move to, instances to go to, colorings, fields, and plots. Type a few letters, pick with the arrow keys, and press **Enter**.
 

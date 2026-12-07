@@ -18,6 +18,8 @@ describe('resolveClasses', () => {
       { value: '10', name: 'Rail', color: [1, 1, 1], key: '3', present: true },
     ])
     expect(resolveClasses('semantic_pred', labels)[0].name).toBe('Class 2')
+    // Names from a dataset's manifest come before the standard LAS names.
+    expect(resolveClasses('classification', labels, undefined, { 2: 'floor' })[0].name).toBe('floor')
   })
 
   it('uses saved names and keys and keeps saved values missing from the plot', () => {
