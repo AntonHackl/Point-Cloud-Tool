@@ -2436,6 +2436,8 @@ function renderTransaction() {
   if (!open || transactionBar.hidden) return
   const steps = open.steps.length
   const net = editing.changesLabels ? editing.netPoints() : 0
+  // After a reload, the changes of earlier steps come from the server first.
+  if (net === undefined) editing.loadSummary()
   const parts = [open.cursor === steps ? steps + (steps === 1 ? ' step' : ' steps') : open.cursor + ' of ' + steps + ' steps']
   if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : 'no label changes')
   element('transaction-summary').textContent = parts.join(' · ')

@@ -95,6 +95,8 @@ export class Editing {
   private working = false
   private summaryCache: { version: number; net?: number } | undefined
   private changedCache: { version: number; points: Uint32Array } | undefined
+  /** The version whose missing step changes were fetched for the summary, so a failure isn't retried in a loop. */
+  private summaryFetched = -1
   private version = 0
 
   constructor(private readonly host: EditingHost, readonly field: number) {}
@@ -185,6 +187,27 @@ export class Editing {
       this.summaryCache = { version: this.version, net }
     }
     return this.summaryCache.net
+  }
+
+  /**
+   * Fetches the changes of applied steps made before the plot opened, so `netPoints`
+   * can count them, and calls the host's `changed` when they are in. Does nothing when
+   * every change is known, or after an earlier try for the same transaction state.
+   */
+  loadSummary() {
+    const missing = this.appliedEdits().filter(step => !step.changes)
+    if (!missing.length || this.summaryFetched === this.version) return
+    const version = this.summaryFetched = this.version
+    void (async () => {
+      try {
+        for (const step of missing) step.changes ??= decodeCommit(await this.host.fetchCommit(step.id))
+      } catch {
+        // The summary goes without a point count.
+        return
+      }
+      if (this.summaryCache?.version === version) this.summaryCache = undefined
+      this.host.changed()
+    })()
   }
 
   /**

@@ -7,7 +7,7 @@ import { InstanceEdits } from './instance-edits'
 const points = (...values: number[]) => new Uint32Array(values)
 
 /** An `Editing` over one field (0), with a fake server that records what it is sent. */
-function setup(groups: number[], names: string[], fetched?: Uint32Array) {
+function setup(groups: number[], names: string[], fetched?: Uint32Array, changed = () => {}) {
   const field = new InstanceEdits(new Uint32Array(groups))
   names.forEach((label, index) => field.instances.set(index + 1, { label }))
   const sent: EditRequest[] = []
@@ -20,7 +20,7 @@ function setup(groups: number[], names: string[], fetched?: Uint32Array) {
     },
     labels: id => id === 0 ? field : undefined,
     loadField: async () => {},
-    changed: () => {},
+    changed,
   }, 0)
   editing.reset({ field: 0, head: 0, commits: [], transaction: null })
   const edit = (selection: Uint32Array, group: number, message: string, scope?: Uint32Array) => {
@@ -144,6 +144,22 @@ describe('Editing', () => {
     await editing.back()
     expect(groups()).toEqual([1, 1])
     expect(sent).toEqual([{ field: 0, kind: 'back', step: 7 }])
+  })
+
+  it('counts the points of steps made before the plot was opened once their changes are fetched', async () => {
+    let changed!: () => void
+    const done = new Promise<void>(resolve => { changed = resolve })
+    const { editing } = setup([2, 1], ['a', 'b'], points(1, 0, 2, 1, 0, 1), () => changed())
+    editing.reset({
+      field: 0,
+      head: 0,
+      commits: [],
+      transaction: { cursor: 1, steps: [{ id: 7, message: 'earlier', time: 1, fields: [0], points: 1 }] },
+    })
+    expect(editing.netPoints()).toBeUndefined()
+    editing.loadSummary()
+    await done
+    expect(editing.netPoints()).toBe(1)
   })
 
   it('refuses a change to a group the viewer does not know', async () => {
