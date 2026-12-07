@@ -196,6 +196,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             put(put_session).layer(DefaultBodyLimit::max(project::MAX_MANIFEST_BYTES)),
         )
         .route("/api/plots/{id}/commits/{commit}", get(commit_changes))
+        .route("/api/plots/{id}/compact", post(compact_log))
         .route("/api/plots/{id}/export.laz", get(export_laz))
         .route("/api/plots/{id}/project.pctproject", get(export_project))
         .layer(
@@ -522,6 +523,15 @@ async fn commit_changes(
     })
     .await?;
     Ok(binary(bytes, Cache::None))
+}
+
+async fn compact_log(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let result = blocking(move || plot.compact().map_err(ApiError::internal)).await?;
+    Ok(no_store(Json(result)))
 }
 
 async fn discard_edits(

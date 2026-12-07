@@ -5,7 +5,7 @@ import type { InstanceEdits } from './instance-edits'
 import { forEachPoint } from './point-history'
 
 /** The kind of edit a step made, for the transaction's summary. */
-export type EditTool = 'class' | 'move' | 'split' | 'unassign' | 'merge'
+export type EditTool = 'class' | 'move' | 'split' | 'unassign' | 'merge' | 'revert'
 
 /**
  * What the viewer works on: the selected points, and the scope, the points being
@@ -81,6 +81,7 @@ const TOOL_NAMES: Record<EditTool, [string, string]> = {
   split: ['new instance', 'new instances'],
   unassign: ['unassign', 'unassigns'],
   merge: ['merge', 'merges'],
+  revert: ['revert', 'reverts'],
 }
 
 /**
@@ -327,6 +328,23 @@ export class Editing {
     this.send({ kind: direction, commit: target.id })
     this.changedState()
     return { changes: target.changes!, message: target.message }
+  }
+
+  /**
+   * The changes of a commit, fetched from the server if needed. Undefined if another
+   * move started meanwhile; throws `OutOfSync` if the viewer doesn't know their labels.
+   */
+  async changesOf(commit: Commit) {
+    if (!await this.ensure([commit])) return undefined
+    return commit.changes!
+  }
+
+  /** Names a commit as a checkpoint; an empty name removes the name. */
+  name(commit: Commit, name: string) {
+    const trimmed = name.trim()
+    this.send({ kind: 'name', commit: commit.id, message: trimmed })
+    commit.name = trimmed || undefined
+    this.changedState()
   }
 
   /** Sends an edit for this field's history. */

@@ -6,6 +6,7 @@
 //!   plot.json      name, fingerprint, creation time, point count
 //!   session.json   editing mode, selected field, review progress, class lists
 //!   history.log    append-only edit operations
+//!   history.before-compact.log   the history log before it was last compacted
 //!   edits.v1.log   the edit log of earlier versions, kept after moving it into history.log
 //! ```
 //!
@@ -36,6 +37,8 @@ const SOURCE: &str = "source.laz";
 const INFO: &str = "plot.json";
 const SESSION: &str = "session.json";
 const LOG: &str = "history.log";
+/// The history log as it was before the last compaction.
+const COMPACT_BACKUP: &str = "history.before-compact.log";
 /// The edit log of earlier versions. Opening a plot moves it into the history log
 /// and renames it, so servers of earlier versions don't see the old edits as current.
 const LEGACY_LOG: &str = "edits.log";
@@ -114,6 +117,19 @@ pub struct FreeLabels {
     pub next: Option<String>,
     /// The value written for points that belong to no instance.
     pub unassigned: Option<String>,
+}
+
+/// What compacting a plot's edit log did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct CompactResult {
+    /// The size of the log before, in bytes.
+    #[ts(type = "number")]
+    pub before: u64,
+    /// The size of the log after, in bytes.
+    #[ts(type = "number")]
+    pub after: u64,
 }
 
 pub struct Workspaces {
@@ -417,22 +433,9 @@ impl Plot {
             );
             log.set_len(complete).map_err(|error| error.to_string())?;
         }
-        let mut edits = EditState::default();
-        for (op, points) in records {
-            let replay = edits.check(&cloud, &op, &points).and_then(|fresh| {
-                if fresh {
-                    edits.apply(&cloud, &op, &points)
-                } else {
-                    Ok(())
-                }
-            });
-            if let Err(error) = replay {
-                return Err(format!(
-                    "Could not replay edit {} of {}: {error:?}",
-                    op.seq, info.name
-                ));
-            }
-        }
+        let edits = EditState::replay(&cloud, &records).map_err(|(seq, error)| {
+            format!("Could not replay edit {seq} of {}: {error:?}", info.name)
+        })?;
         Ok(Self {
             id,
             directory,
@@ -490,6 +493,56 @@ impl Plot {
             state.edits.apply(&self.cloud, op, points)?;
         }
         Ok(state.edits.seq)
+    }
+
+    /// Rewrites the history log with only what the current state needs (see
+    /// `EditState::compacted`), after checking that replaying the new log gives the same
+    /// labels and histories. The old log is kept as `history.before-compact.log`.
+    /// Commits and steps get new IDs, so viewers must reload the plot.
+    pub fn compact(&self) -> Result<CompactResult, String> {
+        let mut state = self.state();
+        let records = state.edits.compacted();
+        let replayed = EditState::replay(&self.cloud, &records)
+            .map_err(|(seq, error)| format!("The compacted log fails at edit {seq}: {error:?}"))?;
+        if !state.edits.same_as(&replayed) {
+            return Err("The compacted log would change the edits, so the log was left as it is.".into());
+        }
+        let mut bytes = LOG_MAGIC.to_vec();
+        for (op, points) in &records {
+            edits::write_record(&mut bytes, op, points).map_err(|error| error.to_string())?;
+        }
+        let path = self.directory.join(LOG);
+        let backup = self.directory.join(COMPACT_BACKUP);
+        let before = state.log.metadata().map_err(|error| error.to_string())?.len();
+        std::fs::copy(&path, &backup).map_err(|error| error.to_string())?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.directory).map_err(|error| error.to_string())?;
+        temp.write_all(&bytes).map_err(|error| error.to_string())?;
+        temp.as_file().sync_all().map_err(|error| error.to_string())?;
+        // Windows replaces only a file nobody has open, so the log's handle is closed
+        // first. Edits wait for the state lock meanwhile.
+        drop(std::mem::replace(
+            &mut state.log,
+            File::open(&backup).map_err(|error| error.to_string())?,
+        ));
+        match temp.persist(&path) {
+            Ok(log) => {
+                // Later edits are appended to the new log.
+                state.log = log;
+                state.edits = replayed;
+            }
+            Err(error) => {
+                state.log = OpenOptions::new()
+                    .read(true)
+                    .write(true)
+                    .open(&path)
+                    .map_err(|error| format!("Could not reopen the edit log: {error}"))?;
+                return Err(format!("Could not replace the edit log: {}", error.error));
+            }
+        }
+        Ok(CompactResult {
+            before,
+            after: bytes.len() as u64,
+        })
     }
 
     /// Removes all edits and returns to the original file.
@@ -604,7 +657,7 @@ impl Plot {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::edits::{Assignment, EditTarget};
+    use crate::edits::{Assignment, CommitInfo, EditTarget};
     use las::{Builder, Point, Vlr, Writer, point::Format};
 
     /// Writes a LAS file with two `i64` Extra Bytes fields, `instance_id` and
@@ -1026,6 +1079,102 @@ mod tests {
         assert_eq!(groups_as_labels(&plot, instances), ["1", "1", "8", "2"]);
         assert_eq!(groups_as_labels(&plot, classes), ["6", "6", "2", "7"]);
         assert!(field_history(&plot, classes).unwrap().transaction.is_some());
+    }
+
+    fn name_op(seq: u64, field: usize, commit: u64, name: &str) -> EditOperation {
+        EditOperation {
+            message: Some(name.into()),
+            field: Some(field),
+            ..history(seq, EditKind::Name, commit)
+        }
+    }
+
+    #[test]
+    fn names_commits_as_checkpoints() {
+        let (_directory, workspaces, id, field) = workspace(&[1, 1, 2, 2]);
+        let plot = workspaces.open(&id).unwrap();
+        let name_of = |plot: &Plot| field_history(plot, field).unwrap().commits[0].name.clone();
+        plot.edit(&commit(1, field, &[("5", 1)]), &[0]).unwrap();
+        plot.edit(&name_op(2, field, 1, "  before review "), &[]).unwrap();
+        assert_eq!(name_of(&plot).as_deref(), Some("before review"));
+        // Naming changes no labels and works while a transaction is open.
+        plot.edit(&step(3, field, &[("2", 1)]), &[1]).unwrap();
+        plot.edit(&name_op(4, field, 1, "first"), &[]).unwrap();
+        assert!(matches!(plot.edit(&name_op(5, field, 3, "a step"), &[]), Err(EditError::Invalid(_))));
+        assert!(matches!(plot.edit(&name_op(5, field, 9, "unknown"), &[]), Err(EditError::Invalid(_))));
+        assert!(matches!(plot.edit(&name_op(5, field, 1, &"x".repeat(201)), &[]), Err(EditError::Invalid(_))));
+        drop(plot);
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(name_of(&plot).as_deref(), Some("first"));
+        plot.edit(&name_op(5, field, 1, " "), &[]).unwrap();
+        assert_eq!(name_of(&plot), None);
+    }
+
+    #[test]
+    fn compacts_the_log_without_changing_the_edits() {
+        let (directory, workspaces, id, instances) = workspace(&[1, 1, 2, 2, 3]);
+        let plot = workspaces.open(&id).unwrap();
+        let classes = plot.cloud.meta.fields.iter().find(|field| field.name == "tree_id").unwrap().id;
+        let edit = |op: EditOperation, points: &[u32]| plot.edit(&op, points).unwrap();
+        let named = |mut op: EditOperation, field: usize| {
+            op.field = Some(field);
+            op
+        };
+        // Instances: commits, one undone and replaced, one undone and kept for redo,
+        // a discarded transaction, a step moved back and forth, a new label, a name.
+        edit(commit(1, instances, &[("5", 2)]), &[0, 1]);
+        edit(commit(2, instances, &[("7", 1)]), &[4]);
+        edit(named(history(3, EditKind::Undo, 2), instances), &[]);
+        edit(commit(4, instances, &[("-", 1), ("2", 1)]), &[2, 2]);
+        edit(step(5, instances, &[("9", 2)]), &[0, 3]);
+        edit(move_op(6, EditKind::Discard, None), &[]);
+        edit(commit(7, instances, &[("3", 1)]), &[1]);
+        edit(named(history(8, EditKind::Undo, 7), instances), &[]);
+        edit(name_op(9, instances, 4, "checkpoint"), &[]);
+        // Classes: an open transaction with a step moved back, and one moved back and forth.
+        edit(step(10, classes, &[("6", 1)]), &[0]);
+        edit(named(move_op(11, EditKind::Back, Some(10)), classes), &[]);
+        edit(named(move_op(12, EditKind::Forward, Some(10)), classes), &[]);
+        edit(step(13, classes, &[("8", 2)]), &[1, 2]);
+        edit(named(move_op(14, EditKind::Back, Some(13)), classes), &[]);
+
+        let labels = |plot: &Plot| (groups_as_labels(plot, instances), groups_as_labels(plot, classes));
+        let summary = |plot: &Plot| {
+            plot.details(false)
+                .history
+                .into_iter()
+                .map(|history| {
+                    let commits = |list: &[CommitInfo]| {
+                        list.iter()
+                            .map(|commit| (commit.message.clone(), commit.points, commit.time, commit.name.clone()))
+                            .collect::<Vec<_>>()
+                    };
+                    let transaction = history.transaction.map(|transaction| (transaction.cursor, commits(&transaction.steps)));
+                    (history.field, history.head, commits(&history.commits), transaction)
+                })
+                .collect::<Vec<_>>()
+        };
+        let before = (labels(&plot), summary(&plot));
+        let log = directory.path().join("plots").join(&id).join(LOG);
+        let old = std::fs::read(&log).unwrap();
+        let result = plot.compact().unwrap();
+        assert_eq!(result.before, old.len() as u64);
+        assert!(result.after < result.before);
+        assert_eq!((labels(&plot), summary(&plot)), before);
+        assert_eq!(std::fs::read(log.with_file_name(COMPACT_BACKUP)).unwrap(), old);
+
+        // Edits go on from the new log, and it replays to the same state.
+        let info = field_history(&plot, classes).unwrap().transaction.unwrap();
+        let seq = plot.details(false).edit_seq;
+        plot.edit(&named(move_op(seq + 1, EditKind::Forward, Some(info.steps[1].id)), classes), &[]).unwrap();
+        let undone = field_history(&plot, instances).unwrap().commits[2].id;
+        plot.edit(&named(history(seq + 2, EditKind::Redo, undone), instances), &[]).unwrap();
+        let after = (labels(&plot), summary(&plot));
+        drop(plot);
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!((labels(&plot), summary(&plot)), after);
+        assert_eq!(after.0.0, ["5", "3", "2", "2", "3"]);
+        assert_eq!(after.0.1, ["6", "8", "8", "2", "3"]);
     }
 
     #[test]

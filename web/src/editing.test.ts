@@ -162,6 +162,22 @@ describe('Editing', () => {
     expect(editing.netPoints()).toBe(1)
   })
 
+  it('names a commit as a checkpoint and removes the name', async () => {
+    const { sent, editing, edit } = setup([1, 2], ['a', 'b'])
+    edit(points(0), 2, 'to b')
+    const { commit } = (await editing.commit(''))!
+    const revision = editing.revision
+    editing.name(commit!, '  first pass ')
+    expect(editing.history.commits[0].name).toBe('first pass')
+    expect(editing.revision).not.toBe(revision)
+    editing.name(commit!, '')
+    expect(editing.history.commits[0].name).toBeUndefined()
+    expect(sent.slice(-2)).toEqual([
+      { field: 0, kind: 'name', commit: commit!.id, message: 'first pass' },
+      { field: 0, kind: 'name', commit: commit!.id, message: '' },
+    ])
+  })
+
   it('refuses a change to a group the viewer does not know', async () => {
     const { editing } = setup([1], ['a'], points(1, 0, 9, 1, 0, 1))
     editing.reset({ field: 0, head: 1, commits: [{ id: 3, message: 'odd', time: null, fields: [0], points: 1 }], transaction: null })

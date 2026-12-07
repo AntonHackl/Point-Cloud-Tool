@@ -229,11 +229,17 @@ kbd {
 .history-head .icon-button { width: 28px; height: 28px; border: 0; background: none; }
 .history-list { list-style: none; margin: 0; padding: 6px; overflow: auto; display: grid; align-content: start; gap: 2px; }
 .history-heading { padding: .5rem .4rem .2rem; color: var(--muted); font-size: .78rem; font-weight: 600; }
-.history-list button { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 1px; padding: .35rem .5rem; border-color: transparent; background: none; text-align: left; white-space: normal; }
-.history-list button:not(:disabled):hover { background: #1f3036; }
-.history-list button[data-state="current"] { border-color: var(--accent); background: #1f3a3a; }
-.history-list button[data-state="undone"] { opacity: .5; }
-.history-list button:disabled { cursor: default; pointer-events: none; }
+.history-list li { position: relative; }
+.history-list .history-row { width: 100%; display: grid; grid-template-columns: minmax(0, 1fr); justify-items: start; gap: 1px; padding: .35rem .5rem; border-color: transparent; background: none; text-align: left; white-space: normal; }
+.history-list .history-row:not(:disabled):hover { background: #1f3036; }
+.history-list .history-row[data-state="current"] { border-color: var(--accent); background: #1f3a3a; }
+.history-list .history-row[data-state="undone"] { opacity: .5; }
+.history-list .history-row:disabled { cursor: default; pointer-events: none; }
+.history-name { padding: 0 .4rem; border-radius: 999px; background: #2c4a3e; color: var(--accent); font-size: .8rem; font-weight: 600; overflow-wrap: anywhere; }
+.history-actions { position: absolute; top: 4px; right: 4px; display: none; gap: 4px; }
+.history-list li:hover .history-actions, .history-list li:focus-within .history-actions { display: flex; }
+.history-actions button { padding: .1rem .45rem; font-size: .78rem; background: var(--raised); }
+.text-dialog-label { display: grid; gap: .5rem; margin-bottom: 1rem; }
 .history-message { overflow-wrap: anywhere; }
 #history-button[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .bottom { left: calc((100% - var(--drawer-space, 0px)) / 2); bottom: calc(var(--hint-height, 26px) + 8px); transform: translateX(-50%); display: grid; justify-items: center; gap: 8px; width: max-content; max-width: max(16rem, calc(100% - 24px - var(--drawer-space, 0px))); }

@@ -15,4 +15,8 @@ fields: number[],
 /**
  * How many point labels it changes, over all fields.
  */
-points: number, };
+points: number, 
+/**
+ * The checkpoint name given to it, if any.
+ */
+name?: string, };

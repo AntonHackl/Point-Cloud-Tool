@@ -97,6 +97,36 @@ export class Edit {
   }
 }
 
+/**
+ * What reverting a commit does to the labels as they are now: each point it changed
+ * goes back to its group before it, unless a later edit changed the point again; such
+ * points keep their newer labels. `groups` are the field's current groups. Returns the
+ * points per group they go back to, sorted, and how many points go back and are kept.
+ */
+export function revertPlan(changes: readonly FieldChange[], groups: ArrayLike<number>) {
+  const planned = new Map<number, number>()
+  const kept = new Set<number>()
+  // Changes later in the commit came after earlier ones, so they are taken back first.
+  for (const change of [...changes].reverse()) {
+    forEachPoint(change, 'before', (point, before) => {
+      if (kept.has(point)) return
+      if ((planned.get(point) ?? groups[point]) === change.after) planned.set(point, before)
+      else kept.add(point)
+    })
+  }
+  const byGroup = new Map<number, number[]>()
+  let reverted = 0
+  for (const [point, group] of planned) {
+    if (kept.has(point) || group === groups[point]) continue
+    let points = byGroup.get(group)
+    if (!points) byGroup.set(group, points = [])
+    points.push(point)
+    reverted++
+  }
+  const sorted = new Map([...byGroup].map(([group, points]) => [group, Uint32Array.from(points).sort()]))
+  return { byGroup: sorted, reverted, kept: kept.size }
+}
+
 /** The fields of some changes, in order of their first change. */
 export function fieldsOf(changes: readonly FieldChange[]) {
   return [...new Set(changes.map(change => change.field))]

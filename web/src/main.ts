@@ -5,13 +5,13 @@ import { Autosaver } from './autosave'
 import { openClassEditor } from './class-editor'
 import { hexColor, resolveClasses, type ClassDefinition, type ResolvedClass } from './class-schema'
 import { Commands, formatChord } from './commands'
-import { askConfirm } from './confirm'
+import { askConfirm, askText } from './confirm'
 import {
   clampContextStrength, clampEdlStrength, clampPointSize, clampSsaoRadius, clampSsaoStrength, createDisplaySettings, stepPointSize, type DisplaySettings,
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import { EditQueue } from './edit-sync'
-import { Edit, type FieldChange } from './history'
+import { Edit, revertPlan, type Commit, type FieldChange } from './history'
 import { Editing, OutOfSync, type EditTool, type Moved, type View } from './editing'
 import { boxOf, CONTEXT, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
 import { openPalette, type PaletteItem } from './palette'
@@ -26,6 +26,7 @@ import type {
   Cloud, EditMode, Field, FreeLabels, LabelEntry, LabelTable, PlotList, ProjectManifest,
 } from './types'
 import { Viewport } from './viewport'
+import type { CompactResult } from './api-types/CompactResult'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
@@ -60,6 +61,7 @@ const redoButton = element<HTMLButtonElement>('redo-move')
 const exportButton = element<HTMLButtonElement>('export-laz')
 const saveProjectButton = element<HTMLButtonElement>('save-project')
 const discardButton = element<HTMLButtonElement>('discard-edits')
+const compactButton = element<HTMLButtonElement>('compact-log')
 const menuButton = element<HTMLButtonElement>('menu-button')
 const menu = element('menu')
 const pointSizeSlider = element<HTMLInputElement>('point-size')
@@ -338,6 +340,13 @@ try {
   historyButton.addEventListener('click', () => toggleHistory())
   element('history-close').addEventListener('click', () => toggleHistory(false))
   historyList.addEventListener('click', event => {
+    const action = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-commit-action]')
+    if (action) {
+      const commit = editing.history.commits[Number(action.dataset.index)]
+      if (commit && action.dataset.commitAction === 'revert') void revertCommit(commit)
+      else if (commit) void nameCommit(commit)
+      return
+    }
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-position]')
     if (row && !row.disabled) void jumpHistory(row.dataset.list as 'step' | 'commit', Number(row.dataset.position))
   })
@@ -345,6 +354,7 @@ try {
   exportButton.addEventListener('click', () => { void downloadCloud('laz') })
   saveProjectButton.addEventListener('click', () => { void downloadCloud('project') })
   discardButton.addEventListener('click', () => { void discardEdits() })
+  compactButton.addEventListener('click', () => { void compactLog() })
   open.addEventListener('click', () => input.click())
   for (const next of ['semantic', 'instances'] as const) {
     tabs[next].addEventListener('click', () => switchMode(next))
@@ -650,7 +660,7 @@ function renderUi() {
   renderScope()
   refreshMarks()
   renderHistory()
-  exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = busy || !!downloading || !cloud
+  exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = compactButton.disabled = busy || !!downloading || !cloud
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
   lassoButton.disabled = brushButton.disabled = busy || !cloud
@@ -1602,7 +1612,16 @@ function clearSelectionStep() {
 /** Commits the open transaction with the message typed in its bar, or one made from its steps. */
 async function commitTransaction() {
   const dataset = cloud
-  if (!dataset || opening || !editing.transaction || pending()) return false
+  const open = editing.transaction
+  if (!dataset || opening || !open || pending()) return false
+  // A commit drops the commits that could be redone, checkpoints among them.
+  const dropped = editing.history.commits.slice(editing.history.head).filter(commit => commit.name)
+  if (dropped.length && editing.changesLabels) {
+    const names = dropped.map(commit => '“' + commit.name + '”').join(', ')
+    const sure = await askConfirm('Committing drops the commits you undid, including the checkpoint'
+      + (dropped.length > 1 ? 's ' : ' ') + names + '.', 'Commit', true)
+    if (!sure || cloud !== dataset || editing.transaction !== open || pending()) return false
+  }
   try {
     const result = await editing.commit(commitMessage.value)
     if (!result || cloud !== dataset) return false
@@ -1618,6 +1637,80 @@ async function commitTransaction() {
     editingFailed(dataset, error, 'commit the edit')
     return false
   }
+}
+
+/**
+ * Takes back an applied commit with a new commit: its points go back to their labels
+ * before it, except points a later edit changed again, which keep their newer labels.
+ */
+async function revertCommit(commit: Commit) {
+  const dataset = cloud
+  const index = editing.history.commits.indexOf(commit)
+  if (!dataset || opening || index < 0 || index >= editing.history.head || editing.transaction || pending() || drafting()) return
+  const target = editing
+  let changes: FieldChange[] | undefined
+  try {
+    changes = await target.changesOf(commit)
+  } catch (error) {
+    editingFailed(dataset, error, 'revert the commit')
+    return
+  }
+  const labels = fieldLabels.get(target.field)
+  if (!changes || !labels || cloud !== dataset || editing !== target) return
+  const plan = revertPlan(changes, labels.groups)
+  const what = '“' + (commit.name ?? commit.message) + '”'
+  if (!plan.reverted) {
+    warn('Nothing to revert: later edits changed every point of ' + what + ' again.')
+    return
+  }
+  if (plan.kept && !await askConfirm('Revert ' + what + '? ' + counts.format(plan.reverted) + ' points go back to their labels before it. '
+    + counts.format(plan.kept) + ' points that later edits changed again keep their newer labels.', 'Revert')) return
+  if (cloud !== dataset || editing !== target || editing.transaction || pending() || editing.history.commits[index] !== commit) return
+  const edit = new Edit()
+  for (const [group, points] of plan.byGroup) edit.assign(target.field, labels, points, group)
+  recordEdit(edit, mergePoints([...plan.byGroup.values()]), 'Reverted ' + what, 'revert', true)
+}
+
+/** Names a commit as a checkpoint, renames it, or removes its name. */
+async function nameCommit(commit: Commit) {
+  const target = editing
+  const name = await askText(commit.name ? 'Rename the checkpoint, or clear the name to remove it:' : 'Name this commit as a checkpoint:',
+    commit.name ? 'Rename' : 'Name', commit.name ?? '')
+  if (name === undefined || editing !== target || !target.history.commits.includes(commit) || name.trim() === (commit.name ?? '')) return
+  target.name(commit, name)
+  renderUi()
+}
+
+/** Rewrites the plot's edit log without what no longer matters, then reopens the plot. */
+async function compactLog() {
+  const dataset = cloud
+  if (!dataset || opening) return
+  const open = [...editings.values()].some(entry => entry.transaction)
+  const sure = await askConfirm('Compact the edit log of ' + dataset.name + '? Every commit, checkpoint, and open edit stays. '
+    + 'What was discarded, or undone and replaced, leaves the log, so the plot opens faster. The current log is kept as a backup next to it.'
+    + (open ? ' Open edits lose their selection and isolation steps, as on a reload.' : ''), 'Compact')
+  if (!sure || cloud !== dataset) return
+  try {
+    if (!await editQueue.flush()) {
+      warn('Edits are not stored on the server yet. Try again in a moment.')
+      return
+    }
+    const result: CompactResult = await (await request(cloudUrl(dataset) + '/compact', { method: 'POST' })).json()
+    await openPlot(dataset.id, 'Compacted the edit log: ' + formatBytes(result.before) + ' → ' + formatBytes(result.after) + '.', false)
+  } catch (error) {
+    report(error)
+  }
+}
+
+function formatBytes(bytes: number) {
+  const units = ['bytes', 'KB', 'MB', 'GB']
+  let value = bytes
+  let unit = 0
+  while (value >= 1024 && unit < units.length - 1) {
+    value /= 1024
+    unit++
+  }
+  return (unit ? value.toFixed(1) : String(value)) + ' ' + units[unit]
 }
 
 /** Takes back every step of the open transaction, after asking if it changed labels. */
@@ -2487,16 +2580,18 @@ function renderHistory() {
   historyDrawer.querySelector('h2')!.textContent = name ? 'History · ' + name : 'History'
   const rows: HTMLElement[] = []
   const heading = (text: string) => Object.assign(document.createElement('li'), { className: 'history-heading', textContent: text })
-  const row = (list: 'step' | 'commit', position: number, current: number, message: string, detail: string, disabled: boolean) => {
+  const row = (list: 'step' | 'commit', position: number, current: number, message: string, detail: string, disabled: boolean, name?: string) => {
     const item = document.createElement('li')
     const button = document.createElement('button')
     button.type = 'button'
+    button.className = 'history-row'
     button.dataset.list = list
     button.dataset.position = String(position)
     button.dataset.state = position > current ? 'undone' : position === current ? 'current' : 'applied'
     button.disabled = disabled
     if (position === current) button.setAttribute('aria-current', 'true')
     const text = Object.assign(document.createElement('span'), { className: 'history-message', textContent: message })
+    if (name) button.append(Object.assign(document.createElement('span'), { className: 'history-name', textContent: name }))
     button.append(text)
     if (detail) button.append(Object.assign(document.createElement('span'), { className: 'muted', textContent: detail }))
     button.title = position === current ? 'You are here' : 'Go to this point'
@@ -2514,10 +2609,25 @@ function renderHistory() {
   }
   rows.push(heading(open ? 'Commits · commit or discard the edit to move here' : 'Commits'))
   const { commits, head } = editing.history
+  const action = (label: string, kind: 'name' | 'revert', index: number, title: string) => {
+    const button = Object.assign(document.createElement('button'), { type: 'button', textContent: label, title })
+    button.dataset.commitAction = kind
+    button.dataset.index = String(index)
+    return button
+  }
   for (let index = commits.length - 1; index >= 0; index--) {
     const commit = commits[index]
     const detail = [counts.format(commit.points) + ' points', commit.time ? times.format(commit.time) : ''].filter(Boolean).join(' · ')
-    rows.push(row('commit', index + 1, head, commit.message, detail, busy || !!open))
+    const item = row('commit', index + 1, head, commit.message, detail, busy || !!open, commit.name)
+    if (!busy) {
+      const actions = Object.assign(document.createElement('span'), { className: 'history-actions' })
+      actions.append(action(commit.name ? 'Rename' : 'Name', 'name', index, 'Name this commit as a checkpoint'))
+      if (index < head && !open) {
+        actions.append(action('Revert', 'revert', index, 'Take back this commit with a new commit; later commits stay'))
+      }
+      item.append(actions)
+    }
+    rows.push(item)
   }
   rows.push(row('commit', 0, head, 'Original file', '', busy || !!open))
   historyList.replaceChildren(...rows)
@@ -2543,6 +2653,11 @@ function showPalette() {
     keys: command.keys.map(key => formatChord(key)).join(' / ') || undefined,
     run: () => command.run(),
   }))
+  if (!editing.transaction && !pending()) {
+    editing.history.commits.forEach((commit, index) => {
+      if (commit.name) items.push({ section: 'Go to checkpoint', label: commit.name, run: () => void jumpHistory('commit', index + 1) })
+    })
+  }
   const edits = activeEdits
   if (edits && mode === 'semantic') {
     for (const { group, label } of classCatalog) {
@@ -2703,6 +2818,7 @@ function registerCommands() {
     { id: 'save-project', keys: [], label: 'Save project', enabled: () => !saveProjectButton.disabled, run: () => void downloadCloud('project') },
     { id: 'export-laz', keys: [], label: 'Export LAZ', enabled: () => !exportButton.disabled, run: () => void downloadCloud('laz') },
     { id: 'discard-edits', keys: [], label: 'Discard all edits…', enabled: () => !discardButton.disabled, run: () => void discardEdits() },
+    { id: 'compact-log', keys: [], label: 'Compact the edit log…', enabled: () => !compactButton.disabled, run: () => void compactLog() },
     ...['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].flatMap(key => [false, true].map(quick => ({
       id: 'class-' + key + (quick ? '-commit' : ''),
       keys: [(quick ? 'Shift+' : '') + key],

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { decodeCommit, Edit, History, squash } from './history'
+import { decodeCommit, Edit, History, revertPlan, squash } from './history'
 import { InstanceEdits } from './instance-edits'
 
 function labels(groups: number[], names: string[]) {
@@ -9,6 +9,30 @@ function labels(groups: number[], names: string[]) {
 }
 
 const commit = (id: number) => ({ id, message: 'commit ' + id, time: null, fields: [0], points: 1 })
+
+describe('revertPlan', () => {
+  it('puts points back to their labels before a commit, except points changed again later', () => {
+    const field = labels([1, 1, 2, 2, 3], ['a', 'b', 'c'])
+    const commit = new Edit()
+    commit.assign(0, field, new Uint32Array([0, 1, 2]), 3)
+    // A later edit moves point 1 on.
+    field.move(new Uint32Array([1]), 2)
+    const plan = revertPlan(commit.changes, field.groups)
+    expect(plan.reverted).toBe(2)
+    expect(plan.kept).toBe(1)
+    expect([...plan.byGroup].map(([group, points]) => [group, [...points]])).toEqual([[1, [0]], [2, [2]]])
+  })
+
+  it('follows a point through several changes of one commit', () => {
+    const field = labels([1, 2], ['a', 'b', 'c'])
+    const commit = new Edit()
+    commit.assign(0, field, new Uint32Array([0]), 2)
+    commit.assign(0, field, new Uint32Array([0, 1]), 3)
+    const plan = revertPlan(commit.changes, field.groups)
+    expect([...plan.byGroup].map(([group, points]) => [group, [...points]])).toEqual([[1, [0]], [2, [1]]])
+    expect(plan.kept).toBe(0)
+  })
+})
 
 describe('History', () => {
   it('moves over whole commits and drops what could be redone after a new commit', () => {

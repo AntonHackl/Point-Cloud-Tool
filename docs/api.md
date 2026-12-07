@@ -14,6 +14,7 @@ The server keeps every opened plot in a workspace under `POINT_CLOUD_DATA_DIR` (
   plot.json      name, fingerprint, creation time, point count
   session.json   editing mode, selected field, review progress, class lists
   history.log    append-only edit log
+  history.before-compact.log   the edit log before it was last compacted
   edits.v1.log   the edit log of earlier versions, kept after moving it into history.log
 ```
 
@@ -69,6 +70,7 @@ Commits are usually made through a **transaction**: `step`s change labels right 
 | `discard` | | Takes back the applied steps and closes the transaction |
 | `undo` | `commit` | Undoes the latest applied commit, which must have this ID |
 | `redo` | `commit` | Redoes the next commit, which must have this ID |
+| `name` | `commit`, `message` | Names a commit of the field as a checkpoint, at most 200 characters; an empty `message` removes the name. Changes no labels and is allowed while a transaction is open. [`CommitInfo`](../web/src/api-types/CommitInfo.ts) `name` carries it |
 
 An assignment's `to` is `{ "label": "21" }` or `"unassigned"`. Operations name labels as strings, never as group numbers, so 64-bit labels stay exact and the viewer's group numbering doesn't matter. A label the field doesn't have yet is created if the field is an integer LAS Extra Bytes field and the value is in range (as for Split); a later assignment of the same commit finds it. `"unassigned"` is only for integer LAS Extra Bytes fields.
 
@@ -82,6 +84,8 @@ Points that already have the destination label are left out. A step or commit th
 - An invalid edit: `400`. The viewer then reloads the plot.
 
 `DELETE /api/plots/{id}/edits` empties the log and returns the plot to the original file. The `seq` starts at 1 again.
+
+`POST /api/plots/{id}/compact` rewrites the log with only what the current state needs: per field, its commits (with the undone ones undone again), their checkpoint names, and the open transaction's steps (with the ones moved back moved back again). Discarded transactions, commits dropped by a later commit, and moves back and forth leave no trace. Before it replaces the log, the server replays the new one and checks that it gives the same labels and histories, compared by label text; otherwise the log stays as it was and the response is `500`. The old log is kept as `history.before-compact.log`, replacing an earlier one. Response: [`CompactResult`](../web/src/api-types/CompactResult.ts), the log's size before and after in bytes. Commits, steps, and `seq` are numbered anew, and labels that only edits without a trace had created are gone, so group numbers can change too: viewers must reload the plot. Reverting a commit needs no operation of its own: the viewer sends the labels before it as a new commit.
 
 ### Changes of a commit
 
@@ -97,7 +101,7 @@ then per change:
   N groups before
 ```
 
-Groups are numbered as in `…/groups`. Labels are never removed, so a group keeps its label after undo.
+Groups are numbered as in `…/groups`. Labels are never removed, so a group keeps its label after undo; only compacting the log can renumber them.
 
 ### Log format
 

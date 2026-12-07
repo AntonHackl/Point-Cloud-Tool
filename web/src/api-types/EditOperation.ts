@@ -19,7 +19,8 @@ seq: number, kind: EditKind,
  */
 field?: number, 
 /**
- * For a commit or a step: what it does, as the history shows it.
+ * For a commit or a step: what it does, as the history shows it. For a name:
+ * the checkpoint name, empty to remove it.
  */
 message?: string, 
 /**
@@ -28,7 +29,7 @@ message?: string,
 changes?: Array<Assignment>, 
 /**
  * For undo and redo: the ID of the commit to undo or redo, so the viewer and
- * the server can't disagree about it.
+ * the server can't disagree about it. For a name: the commit to name.
  */
 commit?: number, 
 /**

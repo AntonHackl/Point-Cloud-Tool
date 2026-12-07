@@ -35,7 +35,8 @@ pub struct EditOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub field: Option<usize>,
-    /// For a commit or a step: what it does, as the history shows it.
+    /// For a commit or a step: what it does, as the history shows it. For a name:
+    /// the checkpoint name, empty to remove it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub message: Option<String>,
@@ -44,7 +45,7 @@ pub struct EditOperation {
     #[ts(optional)]
     pub changes: Option<Vec<Assignment>>,
     /// For undo and redo: the ID of the commit to undo or redo, so the viewer and
-    /// the server can't disagree about it.
+    /// the server can't disagree about it. For a name: the commit to name.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub commit: Option<u64>,
@@ -76,7 +77,12 @@ pub enum EditKind {
     Forward,
     /// Takes back every step of the open transaction and closes it.
     Discard,
+    /// Names a commit as a checkpoint, or removes its name. Changes no labels.
+    Name,
 }
+
+/// The longest checkpoint name, in characters.
+pub const MAX_NAME: usize = 200;
 
 /// Gives points of one field a label. The points are the next `count` entries of
 /// the request's points part.
@@ -214,6 +220,20 @@ impl FieldState {
                 color: label.color,
                 count: counts[index + 1],
             })
+            .collect()
+    }
+
+    /// A group as an assignment's target.
+    fn target(&self, group: u32) -> EditTarget {
+        self.label_text(group)
+            .map_or(EditTarget::Unassigned, |text| EditTarget::Label(text.to_owned()))
+    }
+
+    /// For each of this state's groups, the group with the same label in another
+    /// state of the same field, if it has one.
+    fn translation(&self, other: &FieldState) -> Vec<Option<u32>> {
+        std::iter::once(Some(0))
+            .chain(self.labels.iter().map(|label| other.by_text.get(&label.text).copied()))
             .collect()
     }
 
@@ -373,6 +393,8 @@ pub struct Commit {
     pub id: u64,
     pub message: String,
     pub time: Option<u64>,
+    /// The checkpoint name given to it, if any.
+    pub name: Option<String>,
     pub changes: Vec<FieldChange>,
 }
 
@@ -392,6 +414,10 @@ pub struct CommitInfo {
     pub fields: Vec<usize>,
     /// How many point labels it changes, over all fields.
     pub points: u32,
+    /// The checkpoint name given to it, if any.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub name: Option<String>,
 }
 
 /// The commits of one field, oldest first. The first `head` are applied; the rest can be redone.
@@ -475,6 +501,7 @@ impl Commit {
                 .iter()
                 .map(|change| change.points.len() as u32)
                 .sum(),
+            name: self.name.clone(),
         }
     }
 }
@@ -551,6 +578,22 @@ impl EditState {
                         op.step.unwrap_or_default()
                     )
                     .into());
+                }
+                Ok(())
+            }
+            EditKind::Name => {
+                names(true, false)?;
+                if op.changes.is_some() || !points.is_empty() {
+                    return Err("Naming a commit takes no changes.".into());
+                }
+                if op.message.as_deref().unwrap_or_default().trim().chars().count() > MAX_NAME {
+                    return Err(format!("A checkpoint name has at most {MAX_NAME} characters.").into());
+                }
+                let known = history.is_some_and(|history| {
+                    history.commits.iter().any(|commit| Some(commit.id) == op.commit)
+                });
+                if !known {
+                    return Err("The commit to name is not in this field's history.".into());
                 }
                 Ok(())
             }
@@ -657,6 +700,7 @@ impl EditState {
             id: op.seq,
             message: op.message.clone().unwrap_or_default(),
             time: op.time,
+            name: None,
             changes,
         };
         let open = self
@@ -721,6 +765,16 @@ impl EditState {
                 let history = self.histories.get_mut(&field).expect("validated");
                 Self::restore(&mut self.fields, &history.commits[history.head], false);
                 history.head += 1;
+            }
+            EditKind::Name => {
+                let history = self.histories.get_mut(&field).expect("validated");
+                let commit = history
+                    .commits
+                    .iter_mut()
+                    .find(|commit| Some(commit.id) == op.commit)
+                    .expect("validated");
+                let name = op.message.as_deref().unwrap_or_default().trim();
+                commit.name = (!name.is_empty()).then(|| name.to_owned());
             }
         }
         self.seq = op.seq;
@@ -863,6 +917,197 @@ impl EditState {
             }
         }
         Some(bytes)
+    }
+
+    /// Replays log records from the original file. On failure, returns the `seq` of
+    /// the record that failed and why.
+    pub fn replay(cloud: &Cloud, records: &[Record<EditOperation>]) -> Result<Self, (u64, EditError)> {
+        let mut state = Self::default();
+        for (op, points) in records {
+            let fresh = state.check(cloud, op, points).map_err(|error| (op.seq, error))?;
+            if fresh {
+                state.apply(cloud, op, points).map_err(|error| (op.seq, error))?;
+            }
+        }
+        Ok(state)
+    }
+
+    /// The shortest log that rebuilds the current state: per field, its commits (with
+    /// the undone ones undone again), checkpoint names, and the open transaction's steps
+    /// (with the ones moved back moved back again). What was discarded, dropped by a
+    /// later commit, or undone and redone leaves no trace. Commits and steps get new
+    /// IDs; labels created by edits that left no trace aren't created again.
+    pub fn compacted(&self) -> Vec<Record<EditOperation>> {
+        let mut log: Vec<Record<EditOperation>> = Vec::new();
+        let op = |seq: u64, kind: EditKind, field: usize| EditOperation {
+            seq,
+            kind,
+            field: Some(field),
+            message: None,
+            changes: None,
+            commit: None,
+            step: None,
+            time: None,
+        };
+        for (&field, history) in &self.histories {
+            if history.commits.is_empty() && history.transaction.is_none() {
+                continue;
+            }
+            let state = &self.fields[&field];
+            let add = |log: &mut Vec<Record<EditOperation>>, kind: EditKind, commit: &Commit| {
+                let seq = log.len() as u64 + 1;
+                let mut points = Vec::new();
+                let changes = commit
+                    .changes
+                    .iter()
+                    .map(|change| {
+                        points.extend_from_slice(&change.points);
+                        Assignment {
+                            field: change.field,
+                            to: state.target(change.after),
+                            count: change.points.len() as u32,
+                        }
+                    })
+                    .collect();
+                log.push((
+                    EditOperation {
+                        message: Some(commit.message.clone()),
+                        changes: Some(changes),
+                        time: commit.time,
+                        ..op(seq, kind, field)
+                    },
+                    points,
+                ));
+                seq
+            };
+            let ids: Vec<u64> = history
+                .commits
+                .iter()
+                .map(|commit| add(&mut log, EditKind::Commit, commit))
+                .collect();
+            for index in (history.head..ids.len()).rev() {
+                let seq = log.len() as u64 + 1;
+                log.push((
+                    EditOperation {
+                        commit: Some(ids[index]),
+                        ..op(seq, EditKind::Undo, field)
+                    },
+                    Vec::new(),
+                ));
+            }
+            for (commit, id) in history.commits.iter().zip(&ids) {
+                if let Some(name) = &commit.name {
+                    let seq = log.len() as u64 + 1;
+                    log.push((
+                        EditOperation {
+                            message: Some(name.clone()),
+                            commit: Some(*id),
+                            ..op(seq, EditKind::Name, field)
+                        },
+                        Vec::new(),
+                    ));
+                }
+            }
+            let Some(transaction) = &history.transaction else {
+                continue;
+            };
+            if transaction.steps.is_empty() {
+                // An open transaction without steps: a step that changes nothing opens it.
+                let seq = log.len() as u64 + 1;
+                let group = state.groups()[0];
+                log.push((
+                    EditOperation {
+                        changes: Some(vec![Assignment {
+                            field,
+                            to: state.target(group),
+                            count: 1,
+                        }]),
+                        ..op(seq, EditKind::Step, field)
+                    },
+                    vec![0],
+                ));
+                continue;
+            }
+            let steps: Vec<u64> = transaction
+                .steps
+                .iter()
+                .map(|step| add(&mut log, EditKind::Step, step))
+                .collect();
+            for index in (transaction.cursor..steps.len()).rev() {
+                let seq = log.len() as u64 + 1;
+                log.push((
+                    EditOperation {
+                        step: Some(steps[index]),
+                        ..op(seq, EditKind::Back, field)
+                    },
+                    Vec::new(),
+                ));
+            }
+        }
+        log
+    }
+
+    /// Whether another state has the same labels and histories, apart from the IDs of
+    /// commits and steps and the numbering of groups. Labels are compared as text.
+    pub fn same_as(&self, other: &EditState) -> bool {
+        for (field, state) in &self.fields {
+            let Some(theirs) = other.fields.get(field) else {
+                if state.groups != state.original {
+                    return false;
+                }
+                continue;
+            };
+            let translate = state.translation(theirs);
+            if state.groups.len() != theirs.groups.len()
+                || state
+                    .groups
+                    .iter()
+                    .zip(&theirs.groups)
+                    .any(|(mine, their)| translate[*mine as usize] != Some(*their))
+            {
+                return false;
+            }
+        }
+        let kept = |state: &EditState| -> Vec<usize> {
+            state
+                .histories
+                .iter()
+                .filter(|(_, history)| !history.commits.is_empty() || history.transaction.is_some())
+                .map(|(field, _)| *field)
+                .collect()
+        };
+        if kept(self) != kept(other) {
+            return false;
+        }
+        for field in kept(self) {
+            let (mine, theirs) = (&self.histories[&field], &other.histories[&field]);
+            let same_commits = |a: &[Commit], b: &[Commit]| {
+                a.len() == b.len()
+                    && a.iter().zip(b).all(|(a, b)| {
+                        a.message == b.message
+                            && a.time == b.time
+                            && a.name == b.name
+                            && a.changes.len() == b.changes.len()
+                            && a.changes.iter().zip(&b.changes).all(|(a, b)| {
+                                let translate = self.fields[&a.field].translation(&other.fields[&b.field]);
+                                a.field == b.field
+                                    && a.points == b.points
+                                    && translate[a.after as usize] == Some(b.after)
+                                    && a.before.len() == b.before.len()
+                                    && a.before.iter().zip(&b.before).all(|(x, y)| translate[*x as usize] == Some(*y))
+                            })
+                    })
+            };
+            let same_transaction = match (&mine.transaction, &theirs.transaction) {
+                (None, None) => true,
+                (Some(a), Some(b)) => a.cursor == b.cursor && same_commits(&a.steps, &b.steps),
+                _ => false,
+            };
+            if mine.head != theirs.head || !same_commits(&mine.commits, &theirs.commits) || !same_transaction {
+                return false;
+            }
+        }
+        true
     }
 
     pub fn export(&self) -> Vec<FieldEdits> {
