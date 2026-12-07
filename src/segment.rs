@@ -171,17 +171,7 @@ impl Snap {
         let mut response = self.post(&url, body.clone()).await?;
         if response.status() == reqwest::StatusCode::NOT_FOUND {
             // The service doesn't have this plot yet, or has dropped it: send its positions.
-            let upload = self
-                .client
-                .put(format!("{}/clouds/{}", self.base, plot.id))
-                .header("content-type", "application/octet-stream")
-                .body(plot.positions.clone())
-                .send()
-                .await
-                .map_err(connection)?;
-            if !upload.status().is_success() {
-                return Err(SegmentError::Failed(error_text(upload).await));
-            }
+            self.preload(plot).await?;
             response = self.post(&url, body).await?;
         }
         let status = response.status();
@@ -210,6 +200,22 @@ impl Snap {
             ));
         }
         Ok((points, info))
+    }
+
+    /// Sends a plot's positions to the service ahead of the first click, if it is running.
+    pub async fn preload(&self, plot: &PlotPoints<'_>) -> Result<(), SegmentError> {
+        let upload = self
+            .client
+            .put(format!("{}/clouds/{}", self.base, plot.id))
+            .header("content-type", "application/octet-stream")
+            .body(plot.positions.clone())
+            .send()
+            .await
+            .map_err(connection)?;
+        if !upload.status().is_success() {
+            return Err(SegmentError::Failed(error_text(upload).await));
+        }
+        Ok(())
     }
 
     async fn post(&self, url: &str, body: Vec<u8>) -> Result<reqwest::Response, SegmentError> {

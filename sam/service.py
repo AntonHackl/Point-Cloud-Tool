@@ -112,6 +112,22 @@ class Service:
         self.lock = threading.Lock()
         print(f"SNAP loaded on {self.device} in {time.perf_counter() - started:.1f} s", flush=True)
 
+    def warm_up(self) -> None:
+        """Runs the model once on a made-up cloud. The first run picks GPU kernels and takes several
+        seconds longer than later ones; done here, it doesn't slow down the first click."""
+        started = time.perf_counter()
+        rng = np.random.default_rng(0)
+        # A ground plane with trunks, 300k points over 30 x 30 m.
+        ground = np.c_[rng.uniform(-15, 15, (200_000, 2)), rng.normal(0, 0.05, 200_000)]
+        trunks = np.repeat(rng.uniform(-15, 15, (100, 2)), 1000, axis=0) + rng.normal(0, 0.2, (100_000, 2))
+        cloud = np.r_[ground, np.c_[trunks, rng.uniform(0, 15, 100_000)]].astype(np.float32)
+        with self.lock:
+            prepared = self.snap.prepare(to_model_frame(cloud, np.zeros(2), "Outdoor"), "Outdoor")
+            self.snap.segment(prepared, np.array([0]))
+            del prepared
+            torch.cuda.empty_cache()
+        print(f"Warmed up in {time.perf_counter() - started:.1f} s", flush=True)
+
     def status(self) -> dict:
         return {"ready": True, "device": self.device, "model": "SNAP-C", "maxCells": self.max_cells}
 
@@ -120,6 +136,11 @@ class Service:
             raise ValueError("Positions must be 3 float32 values per point.")
         xyz = np.frombuffer(body, dtype="<f4").reshape(-1, 3).copy()
         with self.lock:
+            known = self.clouds.get(cloud)
+            if known is not None and np.array_equal(known, xyz):
+                # Sent again, for example when the plot is opened again: keep its tile.
+                self.clouds.move_to_end(cloud, last=False)
+                return
             if self.tile and self.tile.cloud == cloud:
                 self.drop_tile()
             self.clouds[cloud] = xyz
@@ -258,6 +279,8 @@ def main():
     service = Service(args.checkpoint, args.max_cells)
     server = ThreadingHTTPServer(("127.0.0.1", args.port), handler(service))
     print(f"SNAP service is running at http://127.0.0.1:{args.port}", flush=True)
+    # Requests that arrive meanwhile wait for it.
+    threading.Thread(target=service.warm_up, daemon=True).start()
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -320,7 +320,28 @@ async fn plot(app: &Arc<App>, id: &str) -> Result<Arc<Plot>, ApiError> {
         .map_err(ApiError::internal)?;
     let plot = Arc::new(plot);
     *loaded = Some(Arc::clone(&plot));
+    preload_segment(app, &plot);
     Ok(plot)
+}
+
+/// Sends a newly loaded plot to the SNAP service in the background, so the Segment tool's
+/// first click doesn't wait for it. Nothing happens if the service isn't running.
+fn preload_segment(app: &Arc<App>, plot: &Arc<Plot>) {
+    let app = Arc::clone(app);
+    let plot = Arc::clone(plot);
+    tokio::spawn(async move {
+        let points = segment::PlotPoints {
+            id: &plot.id,
+            positions: &plot.cloud.positions,
+            point_count: plot.cloud.meta.point_count,
+        };
+        match app.snap.preload(&points).await {
+            Ok(()) | Err(SegmentError::Unavailable) => {}
+            Err(SegmentError::Failed(message) | SegmentError::Invalid(message)) => {
+                eprintln!("Segment: could not send the plot to the SNAP service: {message}");
+            }
+        }
+    });
 }
 
 async fn blocking<T: Send + 'static>(
