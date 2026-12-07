@@ -14,6 +14,8 @@ export type DisplaySettings = {
   ssaoStrength: number
   /** How far ambient occlusion looks for hollows, in metres. */
   ssaoRadius: number
+  /** How much of their color points outside an isolation keep, from 0 (not drawn) to 1. */
+  contextStrength: number
 }
 
 /** Smallest and largest point size, in CSS pixels, and the step between sizes. */
@@ -27,7 +29,7 @@ export const MAX_SSAO_STRENGTH = 3
 export const MIN_SSAO_RADIUS = 0.1
 export const MAX_SSAO_RADIUS = 3
 export const DEFAULT_DISPLAY: DisplaySettings = {
-  pointSize: 3, edl: false, edlStrength: 1, ssao: false, ssaoStrength: 1, ssaoRadius: 0.5,
+  pointSize: 3, edl: false, edlStrength: 1, ssao: false, ssaoStrength: 1, ssaoRadius: 0.5, contextStrength: 0.3,
 }
 
 const STORAGE_KEY = 'point-cloud-tool:display'
@@ -65,6 +67,12 @@ export function clampSsaoRadius(radius: number) {
   return clampTenths(radius, MIN_SSAO_RADIUS, MAX_SSAO_RADIUS, DEFAULT_DISPLAY.ssaoRadius)
 }
 
+/** Keeps a context strength between 0 and 1, in steps of 0.05. */
+export function clampContextStrength(strength: number) {
+  if (!Number.isFinite(strength)) return DEFAULT_DISPLAY.contextStrength
+  return Math.max(0, Math.min(1, Math.round(strength * 20) / 20))
+}
+
 /** Reads stored settings, falling back to the defaults for anything missing or invalid. */
 export function parseDisplaySettings(text: string | null): DisplaySettings {
   let stored: Partial<Record<keyof DisplaySettings, unknown>> = {}
@@ -74,7 +82,7 @@ export function parseDisplaySettings(text: string | null): DisplaySettings {
   } catch {
     // Unreadable settings: start from the defaults.
   }
-  const { pointSize, edl, edlStrength, ssao, ssaoStrength, ssaoRadius } = stored
+  const { pointSize, edl, edlStrength, ssao, ssaoStrength, ssaoRadius, contextStrength } = stored
   return {
     pointSize: typeof pointSize === 'number' ? clampPointSize(pointSize) : DEFAULT_DISPLAY.pointSize,
     edl: typeof edl === 'boolean' ? edl : DEFAULT_DISPLAY.edl,
@@ -82,6 +90,7 @@ export function parseDisplaySettings(text: string | null): DisplaySettings {
     ssao: typeof ssao === 'boolean' ? ssao : DEFAULT_DISPLAY.ssao,
     ssaoStrength: typeof ssaoStrength === 'number' ? clampSsaoStrength(ssaoStrength) : DEFAULT_DISPLAY.ssaoStrength,
     ssaoRadius: typeof ssaoRadius === 'number' ? clampSsaoRadius(ssaoRadius) : DEFAULT_DISPLAY.ssaoRadius,
+    contextStrength: typeof contextStrength === 'number' ? clampContextStrength(contextStrength) : DEFAULT_DISPLAY.contextStrength,
   }
 }
 

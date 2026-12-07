@@ -1,6 +1,7 @@
 mod cloud;
 mod edits;
 mod export;
+mod legacy;
 mod library;
 mod project;
 mod review;
@@ -266,6 +267,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/plots/{id}/session",
             put(put_session).layer(DefaultBodyLimit::max(project::MAX_MANIFEST_BYTES)),
         )
+        .route("/api/plots/{id}/commits/{commit}", get(commit_changes))
+        .route("/api/plots/{id}/compact", post(compact_log))
         .route("/api/plots/{id}/segment", post(segment_object))
         .route("/api/plots/{id}/segment/map", post(segment_map))
         .route("/api/segment/status", get(segment_status))
@@ -709,7 +712,7 @@ async fn edit(
     {
         match part.name() {
             Some("op") => {
-                let data = read_part(part, 4096).await?;
+                let data = read_part(part, 65_536).await?;
                 op = Some(
                     serde_json::from_slice::<EditOperation>(&data)
                         .map_err(|error| ApiError::invalid(format!("Invalid edit: {error}")))?,
@@ -725,6 +728,29 @@ async fn edit(
     let op = op.ok_or_else(|| ApiError::invalid("The edit is missing."))?;
     let seq = blocking(move || plot.edit(&op, &points).map_err(ApiError::from)).await?;
     Ok(Json(EditAccepted { seq }))
+}
+
+/// The points a commit changed, with their groups before and after it.
+async fn commit_changes(
+    State(app): State<Arc<App>>,
+    Path((id, commit)): Path<(String, u64)>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let bytes = blocking(move || {
+        plot.commit_bytes(commit)
+            .ok_or_else(|| ApiError::missing("Commit not found."))
+    })
+    .await?;
+    Ok(binary(bytes, Cache::None))
+}
+
+async fn compact_log(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let result = blocking(move || plot.compact().map_err(ApiError::internal)).await?;
+    Ok(no_store(Json(result)))
 }
 
 async fn discard_edits(

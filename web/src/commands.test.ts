@@ -15,6 +15,10 @@ describe('chord', () => {
     expect(chord(key('Escape'))).toBe('Escape')
     // Shift+1 types "!", so Shift is part of the character.
     expect(chord(key('!', { shiftKey: true }))).toBe('!')
+    // Shift with a digit key counts as Shift and the digit, whatever the layout types.
+    expect(chord(key('!', { shiftKey: true, code: 'Digit1' }))).toBe('Shift+1')
+    expect(chord(key('§', { shiftKey: true, code: 'Digit3' }))).toBe('Shift+3')
+    expect(chord(key('1', { code: 'Digit1' }))).toBe('1')
   })
 
   it('formats chords per platform', () => {

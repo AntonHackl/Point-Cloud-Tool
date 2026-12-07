@@ -26,6 +26,7 @@ function setup(maps: (SegmentMap | Error)[] = []) {
     },
     apply: (points, op, replace) => applied.push({ points: [...points], op, replace }),
     remove: () => log.push('remove'),
+    done: op => log.push('done ' + op),
     error: message => log.push('error: ' + message),
   })
   const answer = async (index: number, points: number[]) => {
@@ -99,6 +100,24 @@ describe('Segmenter', () => {
     await Promise.resolve()
     expect(log).toEqual(['error: too far'])
     expect(segmenter.state.get().clicks).toEqual([1])
+  })
+
+  it('reports a finished object once, but not one taken back or left for another plot', async () => {
+    const { segmenter, log, answer } = setup()
+    void segmenter.click(1, 'add')
+    await answer(0, [1])
+    void segmenter.click(2, 'replace')
+    await answer(1, [1, 2])
+    segmenter.finish()
+    segmenter.finish()
+    expect(log).toEqual(['done add'])
+    void segmenter.click(5, 'replace')
+    await answer(2, [5])
+    segmenter.cancel()
+    void segmenter.click(6, 'replace')
+    await answer(3, [6])
+    segmenter.reset()
+    expect(log).toEqual(['done add', 'remove'])
   })
 
   it('ignores a second click on the same point', () => {

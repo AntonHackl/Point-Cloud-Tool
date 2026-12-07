@@ -55,6 +55,8 @@ export type SegmentHandlers = {
   apply(points: Uint32Array, op: SelectionOp, replace: boolean): void
   /** Takes the object's result back out of the selection. */
   remove(): void
+  /** The object is finished with its result in the selection, for example to record it for undo. */
+  done(op: SelectionOp): void
   error(message: string): void
 }
 
@@ -142,6 +144,7 @@ export class Segmenter {
   /** Keeps the object in the selection; the next click starts a new one. */
   finish() {
     this.serial++
+    if (this.applied) this.handlers.done(this.state.get().op)
     this.applied = false
     this.state.set({ clicks: [], busy: false, info: undefined })
   }
@@ -149,16 +152,18 @@ export class Segmenter {
   /** Takes the object back out of the selection. */
   cancel() {
     if (this.applied) this.handlers.remove()
+    this.applied = false
     this.finish()
   }
 
-  /** Forgets the object without changing the selection, for example after the selection was cleared. */
+  /** Ends the object without changing the selection, for example before the selection is cleared. */
   forget() {
     this.finish()
   }
 
   /** Forgets the object, the window and the progress, for another plot. */
   reset() {
+    this.applied = false
     this.finish()
     this.mapSerial++
     clearTimeout(this.mapTimer)
