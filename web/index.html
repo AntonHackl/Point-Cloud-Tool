@@ -30,6 +30,9 @@
       <button id="redo-move" class="icon-button" type="button" aria-label="Redo" aria-keyshortcuts="Control+Y Control+Shift+Z Meta+Shift+Z" disabled>
         <svg viewBox="0 0 16 16" aria-hidden="true"><path d="M11 3l3 3-3 3"/><path d="M13.5 6H6a4 4 0 0 0 0 8h3"/></svg>
       </button>
+      <button id="history-button" class="icon-button" type="button" aria-label="History" title="History: commits and the steps of the open edit" aria-pressed="false" aria-controls="history-drawer">
+        <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>
+      </button>
       <span id="save-state" class="save-state" role="status" aria-live="polite"></span>
       <button id="palette-button" class="palette-button" type="button" title="Search all commands (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K">Commands <kbd aria-hidden="true">Ctrl K</kbd></button>
       <div class="menu">
@@ -100,7 +103,7 @@
         </label>
         <button id="focus-mode" type="button" aria-pressed="false" aria-keyshortcuts="I" title="The selected instance with its neighbours, then alone, then everything (I)" disabled><span id="focus-label">Focus</span> <kbd aria-hidden="true">I</kbd></button>
       </div>
-      <div class="view-tools">
+      <div id="view-tools" class="view-tools">
         <label class="color-control" title="Press C to switch between labels and the other coloring">
           <span>Colors <kbd aria-hidden="true">C</kbd></span>
           <select id="color" disabled></select>
@@ -155,8 +158,29 @@
           <span id="hidden-text"></span>
           <button id="show-hidden" type="button">Show all</button>
         </div>
+        <div id="scope-chip" class="hidden-chip scope-chip" role="status" hidden>
+          <span id="scope-text"></span>
+          <button id="extend-scope" type="button" aria-pressed="false" aria-keyshortcuts="E" title="Lasso or brush faded points to add them to the scope (E)">Extend <kbd aria-hidden="true">E</kbd></button>
+          <button id="end-scope" type="button" aria-keyshortcuts="Shift+H" title="Show the whole cloud again (Shift+H with nothing selected)">End</button>
+        </div>
         <div id="status" class="status" role="status"></div>
+        <form id="transaction-bar" class="transaction-bar" aria-label="Open edit" hidden>
+          <div class="transaction-head">
+            <b>Editing</b>
+            <span id="transaction-summary" class="muted" role="status"></span>
+          </div>
+          <input id="commit-message" type="text" autocomplete="off" spellcheck="false" aria-label="Commit message">
+          <button id="commit" class="primary" type="submit" title="Commit the steps as one change (Ctrl+Enter). Shift with an edit's key commits at once.">Commit <kbd aria-hidden="true">Ctrl ↵</kbd></button>
+          <button id="discard-transaction" type="button" title="Take back every step of the edit">Discard</button>
+        </form>
       </div>
+      <aside id="history-drawer" class="history-drawer" aria-label="History" hidden>
+        <div class="history-head">
+          <h2>History</h2>
+          <button id="history-close" class="icon-button" type="button" aria-label="Close the history">×</button>
+        </div>
+        <ol id="history-list" class="history-list"></ol>
+      </aside>
       <div class="bottom">
         <div id="toasts" class="toasts" aria-live="polite"></div>
         <div id="action-bar" class="action-bar" role="toolbar" aria-label="Edit the selection" hidden></div>

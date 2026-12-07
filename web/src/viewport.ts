@@ -11,6 +11,7 @@ import { Effects, type Shading } from './effects'
 import { covers, ScreenGrid, type BrushOp, type ScreenMask } from './brush'
 import { rasterizeLasso, type LassoPoint } from './lasso'
 import { combineSelection, type SelectionOp } from './polygon'
+import { CONTEXT, VISIBLE } from './focus'
 import { choosePivot, DEPTH_PENALTY, PIVOT_MIN_POINT_SIZE, type PivotCandidate } from './pivot'
 import type { FarRange } from './far-limit'
 
@@ -44,6 +45,10 @@ const forceSubsampling = switches.has('subsample')
 /** How long after the first move of a drag its frames count as the drag start. */
 const dragStartWindowMs = 400
 
+/** How much of their color context points keep, and while they can be selected. */
+const CONTEXT_STRENGTH = 0.32
+const CONTEXT_SELECTABLE_STRENGTH = 0.55
+
 const vertex = /* glsl */ `
   precision highp float;
   precision highp int;
@@ -51,7 +56,7 @@ const vertex = /* glsl */ `
   uniform mat4 projectionMatrix;
   uniform float pointSize;
   in vec3 position;
-  // 255 visible, 0 hidden.
+  // 255 visible, 128 context (drawn faded), 0 hidden.
   in float visibility;
   #ifdef PICKING
     flat out uint pointId;
@@ -64,6 +69,7 @@ const vertex = /* glsl */ `
     uniform sampler2D labelColors;
     uniform uint selectedGroup;
     uniform float flash;
+    uniform float contextStrength;
     out vec3 pointColor;
     #ifdef LINEAR_DEPTH
       out float viewDepth;
@@ -78,8 +84,8 @@ const vertex = /* glsl */ `
     #endif
     #ifdef PICKING
       pointId = uint(gl_VertexID) + 1u;
-      // Hidden points can't be clicked and don't count for the orbit pivot.
-      if (visibility < 0.5) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      // Hidden and context points can't be clicked and don't count for the orbit pivot.
+      if (visibility < 200.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     #else
       if (visibility < 0.5) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
@@ -91,10 +97,16 @@ const vertex = /* glsl */ `
       } else {
         pointColor = useColors ? color : vec3(0.55, 0.59, 0.62);
       }
-      if (selectedGroup != 0u) {
+      // Context is faded on its own; dimming it for the selected instance too would make it black.
+      if (selectedGroup != 0u && visibility > 200.0) {
         // Label colors already tell instances apart, so the selected one keeps its color.
         vec3 selected = useLabels ? pointColor : vec3(1.0, 0.83, 0.37);
         pointColor = group == selectedGroup ? selected : pointColor * 0.40;
+      }
+      if (visibility < 200.0) {
+        // Context: dark and greyish, with a trace of its color, so neighbours stay apart.
+        float grey = dot(pointColor, vec3(0.299, 0.587, 0.114));
+        pointColor = mix(vec3(0.051, 0.090, 0.114), mix(vec3(grey), pointColor, 0.45), contextStrength);
       }
       if (lassoSelected > 1.5) pointColor = mix(pointColor, vec3(1.0), flash);
       else if (lassoSelected > 0.5) pointColor = vec3(1.0, 0.42, 0.72);
@@ -178,7 +190,11 @@ export class Viewport {
   private readonly lassoMask = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
   /** The polygons that make up the selection, replayed when the filter changes. */
   private lassoPolygons: LassoPolygon[] = []
+  /** Points the polygons start from instead of nothing, after `setSelection`. */
+  private selectionBase: Uint32Array | undefined
   private lassoTool = false
+  /** Context points can be selected, to extend the scope. */
+  private contextSelectable = false
   /** The brush stroke in progress: the visible points on screen and the camera when it started. */
   private stroke: StrokeGrid | undefined
   /** The last stroke's grid, reused while the camera, size, and visibility stay the same. */
@@ -238,6 +254,8 @@ export class Viewport {
     this.overlayScene.add(this.pivotMarker)
     this.camera.up.set(0, 0, 1)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
+    // The middle button always orbits, so it works the same in the view and in the Lasso and Brush tools.
+    this.controls.mouseButtons.MIDDLE = MOUSE.ROTATE
     this.controls.enableDamping = true
     this.controls.dampingFactor = 0.5
     this.controls.addEventListener('change', () => {
@@ -273,8 +291,8 @@ export class Viewport {
     }
     const startMouseMode = (event: OrbitMouseStart, pointer: number) => {
       const modified = event.ctrlKey || event.metaKey || event.shiftKey
-      // In the Lasso tool, left clicks place corners and the middle button orbits.
-      const rotates = this.lassoTool ? event.button === 1 : modified ? event.button === 2 : event.button === 0
+      // The middle button always orbits. In the Lasso tool, left clicks place corners.
+      const rotates = event.button === 1 || (!this.lassoTool && (modified ? event.button === 2 : event.button === 0))
       beginOrbit(rotates ? pointer : undefined)
     }
     const switchMouseMode = (event: MouseEvent, button: number) => {
@@ -367,6 +385,7 @@ export class Viewport {
         labelColors: { value: null as DataTexture | null },
         selectedGroup: { value: 0 },
         flash: { value: 0 },
+        contextStrength: { value: CONTEXT_STRENGTH },
       },
     })
   }
@@ -443,6 +462,7 @@ export class Viewport {
     this.geometry.setAttribute('lassoSelected', new BufferAttribute(new Uint8Array(count), 1).setUsage(DynamicDrawUsage))
     this.geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(255), 1).setUsage(DynamicDrawUsage))
     this.lassoPolygons = []
+    this.selectionBase = undefined
     this.lassoCount = 0
     this.strokeCache = undefined
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
@@ -613,8 +633,9 @@ export class Viewport {
   }
 
   /**
-   * Sets per point whether it is visible (255) or hidden (0). Without states,
-   * every point is visible. The selection keeps only points that stay visible.
+   * Sets per point whether it is visible (255), context (128), or hidden (0).
+   * Without states, every point is visible. The selection keeps only points that
+   * stay selectable.
    */
   setVisibility(states?: Uint8Array) {
     if (!this.geometry) return 0
@@ -625,7 +646,7 @@ export class Viewport {
     this.visibilityRevision++
     attribute.needsUpdate = true
     this.draw()
-    return this.lassoPolygons.length ? this.filterLasso() : this.lassoCount
+    return this.lassoPolygons.length || this.selectionBase ? this.filterLasso() : this.lassoCount
   }
 
   get positions(): Float32Array | undefined {
@@ -675,10 +696,28 @@ export class Viewport {
     return { min, max }
   }
 
-  /** In the Lasso and Brush tools the middle button orbits, because the left button draws. */
+  /**
+   * Lets the lasso and the brush select context points, which are then drawn a
+   * little brighter. Turning it off drops them from the selection.
+   */
+  setContextSelectable(selectable: boolean) {
+    if (selectable === this.contextSelectable) return this.lassoCount
+    this.freezeSelection()
+    this.contextSelectable = selectable
+    this.visibilityRevision++
+    this.display.uniforms.contextStrength.value = selectable ? CONTEXT_SELECTABLE_STRENGTH : CONTEXT_STRENGTH
+    this.draw()
+    return this.lassoPolygons.length || this.selectionBase ? this.filterLasso() : this.lassoCount
+  }
+
+  /** Whether the lasso and the brush may take a point with this visibility. */
+  private selectable(visibility: number) {
+    return visibility === VISIBLE || (this.contextSelectable && visibility === CONTEXT)
+  }
+
+  /** In the Lasso and Brush tools the left button draws, so only the middle button orbits. */
   setLassoTool(active: boolean) {
     this.lassoTool = active
-    this.controls.mouseButtons.MIDDLE = active ? MOUSE.ROTATE : MOUSE.DOLLY
     if (this.applyFarLimit()) this.draw()
   }
 
@@ -726,7 +765,10 @@ export class Viewport {
       raster, width, height, op,
       matrix: new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements,
     }
-    if (op === 'replace') this.lassoPolygons = []
+    if (op === 'replace') {
+      this.lassoPolygons = []
+      this.selectionBase = undefined
+    }
     this.lassoPolygons.push(polygon)
     return this.filterLasso()
   }
@@ -752,7 +794,7 @@ export class Viewport {
     const ids = new Uint32Array(count)
     let shown = 0
     for (let i = 0; i < count; i++) {
-      if (visibility[i] !== 255) continue
+      if (!this.selectable(visibility[i])) continue
       if (!project(matrix, width, height, xyz, i, screenPoint)) continue
       const [x, y] = screenPoint
       if (x < 0 || x >= width || y < 0 || y >= height) continue
@@ -787,27 +829,57 @@ export class Viewport {
     this.stroke = undefined
     if (!stroke) return this.lassoCount
     // Erasing from nothing leaves nothing; a first polygon would start the selection over instead.
-    if (op === 'subtract' && !this.lassoPolygons.length) return this.filterLasso()
+    if (op === 'subtract' && !this.lassoPolygons.length && !this.selectionBase) return this.filterLasso()
     this.lassoPolygons.push({ raster: mask, matrix: stroke.matrix, width: stroke.width, height: stroke.height, op })
     return this.filterLasso()
   }
 
   clearLasso() {
     this.lassoPolygons = []
+    this.selectionBase = undefined
     return this.filterLasso()
   }
 
-  /** Rebuilds the selection from its polygons, keeping only visible points. */
+  /**
+   * Keeps the selected points as they are, instead of the polygons and strokes that
+   * made them, so a change of what can be selected doesn't replay them over other points.
+   */
+  freezeSelection() {
+    if (!this.lassoPolygons.length) return
+    const points = this.lassoSelection()
+    this.lassoPolygons = []
+    this.selectionBase = points.length ? points : undefined
+  }
+
+  /**
+   * Sets the selection to these points (sorted), for example to restore it on undo.
+   * Later polygons and strokes change it, and it keeps only visible points.
+   */
+  setSelection(points: Uint32Array) {
+    this.lassoPolygons = []
+    this.selectionBase = points.length ? points : undefined
+    return this.filterLasso()
+  }
+
+  /** Rebuilds the selection from its starting points and polygons, keeping only visible points. */
   filterLasso() {
     if (!this.geometry) return 0
     const attribute = this.geometry.getAttribute('lassoSelected')
     const selected = attribute.array as Uint8Array
     const xyz = this.geometry.getAttribute('position').array
     const visibility = this.geometry.getAttribute('visibility').array
-    const allowed = (i: number) => visibility[i] === 255
+    const allowed = (i: number) => this.selectable(visibility[i])
     let count = 0
-    if (!this.lassoPolygons.length) {
+    const base = this.selectionBase
+    if (!this.lassoPolygons.length || base) {
       if (this.lassoCount) for (let i = 0; i < selected.length; i++) if (selected[i] === 1) selected[i] = 0
+    }
+    if (base) {
+      for (const point of base) {
+        if (!allowed(point)) continue
+        selected[point] = 1
+        count++
+      }
     }
     for (const [index, polygon] of this.lassoPolygons.entries()) {
       const { raster, matrix, width, height } = polygon
@@ -815,8 +887,8 @@ export class Viewport {
         if (!allowed(i)) return false
         return project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
       }
-      // The first polygon always starts the selection over.
-      count = combineSelection(selected, index === 0 ? 'replace' : polygon.op, inside)
+      // Without starting points, the first polygon always starts the selection over.
+      count = combineSelection(selected, index === 0 && !base ? 'replace' : polygon.op, inside)
     }
     if (count || this.lassoCount) {
       attribute.needsUpdate = true

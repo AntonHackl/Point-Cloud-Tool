@@ -13,11 +13,11 @@ export type EditOperation = {
  */
 seq: number, kind: EditKind, 
 /**
- * For a commit: what it does, as the history shows it.
+ * For a commit or a step: what it does, as the history shows it.
  */
 message?: string, 
 /**
- * For a commit: its assignments, applied in order.
+ * For a commit without an open transaction, or a step: its assignments, applied in order.
  */
 changes?: Array<Assignment>, 
 /**
@@ -26,7 +26,11 @@ changes?: Array<Assignment>,
  */
 commit?: number, 
 /**
- * When the server stored a commit, in milliseconds since the Unix epoch. The
- * server sets it; a value from the viewer is ignored.
+ * For back and forward: the ID of the step to take back or apply again.
+ */
+step?: number, 
+/**
+ * When the server stored a commit or a step, in milliseconds since the Unix
+ * epoch. The server sets it; a value from the viewer is ignored.
  */
 time?: number, };

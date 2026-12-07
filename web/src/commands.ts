@@ -19,13 +19,15 @@ export type Command = {
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
 
 /** Normalizes a key event to a chord such as `Mod+Shift+z`. */
-export function chord(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey'>) {
-  const key = event.key === ' ' ? 'Space' : event.key.length === 1 ? event.key.toLowerCase() : event.key
+export function chord(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' | 'shiftKey' | 'altKey'> & { code?: string }) {
+  // Shift+1 types "!" or another character, depending on the keyboard layout, so digits go by the key itself.
+  const digit = event.shiftKey ? /^(?:Digit|Numpad)(\d)$/.exec(event.code ?? '')?.[1] : undefined
+  const key = digit ?? (event.key === ' ' ? 'Space' : event.key.length === 1 ? event.key.toLowerCase() : event.key)
   const parts = []
   if (event.ctrlKey || event.metaKey) parts.push('Mod')
   if (event.altKey) parts.push('Alt')
-  // Shift changes printable characters itself, so only record it for letters and named keys.
-  if (event.shiftKey && (key.length > 1 || /[a-z]/.test(key))) parts.push('Shift')
+  // Shift changes other printable characters itself, so only record it for letters, digits, and named keys.
+  if (event.shiftKey && (key.length > 1 || /[a-z0-9]/.test(key))) parts.push('Shift')
   parts.push(key)
   return parts.join('+')
 }

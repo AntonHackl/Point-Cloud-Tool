@@ -16,8 +16,8 @@ export function instanceColor(label: string) {
 
 /**
  * The current labels of one field in the viewer: a group per point and the label
- * of each group. Group numbers match the server's. Edits go through a
- * `Transaction`, and undo and redo through the plot's `History`.
+ * of each group. Group numbers match the server's. Edits go through an
+ * `Edit`, and moves through the history through `Editing`.
  */
 export class InstanceEdits {
   readonly instances = new Map<number, Instance>()

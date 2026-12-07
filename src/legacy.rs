@@ -123,6 +123,7 @@ pub fn migrate(
                 count: count as u32,
             }]),
             commit: None,
+            step: None,
             time: None,
         };
         let replay = state

@@ -10,8 +10,9 @@ import {
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import { EditQueue } from './edit-sync'
-import { decodeCommit, History, Transaction, type FieldChange } from './history'
-import { boxOf, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
+import { Edit, type FieldChange } from './history'
+import { Editing, OutOfSync, type EditTool, type Moved, type View } from './editing'
+import { boxOf, CONTEXT, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
 import { openPalette, type PaletteItem } from './palette'
 import { InstanceEdits } from './instance-edits'
 import { Brush, radiusAt, sliderPosition } from './brush'
@@ -26,6 +27,9 @@ import type {
 import { Viewport } from './viewport'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
+const HISTORY_OPEN = 'point-cloud-tool:history-open'
+const NO_POINTS = new Uint32Array(0)
+const LASSO_NAMES: Record<SelectionOp, string> = { replace: 'Lasso', add: 'Lasso +', subtract: 'Lasso −' }
 const GREY: [number, number, number] = [133, 144, 153]
 /** How far eye-dome lighting looks for depth edges, in CSS pixels. */
 const EDL_RADIUS = 1.4
@@ -80,6 +84,11 @@ const actionBar = element('action-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
+const transactionBar = element<HTMLFormElement>('transaction-bar')
+const commitMessage = element<HTMLInputElement>('commit-message')
+const historyButton = element<HTMLButtonElement>('history-button')
+const historyDrawer = element('history-drawer')
+const historyList = element('history-list')
 const counts = new Intl.NumberFormat()
 const commands = new Commands()
 /** Point size and shading, remembered in this browser. */
@@ -89,8 +98,18 @@ const toasts = new Toasts(element('toasts'))
 const autosaver = new Autosaver(() => saveSession())
 /** Sends every edit to the server as it happens. */
 const editQueue = new EditQueue(message => editRejected(message))
-/** The plot's commits across all fields, for undo and redo. */
-const history = new History()
+/**
+ * The plot's commits and the open transaction: edits become steps that back and
+ * forward move over, and a commit turns them into one entry of the history.
+ */
+const editing = new Editing({
+  push: edit => editQueue.push(edit),
+  flush: () => editQueue.flush(),
+  fetchCommit: id => buffer(cloudUrl(cloud!) + '/commits/' + id),
+  labels: field => fieldLabels.get(field),
+  loadField: async field => { await loadField(cloud!, field) },
+  changed: () => renderUi(),
+})
 
 type SelectionState = {
   /** The Lasso tool is on. */
@@ -121,8 +140,23 @@ let lasso: Lasso
 let brush: Brush
 let opening = false
 let downloading: 'project' | 'laz' | undefined
-/** An edit or an undo waits for the server, so no other edit can start. */
+/** An edit waits for the server, so no other edit can start. */
 let editPending = false
+/** An edit or a move through the history waits for the server. */
+const pending = () => editPending || editing.busy
+/** The next click on an instance moves the points there and commits at once. */
+let quickMove = false
+/**
+ * The points being worked on, sorted, with a mask (1 = in scope). The rest of the
+ * cloud is context: drawn faded, and out of reach of the lasso, the brush, and edits.
+ */
+let scope: { points: Uint32Array; mask: Uint8Array } | undefined
+/** The lasso and the brush add context points to the scope. */
+let extending = false
+/** The selection when the current brush stroke began. */
+let strokeStart: Uint32Array | undefined
+/** What the history drawer last showed, so it redraws only after a change. */
+let historyShown = ''
 let activeField: number | undefined
 /** The class or instance selected in the view, or 0. */
 let activeGroup = 0
@@ -150,8 +184,11 @@ let pair: { id: number; groups: Uint32Array; labels: LabelEntry[] } | undefined
 let focusMode: FocusMode = 'normal'
 /** The instance in focus, as a group of the instance field. */
 let focusTarget = 0
-/** Points hidden with H or Shift+H (1 = hidden), and how many. */
-let hiddenPoints: { mask: Uint8Array; count: number } | undefined
+/**
+ * Points hidden with H or Shift+H (1 = hidden), how many, which key hid them last,
+ * and the selections H hid, which H selects again when it shows them.
+ */
+let hiddenPoints: { mask: Uint8Array; count: number; others: boolean; selections: Uint32Array[] } | undefined
 /** Hidden class labels, by class field. */
 const hiddenClasses = new Map<number, Set<string>>()
 let instanceBoxes: Float32Array | undefined
@@ -186,15 +223,26 @@ try {
   ssaoStrengthSlider.addEventListener('input', () => display.set({ ssaoStrength: clampSsaoStrength(Number(ssaoStrengthSlider.value)) }))
   ssaoRadiusSlider.addEventListener('input', () => display.set({ ssaoRadius: clampSsaoRadius(Number(ssaoRadiusSlider.value)) }))
   lasso = new Lasso(viewportContainer, {
-    canStart: () => !!cloud && !opening && !editPending && !moveSelection && !brushTool(),
-    finish: (path, op) => showLassoCount(viewport.applyLasso(path, op)),
+    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool(),
+    finish: (path, op) => {
+      const previous = viewport.lassoSelection()
+      showLassoCount(viewport.applyLasso(path, op))
+      recordSelection(previous, LASSO_NAMES[op])
+    },
     change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
   })
   brush = new Brush(viewportContainer, {
-    canStart: () => !!cloud && !opening && !editPending && !moveSelection,
-    begin: () => viewport.beginStroke(),
+    canStart: () => !!cloud && !opening && !pending() && !moveSelection,
+    begin: () => {
+      strokeStart = viewport.lassoSelection()
+      viewport.beginStroke()
+    },
     paint: (mask, op) => viewport.paintStroke(mask, op),
-    end: (mask, op) => showLassoCount(viewport.endStroke(mask, op)),
+    end: (mask, op) => {
+      showLassoCount(viewport.endStroke(mask, op))
+      recordSelection(strokeStart ?? NO_POINTS, op === 'subtract' ? 'Brush −' : 'Brush')
+      strokeStart = undefined
+    },
     change: ({ tool, op, radius }) => selection.set({ brush: tool, erasing: op === 'subtract', brushRadius: radius }),
   })
   selection.subscribe(() => renderUi())
@@ -215,7 +263,7 @@ try {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
     if (!row || !activeEdits) return
     const group = Number(row.dataset.neighbour)
-    if (selectedCount() > 0) moveSelectionTo(group)
+    if (selectedCount() > 0) moveSelectionTo(group, event.shiftKey)
     else showInstance(activeEdits, group)
   })
   element('palette-button').addEventListener('click', showPalette)
@@ -228,6 +276,25 @@ try {
   }
   undoButton.addEventListener('click', () => changeHistory('undo'))
   redoButton.addEventListener('click', () => changeHistory('redo'))
+  transactionBar.addEventListener('submit', event => {
+    event.preventDefault()
+    void commitTransaction()
+  })
+  element('discard-transaction').addEventListener('click', () => { void discardTransaction() })
+  commitMessage.addEventListener('keydown', event => {
+    if (event.key !== 'Escape') return
+    event.preventDefault()
+    viewportContainer.focus({ preventScroll: true })
+  })
+  element('extend-scope').addEventListener('click', toggleExtend)
+  element('end-scope').addEventListener('click', endIsolation)
+  historyButton.addEventListener('click', () => toggleHistory())
+  element('history-close').addEventListener('click', () => toggleHistory(false))
+  historyList.addEventListener('click', event => {
+    const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-position]')
+    if (row && !row.disabled) void jumpHistory(row.dataset.list as 'step' | 'commit', Number(row.dataset.position))
+  })
+  toggleHistory(readHistoryOpen())
   exportButton.addEventListener('click', () => { void downloadCloud('laz') })
   saveProjectButton.addEventListener('click', () => { void downloadCloud('project') })
   discardButton.addEventListener('click', () => { void discardEdits() })
@@ -247,7 +314,7 @@ try {
   editClassesButton.addEventListener('click', editClasses)
   actionBar.addEventListener('click', event => {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
-    if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group))
+    if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
   })
   startReviewButton.addEventListener('click', () => { void startReview() })
   previousTreeButton.addEventListener('click', () => stepReview(-1))
@@ -279,10 +346,12 @@ try {
   })
   registerCommands()
   window.addEventListener('keydown', event => { commands.handle(event) })
+  new ResizeObserver(placeOverlays).observe(viewportContainer)
   autosaver.state.subscribe(showSaveState)
   editQueue.state.subscribe(showSaveState)
   window.addEventListener('beforeunload', event => {
-    if (!autosaver.unsaved && !editQueue.unsaved) return
+    // Label changes are on the server once sent; the isolation lives only in this page.
+    if (!autosaver.unsaved && !editQueue.unsaved && !scope) return
     event.preventDefault()
     event.returnValue = ''
   })
@@ -349,7 +418,7 @@ function warn(message: string) {
 
 /** Confirms an edit and offers to undo it. Only the latest edit keeps its Undo button. */
 function confirmEdit(message: string) {
-  toasts.show(message, { kind: 'edit', action: { label: 'Undo', run: () => changeHistory('undo') } })
+  toasts.show(message, { kind: 'edit', action: { label: 'Undo', run: () => { void changeHistory('undo') } } })
 }
 
 function openMenu() {
@@ -416,7 +485,7 @@ function closeMenu() {
 
 /** Updates every control from the current state. */
 function renderUi() {
-  const busy = opening || editPending
+  const busy = opening || pending()
   const loaded = !!cloud && !opening
   open.disabled = plotPicker.disabled = opening
   reset.disabled = color.disabled = scale.disabled = instanceField.disabled = !loaded
@@ -438,11 +507,17 @@ function renderUi() {
   }
   finishLassoButton.hidden = !drafting()
   finishLassoButton.disabled = selection.get().corners < 3
-  const { undoTarget, redoTarget } = history
+  const inside = !!editing.transaction
+  const undoTarget = inside ? editing.backTarget : editing.undoTarget
+  const redoTarget = inside ? editing.forwardTarget : editing.redoTarget
   undoButton.disabled = busy || !cloud || !undoTarget
   redoButton.disabled = busy || !cloud || !redoTarget
-  undoButton.title = undoTarget ? 'Undo: ' + undoTarget.message : 'Undo'
-  redoButton.title = redoTarget ? 'Redo: ' + redoTarget.message : 'Redo'
+  const keys = (id: string) => commands.keys(id).length ? ' (' + commands.keys(id).map(key => formatChord(key)).join(' or ') + ')' : ''
+  undoButton.title = (undoTarget ? (inside ? 'Back: ' : 'Undo: ') + undoTarget.message : inside ? 'Back' : 'Undo') + keys('undo')
+  redoButton.title = (redoTarget ? (inside ? 'Forward: ' : 'Redo: ') + redoTarget.message : inside ? 'Forward' : 'Redo') + keys('redo')
+  renderTransaction()
+  renderScope()
+  renderHistory()
   exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = busy || !!downloading || !cloud
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
@@ -459,7 +534,7 @@ function renderUi() {
 
 function actionModel(): ActionBarModel {
   const edits = activeEdits
-  if (!edits || opening || editPending) return { kind: 'hidden' }
+  if (!edits || opening || pending()) return { kind: 'hidden' }
   if (moveSelection) return { kind: 'move', count: moveSelection.length }
   if (selectedCount() > 0) {
     if (mode === 'semantic') {
@@ -486,6 +561,16 @@ function actionModel(): ActionBarModel {
   return { kind: 'hidden' }
 }
 
+/**
+ * Keeps the overlays of the view apart: the action bar sits above the hint line,
+ * however many lines it wraps to, and the tools on the left wrap before they reach
+ * the view tools on the right.
+ */
+function placeOverlays() {
+  viewportContainer.style.setProperty('--hint-height', hint.offsetHeight + 'px')
+  viewportContainer.style.setProperty('--view-tools-width', element('view-tools').offsetWidth + 'px')
+}
+
 /** One line at the bottom of the view with what the mouse and keys do right now. */
 function renderHint() {
   const parts: [string, string][] = []
@@ -500,8 +585,8 @@ function renderHint() {
   } else if (drafting()) {
     const { op } = selection.get()
     title = op === 'add' ? 'Lasso +' : op === 'subtract' ? 'Lasso −' : 'Lasso'
-    parts.push(['Click', 'add a corner'], ['Right-click / Enter', 'finish'], ['Click 1st corner', 'close'],
-      ['Backspace', 'remove corner'], ['Esc', 'cancel'])
+    parts.push(['Click', 'add a corner'], ['Double-click / Enter', 'finish'], ['Click 1st corner', 'close'],
+      ['Backspace', 'remove corner'], ['Right-click / Esc', 'cancel'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
     parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
@@ -512,12 +597,17 @@ function renderHint() {
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['X / Esc', 'back to view'])
   } else {
     title = 'View'
-    parts.push(['Drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['H / Shift+H', 'hide / keep selection'], ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
+    parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'],
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
+  }
+  if (extending && !moveSelection) {
+    title = 'Extend · ' + title
+    parts.unshift(['Lasso / brush faded points', 'add them to the scope'], ['E / Esc', 'stop extending'])
   }
   const heading = document.createElement('b')
   heading.textContent = title
+  requestAnimationFrame(placeOverlays)
   hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || drafting() ? 'lasso' : 'view'
   hint.replaceChildren(heading, ...parts.map(([keys, meaning]) => {
     const item = document.createElement('span')
@@ -528,18 +618,20 @@ function renderHint() {
   }))
 }
 
-function runAction(action: Action, group: number) {
+/** Runs a button of the action bar. With Shift, an edit is committed at once. */
+function runAction(action: Action, group: number, quick = false) {
   switch (action) {
-    case 'assign': return assignClass(group)
-    case 'move': return startMove()
-    case 'merge': return startMerge()
-    case 'split': return void applyTreeEdit('split')
-    case 'unassign': return void applyTreeEdit('unassign')
-    case 'clear': return clearLasso()
+    case 'assign': return assignClass(group, quick)
+    case 'move': return startMove(quick)
+    case 'merge': return startMerge(quick)
+    case 'split': return void applyTreeEdit('split', quick)
+    case 'unassign': return void applyTreeEdit('unassign', quick)
+    case 'clear': return clearSelectionStep()
     case 'hide': return hideSelection(false)
     case 'hide-others': return hideSelection(true)
+    case 'isolate': return toggleIsolation()
     case 'cancel-move': return cancelMove()
-    case 'neighbour': return moveSelectionTo(group)
+    case 'neighbour': return moveSelectionTo(group, quick)
   }
 }
 
@@ -630,7 +722,7 @@ function updateVisibility() {
   const focusing = instanceFocus() && focusTarget > 0 && !!instances && !!instanceBoxes
   const manual = hiddenPoints
   renderHiddenChip()
-  if (!cloud || (!hidden?.size && !focusing && !manual)) {
+  if (!cloud || (!hidden?.size && !focusing && !manual && !scope)) {
     showLassoCount(viewport.setVisibility())
     renderUi()
     return
@@ -656,11 +748,49 @@ function updateVisibility() {
       if (!visible) states[point] = HIDDEN
     }
   }
+  if (scope) {
+    const { mask } = scope
+    for (let point = 0; point < states.length; point++) if (states[point] === VISIBLE && !mask[point]) states[point] = CONTEXT
+  }
   showLassoCount(viewport.setVisibility(states))
   renderUi()
 }
 
-/** H hides the selected points; Shift+H (`others`) hides everything except them. The selection stays. */
+/**
+ * H hides the selected points; Shift+H (`others`) hides everything except them and
+ * keeps the selection. Pressed again, they show the hidden points: H when nothing is
+ * selected, Shift+H when it hid the points last.
+ */
+function toggleHidden(others: boolean) {
+  if (!hiddenPoints || (others ? !hiddenPoints.others : selectedCount() > 0)) {
+    hideSelection(others)
+    return
+  }
+  const { selections } = hiddenPoints
+  showHiddenPoints()
+  // H selects the points it hid again; Shift+H kept its selection all along.
+  if (!others && selections.length) {
+    const previous = viewport.lassoSelection()
+    showLassoCount(viewport.setSelection(mergePoints(selections)))
+    recordSelection(previous, 'Showed the hidden points')
+  }
+}
+
+/** The points of several sorted lists, sorted and without repeats. */
+function mergePoints(lists: readonly Uint32Array[]) {
+  if (lists.length === 1) return lists[0]
+  const all = new Uint32Array(lists.reduce((sum, list) => sum + list.length, 0))
+  let offset = 0
+  for (const list of lists) {
+    all.set(list, offset)
+    offset += list.length
+  }
+  all.sort()
+  let count = 0
+  for (let index = 0; index < all.length; index++) if (!count || all[index] !== all[count - 1]) all[count++] = all[index]
+  return all.slice(0, count)
+}
+
 function hideSelection(others: boolean) {
   if (!cloud || opening || !selectedCount()) return
   const selected = viewport.lassoSelection()
@@ -674,7 +804,8 @@ function hideSelection(others: boolean) {
   }
   let count = 0
   for (const value of mask) count += value
-  hiddenPoints = { mask, count }
+  const selections = [...hiddenPoints?.selections ?? [], ...others ? [] : [selected]]
+  hiddenPoints = { mask, count, others, selections }
   if (!others) clearLasso()
   updateVisibility()
 }
@@ -756,18 +887,18 @@ function renderNeighbours() {
 }
 
 /** Moves the selected points to an instance, as with Move to… and a click on it. */
-function moveSelectionTo(group: number) {
+function moveSelectionTo(group: number, quick = false) {
   const edits = activeEdits
   const field = activeField
-  if (!edits || field === undefined || mode !== 'instances' || opening || editPending || !selectedCount()) return
+  if (!edits || field === undefined || mode !== 'instances' || opening || pending() || !selectedCount()) return
   const selection = viewport.lassoSelection()
-  const transaction = new Transaction()
-  const changed = transaction.assign(field, edits, selection, group)
+  const edit = new Edit()
+  const changed = edit.assign(field, edits, selection, group)
   if (!changed) {
     notify('These points already belong to instance ' + edits.instances.get(group)!.label + '.')
     return
   }
-  commit(transaction, selection, counts.format(changed) + ' points → ' + groupName(edits, group))
+  recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), 'move', quick)
 }
 
 /** I, in Instances mode: the selected instance with its neighbours, then alone, then everything. */
@@ -788,12 +919,28 @@ function cycleFocus() {
 
 /** F: frames the selection, else the instance in focus or the selected class or instance. */
 function frameView() {
-  const box = viewport.selectionBox()
+  const box = viewport.selectionBox() ?? scopeBox()
   if (box) return viewport.frameBox(box.min, box.max)
   const focused = focusTarget && instanceBoxes ? boxOf(instanceBoxes, focusTarget) : undefined
   if (focused) return viewport.frameBox(focused.min, focused.max)
   if (activeGroup) return viewport.focusTree(activeGroup)
   viewport.reset()
+}
+
+/** The box around the scope, if part of the cloud is isolated. */
+function scopeBox() {
+  const xyz = viewport.positions
+  if (!scope || !xyz || !scope.points.length) return
+  const min = [Infinity, Infinity, Infinity]
+  const max = [-Infinity, -Infinity, -Infinity]
+  for (const point of scope.points) {
+    for (let axis = 0; axis < 3; axis++) {
+      const value = xyz[point * 3 + axis]
+      if (value < min[axis]) min[axis] = value
+      if (value > max[axis]) max[axis] = value
+    }
+  }
+  return { min, max }
 }
 
 /** Handles the eye and Only buttons of a class row. Ctrl+click on an eye works like Only. */
@@ -970,9 +1117,9 @@ function renderClasses(edits: InstanceEdits) {
 }
 
 /** Assigns the class to the lassoed points, or selects the class in the view without a lasso. */
-function chooseClass(group: number) {
+function chooseClass(group: number, quick = false) {
   if (!activeEdits || opening || !classCatalog.some(entry => entry.group === group)) return
-  if (selectedCount() > 0) assignClass(group)
+  if (selectedCount() > 0) assignClass(group, quick)
   else showInstance(activeEdits, group)
 }
 
@@ -1032,7 +1179,7 @@ function applyClassLists() {
 }
 
 function reviewControls() {
-  const busy = opening || editPending || reviewLoading || !!moveSelection
+  const busy = opening || pending() || reviewLoading || !!moveSelection
   const index = reviewRows.findIndex(row => row.group === activeGroup)
   startReviewButton.disabled = busy || !activeEdits
   previousTreeButton.disabled = busy || !reviewProgress || index <= 0
@@ -1144,7 +1291,7 @@ function renderReview() {
 }
 
 function focusReviewTree(group: number) {
-  if (!activeEdits || opening || editPending || moveSelection) return
+  if (!activeEdits || opening || pending() || moveSelection) return
   pickRequest++
   setTool('view')
   clearLasso()
@@ -1177,40 +1324,218 @@ function markReviewed() {
 }
 
 /**
- * Commits the changes of a transaction: sends them to the server, adds them to the
- * history, updates the view, flashes the changed points, and offers Undo.
+ * Adds an edit as a step of the open transaction, which it opens if needed: sends
+ * it to the server, updates the view, flashes the changed points, and offers Undo.
+ * A quick edit commits the transaction at once.
  */
-function commit(transaction: Transaction, points: Uint32Array, message: string) {
-  const id = editQueue.push(transaction.request(message))
-  const { changes } = transaction
-  history.add({ id, message, time: Date.now(), fields: transaction.fields, points: transaction.count, changes })
+function recordEdit(edit: Edit, points: Uint32Array, message: string, tool: EditTool, quick: boolean) {
+  editing.edit(edit, message, tool, currentView(), { selection: NO_POINTS, scope: scope?.points })
   pickRequest++
   clearLasso()
-  afterChanges(changes)
+  afterChanges(edit.changes)
   viewport.flash(points)
-  confirmEdit(message)
+  if (quick) void commitTransaction()
+  else confirmEdit(message)
 }
 
-function assignClass(group: number) {
+/**
+ * Adds a change of the selection as a step, so back brings the earlier selection
+ * back. Selecting opens a transaction; clearing the selection only adds to an open one.
+ */
+function recordSelection(previous: Uint32Array, action: string) {
+  if (!cloud || opening) return
+  const current = viewport.lassoSelection()
+  if (sameSelection(previous, current)) return
+  const before = scope?.points
+  if (extending && before) {
+    // While extending, what the lasso or the brush picks up joins the scope.
+    const extended = mergePoints([before, current])
+    if (extended.length !== before.length) {
+      setScope(extended)
+      editing.select({ selection: current, scope: extended }, { selection: previous, scope: before },
+        'Extended the scope · ' + counts.format(extended.length - before.length) + ' points')
+      renderUi()
+      return
+    }
+  }
+  if (!current.length && !editing.transaction) return
+  editing.select({ selection: current, scope: before }, { selection: previous, scope: before },
+    current.length ? action + ' · ' + counts.format(current.length) + ' selected' : action)
+  renderUi()
+}
+
+/** The selection and the scope, as a step records them. */
+function currentView(): View {
+  return { selection: viewport.lassoSelection(), scope: scope?.points }
+}
+
+/** Sets the scope; undefined puts the whole cloud back in it. */
+function setScope(points: Uint32Array | undefined) {
+  if (points === scope?.points) return
+  // Polygons drawn inside the old scope must not reach further in the new one.
+  viewport.freezeSelection()
+  if (points && cloud) {
+    const mask = new Uint8Array(cloud.pointCount)
+    for (const point of points) mask[point] = 1
+    scope = { points, mask }
+  } else {
+    scope = undefined
+    if (extending) {
+      extending = false
+      showLassoCount(viewport.setContextSelectable(false))
+    }
+  }
+  updateVisibility()
+}
+
+/**
+ * Shift+H: with a selection, works on it alone (or narrows the scope to it); the rest
+ * fades into context. Without one, isolates the instance or class clicked in the view.
+ * With nothing selected, or the scope selected, ends the isolation.
+ */
+function toggleIsolation() {
+  if (!cloud || opening || pending() || drafting()) return
+  const selected = viewport.lassoSelection()
+  const before = scope?.points
+  const target = selected.length ? selected : !before ? activeGroupPoints() : undefined
+  if (target?.length && !(before && sameSelection(target, before))) {
+    setScope(target)
+    const what = selected.length ? '' : ' ' + (mode === 'semantic' ? className(activeEdits!.instances.get(activeGroup)!.label) : 'instance ' + activeEdits!.instances.get(activeGroup)!.label)
+    editing.select({ selection: selected, scope: target }, { selection: selected, scope: before },
+      (before ? 'Narrowed the scope' : 'Isolated' + what) + ' · ' + counts.format(target.length) + ' points')
+    renderUi()
+  } else if (before) {
+    endIsolation()
+  }
+}
+
+/** The points of the instance or class clicked in the view, sorted. */
+function activeGroupPoints() {
+  const edits = activeEdits
+  if (!edits || !activeGroup || !edits.instances.has(activeGroup)) return undefined
+  const points = new Uint32Array(edits.count(activeGroup))
+  let count = 0
+  for (let point = 0; point < edits.groups.length; point++) if (edits.groups[point] === activeGroup) points[count++] = point
+  return points.subarray(0, count)
+}
+
+/** Shows the whole cloud again, as a step. */
+function endIsolation() {
+  const before = scope?.points
+  if (!before || pending()) return
+  const previous = viewport.lassoSelection()
+  setScope(undefined)
+  editing.select({ selection: viewport.lassoSelection() }, { selection: previous, scope: before }, 'Ended the isolation')
+  renderUi()
+}
+
+/** E: while isolated, lets the lasso and the brush pick up context points to add them to the scope. */
+function toggleExtend() {
+  if (!scope && !extending) return
+  extending = !extending
+  showLassoCount(viewport.setContextSelectable(extending))
+  if (extending && !lassoTool() && !brushTool()) setTool('lasso')
+  renderUi()
+}
+
+/** The chip at the top of the view while part of the cloud is isolated. */
+function renderScope() {
+  const chip = element('scope-chip')
+  chip.hidden = !scope || !cloud || opening
+  if (!scope || chip.hidden) return
+  element('scope-text').textContent = counts.format(scope.points.length) + ' points isolated'
+    + (extending ? ' · lasso or brush faded points to add them' : '')
+  element('extend-scope').setAttribute('aria-pressed', String(extending))
+}
+
+function sameSelection(a: Uint32Array, b: Uint32Array) {
+  if (a.length !== b.length) return false
+  for (let index = 0; index < a.length; index++) if (a[index] !== b[index]) return false
+  return true
+}
+
+/** Clears the selection on request, as a step of the open transaction. */
+function clearSelectionStep() {
+  const previous = viewport.lassoSelection()
+  clearLasso()
+  recordSelection(previous, 'Cleared the selection')
+}
+
+/** Commits the open transaction with the message typed in its bar, or one made from its steps. */
+async function commitTransaction() {
+  const dataset = cloud
+  if (!dataset || opening || !editing.transaction || pending()) return false
+  try {
+    const result = await editing.commit(commitMessage.value)
+    if (!result || cloud !== dataset) return false
+    commitMessage.value = ''
+    pickRequest++
+    setScope(undefined)
+    clearLasso()
+    toasts.clear('edit')
+    if (result.commit) confirmEdit('Committed: ' + result.commit.message)
+    renderUi()
+    return true
+  } catch (error) {
+    editingFailed(dataset, error, 'commit the edit')
+    return false
+  }
+}
+
+/** Takes back every step of the open transaction, after asking if it changed labels. */
+async function discardTransaction() {
+  const dataset = cloud
+  const open = editing.transaction
+  if (!dataset || opening || !open || pending()) return
+  if (editing.changesLabels && !confirm('Discard the open edit? Its changes to the labels are taken back.')) return
+  try {
+    const moved = await editing.discard()
+    if (!moved || cloud !== dataset) return
+    commitMessage.value = ''
+    toasts.clear('edit')
+    showMove(moved)
+  } catch (error) {
+    editingFailed(dataset, error, 'discard the edit')
+  }
+}
+
+/** Reloads the plot when the viewer and the server disagree; otherwise warns. */
+function editingFailed(dataset: Cloud, error: unknown, action: string) {
+  if (cloud !== dataset) return
+  if (error instanceof OutOfSync) void openPlot(dataset.id, error.message + ' The plot was reloaded from the server.')
+  else warn(error instanceof Error ? error.message : 'Could not ' + action + '.')
+}
+
+/**
+ * Before a download: the open transaction's changes are in the file either way, so
+ * offer to commit them first. Returns false to stop.
+ */
+async function settleTransaction(what: string) {
+  if (!editing.transaction || !editing.changesLabels) return true
+  if (!confirm('The open edit is not committed yet. Commit it before ' + what + '?')) return false
+  return commitTransaction()
+}
+
+function assignClass(group: number, quick = false) {
   const edits = activeEdits
   const field = activeField
-  if (mode !== 'semantic' || !edits || field === undefined || opening || editPending || !selectedCount()) return
+  if (mode !== 'semantic' || !edits || field === undefined || opening || pending() || !selectedCount()) return
   const selection = viewport.lassoSelection()
-  const transaction = new Transaction()
-  const changed = transaction.assign(field, edits, selection, group)
+  const edit = new Edit()
+  const changed = edit.assign(field, edits, selection, group)
   const name = className(edits.instances.get(group)!.label)
   if (!changed) {
     notify('The selected points are already ' + name + '.')
     return
   }
-  commit(transaction, selection, counts.format(changed) + ' points → ' + name)
+  recordEdit(edit, selection, counts.format(changed) + ' points → ' + name, 'class', quick)
 }
 
-async function applyTreeEdit(operation: 'split' | 'unassign') {
+async function applyTreeEdit(operation: 'split' | 'unassign', quick = false) {
   const dataset = cloud
   const field = activeField
   const edits = activeEdits
-  if (!dataset || field === undefined || !edits || editPending || mode !== 'instances') return
+  if (!dataset || field === undefined || !edits || pending() || mode !== 'instances') return
   if (!activeFieldInfo()?.treeEdits) {
     warn('New instances and Unassign need an integer LAS Extra Bytes field.')
     return
@@ -1228,21 +1553,21 @@ async function applyTreeEdit(operation: 'split' | 'unassign') {
     const labels: FreeLabels = await response.json()
     if (cloud !== dataset || activeEdits !== edits || opening) return
     editPending = false
-    const transaction = new Transaction()
+    const edit = new Edit()
     if (operation === 'split') {
       if (labels.next === null) throw Error('This field has no free instance IDs.')
-      const split = transaction.split(field, edits, selection, labels.next)
+      const split = edit.split(field, edits, selection, labels.next)
       if (!split.count) return
       activeGroup = split.group
-      commit(transaction, selection, counts.format(split.count) + ' points → new instance ' + labels.next)
+      recordEdit(edit, selection, counts.format(split.count) + ' points → new instance ' + labels.next, 'split', quick)
     } else {
       if (labels.unassigned === null) throw Error('This field has no free value for unassigned points.')
-      const changed = transaction.assign(field, edits, selection, 0)
+      const changed = edit.assign(field, edits, selection, 0)
       if (!changed) {
         notify('The selection is already unassigned.')
         return
       }
-      commit(transaction, selection, counts.format(changed) + ' points unassigned')
+      recordEdit(edit, selection, counts.format(changed) + ' points unassigned', 'unassign', quick)
     }
   } catch (error) {
     if (cloud === dataset && activeEdits === edits) warn(error instanceof Error ? error.message : 'Could not edit instance assignments.')
@@ -1305,8 +1630,10 @@ function editRejected(message: string) {
 
 async function downloadCloud(kind: 'project' | 'laz') {
   const dataset = cloud
-  if (!dataset || downloading) return
+  if (!dataset || downloading || pending()) return
   const project = kind === 'project'
+  if (!await settleTransaction(project ? 'saving the project' : 'exporting')) return
+  if (cloud !== dataset || downloading) return
   downloading = kind
   renderUi()
   try {
@@ -1343,33 +1670,39 @@ async function discardEdits() {
 }
 
 /** Waits for a click on the destination instance of the lassoed points. */
-function startMove() {
+function startMove(quick = false) {
   const selected = viewport.lassoSelection()
   if (!activeEdits || !selected.length || mode !== 'instances') return
   setTool('view')
   pickRequest++
   moveSelection = selected
+  quickMove = quick
   renderUi()
 }
 
 /** Waits for a click on the instance that takes over every point of the selected instance. */
-function startMerge() {
+function startMerge(quick = false) {
   const edits = activeEdits
   if (!edits || !activeGroup || mode !== 'instances') return
   const points = new Uint32Array(edits.count(activeGroup))
   let count = 0
+  // Only the part of the instance in scope moves; context can't be edited.
+  const inScope = scope?.mask
   for (let point = 0; point < edits.groups.length; point++) {
-    if (edits.groups[point] === activeGroup) points[count++] = point
+    if (edits.groups[point] === activeGroup && (!inScope || inScope[point])) points[count++] = point
   }
+  if (!count) return
   setTool('view')
   pickRequest++
   moveSelection = points.subarray(0, count)
+  quickMove = quick
   renderUi()
 }
 
 function cancelMove() {
   if (!moveSelection) return
   moveSelection = undefined
+  quickMove = false
   pickRequest++
   renderUi()
 }
@@ -1407,57 +1740,42 @@ function afterChanges(changes: readonly FieldChange[]) {
   sessionChanged()
 }
 
-/** The commit that undo or redo would take back or apply again. */
-function historyTarget(direction: 'undo' | 'redo') {
-  return direction === 'undo' ? history.undoTarget : history.redoTarget
+/**
+ * Ctrl+Z and Ctrl+Y. Inside a transaction they move back and forward over its steps
+ * and stop at its first step; otherwise they undo or redo whole commits. Changes
+ * made before the plot was opened come from the server first.
+ */
+async function changeHistory(direction: 'undo' | 'redo', quiet = false) {
+  const dataset = cloud
+  if (!dataset || opening || pending()) return
+  const inside = !!editing.transaction
+  try {
+    const moved = inside
+      ? await (direction === 'undo' ? editing.back() : editing.forward())
+      : await editing.undo(direction)
+    if (!moved || cloud !== dataset) return
+    toasts.clear('edit')
+    showMove(moved)
+    if (!inside && !quiet) notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + moved.message)
+  } catch (error) {
+    editingFailed(dataset, error, direction + ' the edit')
+  }
 }
 
-/**
- * Undoes or redoes the latest commit as a whole, whichever fields it changed. A
- * commit made before the plot was opened gets its changes from the server first.
- */
-async function changeHistory(direction: 'undo' | 'redo') {
-  const dataset = cloud
-  const target = historyTarget(direction)
-  if (!dataset || !target || opening || editPending) return
-  let changes = target.changes
-  const unloaded = () => changes!.some(change => !fieldLabels.has(change.field))
-  if (!changes || unloaded()) {
-    editPending = true
-    renderUi()
-    try {
-      changes = target.changes ??= decodeCommit(await buffer(cloudUrl(dataset) + '/commits/' + target.id))
-      for (const field of new Set(changes.map(change => change.field))) {
-        if (fieldLabels.has(field) || cloud !== dataset) continue
-        // The server's labels must include every earlier edit before the viewer takes them over.
-        if (!await editQueue.flush()) throw Error('Earlier edits are not stored on the server yet. Try again in a moment.')
-        await loadField(dataset, field)
-      }
-    } catch (error) {
-      if (cloud === dataset) warn(error instanceof Error ? error.message : 'Could not ' + direction + ' the edit.')
-      return
-    } finally {
-      editPending = false
-      renderUi()
-    }
-    if (cloud !== dataset || opening || target !== historyTarget(direction) || unloaded()) return
-  }
-  for (const change of changes) {
-    const labels = fieldLabels.get(change.field)!
-    if ([...change.affected].some(group => group !== 0 && !labels.instances.has(group))) {
-      void openPlot(dataset.id, 'The viewer did not know a label of this edit. The plot was reloaded from the server.')
-      return
-    }
-  }
-  const ordered = direction === 'undo' ? [...changes].reverse() : changes
-  for (const change of ordered) fieldLabels.get(change.field)!.apply(change, direction === 'undo' ? 'before' : 'after')
-  history.step(direction)
-  editQueue.push({ kind: direction, commit: target.id })
-  toasts.clear('edit')
+/** Shows the labels and the selection after a move through the history. */
+function showMove(moved: Moved) {
   pickRequest++
-  clearLasso()
-  afterChanges(changes)
-  notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + target.message)
+  cancelMove()
+  lasso.cancelDraft()
+  // Labels first: updating them can drop an instance that lost its points, which clears the selection.
+  if (moved.changes.length) afterChanges(moved.changes)
+  if (moved.view) {
+    setScope(moved.view.scope)
+    showLassoCount(viewport.setSelection(moved.view.selection))
+  } else {
+    showLassoCount(viewport.clearLasso())
+  }
+  renderUi()
 }
 
 function showInstance(edits: InstanceEdits, group: number) {
@@ -1650,10 +1968,14 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     activeField = undefined
     activeEdits = undefined
     fieldLabels.clear()
-    history.reset(dataset.history)
+    editing.reset(dataset.history)
+    commitMessage.value = ''
     reviewByField.clear()
     classLists.clear()
     hiddenPoints = undefined
+    scope = undefined
+    extending = false
+    viewport.setContextSelectable(false)
     const session = dataset.session ?? undefined
     for (const field of dataset.fields) {
       const embedded = session?.review?.fields[field.id]
@@ -1859,7 +2181,7 @@ async function selectPoint(x: number, y: number) {
   const dataset = cloud
   const field = activeField
   const edits = activeEdits
-  if (!dataset || !edits || field === undefined || opening || editPending) return
+  if (!dataset || !edits || field === undefined || opening || pending()) return
   const serial = ++pickRequest
   const start = performance.now()
   try {
@@ -1874,18 +2196,20 @@ async function selectPoint(x: number, y: number) {
     if (!edits.instances.has(group)) throw Error('This point has a label the viewer does not know. Reload the plot.')
     if (moveSelection) {
       const selection = moveSelection
-      const transaction = new Transaction()
-      const changed = transaction.assign(field, edits, selection, group)
+      const quick = quickMove
+      const edit = new Edit()
+      const changed = edit.assign(field, edits, selection, group)
       if (!changed) {
         notify('These points already belong to instance ' + edits.instances.get(group)!.label + '. Click another instance.')
         return
       }
       moveSelection = undefined
+      quickMove = false
       activeGroup = group
-      commit(transaction, selection, counts.format(changed) + ' points → ' + groupName(edits, group))
+      recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), 'move', quick)
       return
     }
-    if (activeGroup !== group) clearLasso()
+    if (activeGroup !== group) clearSelectionStep()
     showInstance(edits, group)
     requestAnimationFrame(() => performance.measure('cloud-click-to-highlight', { start, end: performance.now() }))
   } catch (error) {
@@ -1901,20 +2225,128 @@ function classForKey(key: string) {
 }
 
 /**
- * Escape steps back one level: menu, polygon, pending move, lasso tool, selection, selected instance.
- * Brush strokes add up, so in the Brush tool Escape clears the selection before it leaves the tool.
+ * Escape steps back one level: menu, polygon, pending move, lasso tool, selection, selected instance,
+ * and last an open transaction that changed no labels. Brush strokes add up, so in the Brush tool
+ * Escape clears the selection before it leaves the tool.
  */
 function stepBack() {
   if (!menu.hidden) closeMenu()
   else if (openShadingPanel()) setShadingPanel(undefined)
   else if (drafting()) lasso.cancelDraft()
   else if (moveSelection) cancelMove()
-  else if (brushTool() && selectedCount() > 0) clearLasso()
+  else if (extending) toggleExtend()
+  else if (brushTool() && selectedCount() > 0) clearSelectionStep()
   else if (lassoTool() || brushTool()) setTool('view')
-  else if (selectedCount() > 0) clearLasso()
+  else if (selectedCount() > 0) clearSelectionStep()
   else if (focusMode !== 'normal') setFocus('normal')
   else if (hiddenPoints) showHiddenPoints()
+  else if (scope) endIsolation()
   else if (activeGroup) clearSelection()
+  else if (idleTransaction()) void commitTransaction()
+}
+
+/** An open transaction whose applied steps changed no labels, which Escape closes. */
+function idleTransaction() {
+  return !!editing.transaction && !editing.changesLabels && !pending()
+}
+
+/** The bar at the top of the view while a transaction is open. */
+function renderTransaction() {
+  const open = editing.transaction
+  transactionBar.hidden = !open || !cloud || opening
+  if (!open || transactionBar.hidden) return
+  const steps = open.steps.length
+  const net = editing.changesLabels ? editing.netPoints() : 0
+  const parts = [open.cursor === steps ? steps + (steps === 1 ? ' step' : ' steps') : open.cursor + ' of ' + steps + ' steps']
+  if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : 'no label changes')
+  element('transaction-summary').textContent = parts.join(' · ')
+  commitMessage.placeholder = editing.changesLabels ? editing.autoMessage() : 'Commit message'
+  const busy = pending()
+  element<HTMLButtonElement>('commit').disabled = busy
+  element<HTMLButtonElement>('discard-transaction').disabled = busy
+}
+
+function readHistoryOpen() {
+  try {
+    return localStorage.getItem(HISTORY_OPEN) === 'true'
+  } catch {
+    return false
+  }
+}
+
+/** Opens or closes the history drawer, and remembers it in this browser. */
+function toggleHistory(show = historyDrawer.hidden) {
+  historyDrawer.hidden = !show
+  historyButton.setAttribute('aria-pressed', String(show))
+  historyShown = ''
+  try {
+    localStorage.setItem(HISTORY_OPEN, String(show))
+  } catch {
+    // Storage can be blocked; the drawer then starts closed next time.
+  }
+  renderHistory()
+}
+
+const times = new Intl.DateTimeFormat(undefined, { dateStyle: 'short', timeStyle: 'short' })
+
+/**
+ * Lists the open transaction's steps and the commits, newest first. A click on a row
+ * moves there; rows that redo would apply again are dimmed.
+ */
+function renderHistory() {
+  if (historyDrawer.hidden) return
+  const open = editing.transaction
+  const busy = pending() || opening || !cloud
+  const key = [cloud?.id, editing.revision, busy].join(':')
+  if (key === historyShown) return
+  historyShown = key
+  const rows: HTMLElement[] = []
+  const heading = (text: string) => Object.assign(document.createElement('li'), { className: 'history-heading', textContent: text })
+  const row = (list: 'step' | 'commit', position: number, current: number, message: string, detail: string, disabled: boolean) => {
+    const item = document.createElement('li')
+    const button = document.createElement('button')
+    button.type = 'button'
+    button.dataset.list = list
+    button.dataset.position = String(position)
+    button.dataset.state = position > current ? 'undone' : position === current ? 'current' : 'applied'
+    button.disabled = disabled
+    if (position === current) button.setAttribute('aria-current', 'true')
+    const text = Object.assign(document.createElement('span'), { className: 'history-message', textContent: message })
+    button.append(text)
+    if (detail) button.append(Object.assign(document.createElement('span'), { className: 'muted', textContent: detail }))
+    button.title = position === current ? 'You are here' : 'Go to this point'
+    item.append(button)
+    return item
+  }
+  if (open) {
+    rows.push(heading('Open edit'))
+    for (let index = open.steps.length - 1; index >= 0; index--) {
+      const step = open.steps[index]
+      const detail = step.kind === 'edit' ? counts.format(step.points) + ' points' : ''
+      rows.push(row('step', index + 1, open.cursor, step.message, detail, busy))
+    }
+    rows.push(row('step', 0, open.cursor, 'Start of the edit', '', busy))
+  }
+  rows.push(heading(open ? 'Commits · commit or discard the edit to move here' : 'Commits'))
+  const { commits, head } = editing.history
+  for (let index = commits.length - 1; index >= 0; index--) {
+    const commit = commits[index]
+    const detail = [counts.format(commit.points) + ' points', commit.time ? times.format(commit.time) : ''].filter(Boolean).join(' · ')
+    rows.push(row('commit', index + 1, head, commit.message, detail, busy || !!open))
+  }
+  rows.push(row('commit', 0, head, 'Original file', '', busy || !!open))
+  historyList.replaceChildren(...rows)
+}
+
+/** Moves back or forward, one step or commit at a time, until the history is at `position`. */
+async function jumpHistory(list: 'step' | 'commit', position: number) {
+  const at = () => list === 'step' ? editing.transaction?.cursor : editing.transaction ? undefined : editing.history.head
+  for (;;) {
+    const current = at()
+    if (current === undefined || current === position) return
+    await changeHistory(position < current ? 'undo' : 'redo', true)
+    if (at() === current) return
+  }
 }
 
 /** Ctrl+K: every command that can run now, plus classes, instances, colorings, fields, and plots. */
@@ -1991,14 +2423,14 @@ function showPalette() {
 }
 
 function registerCommands() {
-  const editing = () => !!activeEdits && !opening && !editPending
-  const instances = () => editing() && mode === 'instances'
+  const canEdit = () => !!activeEdits && !opening && !pending()
+  const instances = () => canEdit() && mode === 'instances'
   commands.register(
     {
       id: 'back',
       keys: ['Escape'],
       enabled: () => !menu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || selectedCount() > 0
-        || focusMode !== 'normal' || !!hiddenPoints || !!activeGroup,
+        || focusMode !== 'normal' || !!hiddenPoints || !!scope || extending || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
     { id: 'palette', keys: ['Mod+k'], whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
@@ -2007,15 +2439,27 @@ function registerCommands() {
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
-    { id: 'undo', keys: ['Mod+z'], label: 'Undo', enabled: () => !undoButton.disabled, run: () => changeHistory('undo') },
-    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo', enabled: () => !redoButton.disabled, run: () => changeHistory('redo') },
+    { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled, run: () => void changeHistory('undo') },
+    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo / forward', enabled: () => !redoButton.disabled, run: () => void changeHistory('redo') },
+    {
+      id: 'commit',
+      keys: ['Mod+Enter'],
+      label: 'Commit the edit',
+      whileTyping: true,
+      enabled: () => !!editing.transaction && !!cloud && !opening && !pending(),
+      run: () => void commitTransaction(),
+    },
+    { id: 'discard-transaction', keys: [], label: 'Discard the open edit…', enabled: () => !!editing.transaction && !pending(), run: () => void discardTransaction() },
+    { id: 'history', keys: [], label: 'History: show / hide', enabled: () => !!cloud, run: () => toggleHistory() },
     { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
     { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
-    { id: 'hide', keys: ['h'], label: 'Hide the selected points', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(false) },
-    { id: 'hide-others', keys: ['Shift+h'], label: 'Hide everything except the selection', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
+    { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
+    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || !!activeGroup) && !drafting() && !pending(), run: toggleIsolation },
+    { id: 'extend', keys: ['e'], label: 'Extend the isolated scope on / off', enabled: () => (!!scope || extending) && !drafting(), run: toggleExtend },
+    { id: 'hide-others', keys: [], label: 'Hide everything except the selection', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
     { id: 'frame', keys: ['f'], label: 'Frame the selection or instance', enabled: () => !!cloud && !opening && !drafting(), run: frameView },
     { id: 'colors', keys: ['c'], label: 'Switch colors: labels ↔ other', enabled: () => !!cloud && !opening, run: toggleColors },
     {
@@ -2025,7 +2469,15 @@ function registerCommands() {
       enabled: () => instances() && !drafting() && (!!moveSelection || selectedCount() > 0 || !!activeGroup),
       run: () => moveSelection ? cancelMove() : selectedCount() > 0 ? startMove() : startMerge(),
     },
+    {
+      id: 'move-commit',
+      keys: ['Shift+m'],
+      label: 'Move to… / merge into…, and commit',
+      enabled: () => instances() && !drafting() && !moveSelection && (selectedCount() > 0 || !!activeGroup),
+      run: () => selectedCount() > 0 ? startMove(true) : startMerge(true),
+    },
     { id: 'split', keys: ['n'], label: 'New instance from the selection', enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(), run: () => void applyTreeEdit('split') },
+    { id: 'split-commit', keys: ['Shift+n'], label: 'New instance from the selection, and commit', enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(), run: () => void applyTreeEdit('split', true) },
     {
       id: 'unassign',
       keys: ['Delete', 'Backspace'],
@@ -2033,12 +2485,19 @@ function registerCommands() {
       enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(),
       run: () => void applyTreeEdit('unassign'),
     },
-    ...Array.from({ length: NEIGHBOUR_KEYS }, (_, index) => ({
-      id: 'neighbour-' + (index + 1),
-      keys: [String(index + 1)],
+    {
+      id: 'unassign-commit',
+      keys: ['Shift+Delete', 'Shift+Backspace'],
+      label: 'Unassign the selected points, and commit',
+      enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(),
+      run: () => void applyTreeEdit('unassign', true),
+    },
+    ...Array.from({ length: NEIGHBOUR_KEYS }, (_, index) => [false, true].map(quick => ({
+      id: 'neighbour-' + (index + 1) + (quick ? '-commit' : ''),
+      keys: [(quick ? 'Shift+' : '') + (index + 1)],
       enabled: () => instances() && selectedCount() > 0 && !drafting() && !moveSelection && !!neighbours[index],
-      run: () => moveSelectionTo(neighbours[index].group),
-    })),
+      run: () => moveSelectionTo(neighbours[index].group, quick),
+    }))).flat(),
     { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
     { id: 'far-limit-off', keys: [], label: 'Depth limit: off', enabled: () => farLimit !== undefined, run: () => setFarLimit(undefined) },
     { id: 'edl', keys: [], label: 'Eye-dome lighting (EDL) on / off', enabled: () => !!cloud, run: toggleEdl },
@@ -2052,21 +2511,16 @@ function registerCommands() {
     { id: 'show-classes', keys: [], label: 'Show all classes', enabled: () => !!hiddenSet()?.size, run: () => setAllClasses(true) },
     { id: 'hide-classes', keys: [], label: 'Hide all classes', enabled: () => !!classSource(), run: () => setAllClasses(false) },
     { id: 'show-hidden', keys: [], label: 'Show hidden points', enabled: () => !!hiddenPoints, run: showHiddenPoints },
-    { id: 'clear-selection', keys: [], label: 'Clear the selection', enabled: () => selectedCount() > 0, run: clearLasso },
+    { id: 'clear-selection', keys: [], label: 'Clear the selection', enabled: () => selectedCount() > 0, run: clearSelectionStep },
     { id: 'open-file', keys: [], label: 'Open file…', enabled: () => !open.disabled, run: () => input.click() },
     { id: 'save-project', keys: [], label: 'Save project', enabled: () => !saveProjectButton.disabled, run: () => void downloadCloud('project') },
     { id: 'export-laz', keys: [], label: 'Export LAZ', enabled: () => !exportButton.disabled, run: () => void downloadCloud('laz') },
     { id: 'discard-edits', keys: [], label: 'Discard all edits…', enabled: () => !discardButton.disabled, run: () => void discardEdits() },
-    ...['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].map(key => ({
-      id: 'class-' + key,
-      keys: [key],
-      enabled: () => editing() && classForKey(key) !== undefined,
-      run: () => chooseClass(classForKey(key)!),
-    })),
+    ...['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].flatMap(key => [false, true].map(quick => ({
+      id: 'class-' + key + (quick ? '-commit' : ''),
+      keys: [(quick ? 'Shift+' : '') + key],
+      enabled: () => canEdit() && classForKey(key) !== undefined && (!quick || selectedCount() > 0),
+      run: () => chooseClass(classForKey(key)!, quick),
+    }))),
   )
-  const withShortcut = (button: HTMLButtonElement, id: string, label: string) => {
-    button.title = label + ' (' + commands.keys(id).map(key => formatChord(key)).join(' or ') + ')'
-  }
-  withShortcut(undoButton, 'undo', 'Undo')
-  withShortcut(redoButton, 'redo', 'Redo')
 }

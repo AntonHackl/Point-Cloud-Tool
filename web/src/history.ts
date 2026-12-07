@@ -3,9 +3,9 @@ import type { CommitInfo } from './api-types/CommitInfo'
 import type { HistoryInfo } from './api-types/HistoryInfo'
 import type { EditRequest } from './edit-sync'
 import type { InstanceEdits, LabelChange } from './instance-edits'
-import { packPointChange } from './point-history'
+import { forEachPoint, packPointChange } from './point-history'
 
-/** What a commit did to one field. */
+/** What a commit or a step did to one field. */
 export type FieldChange = LabelChange & { field: number }
 
 /** A commit, with its changes once the viewer has them. */
@@ -17,38 +17,42 @@ export type Commit = CommitInfo & { changes?: FieldChange[] }
  * older ones get them from the server when they are undone or redone.
  */
 export class History {
-  private commits: Commit[] = []
-  private head = 0
+  private list: Commit[] = []
+  private applied = 0
 
   reset(info: HistoryInfo) {
-    this.commits = info.commits.map(commit => ({ ...commit }))
-    this.head = info.head
+    this.list = info.commits.map(commit => ({ ...commit }))
+    this.applied = info.head
   }
 
-  get undoTarget(): Commit | undefined { return this.commits[this.head - 1] }
-  get redoTarget(): Commit | undefined { return this.commits[this.head] }
+  /** The commits, oldest first. */
+  get commits(): readonly Commit[] { return this.list }
+  /** How many commits are applied. */
+  get head() { return this.applied }
+  get undoTarget(): Commit | undefined { return this.list[this.applied - 1] }
+  get redoTarget(): Commit | undefined { return this.list[this.applied] }
 
   /** Adds a commit after the applied ones. Commits that could be redone are dropped. */
   add(commit: Commit) {
-    this.commits.length = this.head
-    this.commits.push(commit)
-    this.head = this.commits.length
+    this.list.length = this.applied
+    this.list.push(commit)
+    this.applied = this.list.length
   }
 
   /** Records that the undo or redo target was undone or redone. */
   step(direction: 'undo' | 'redo') {
     const target = direction === 'undo' ? this.undoTarget : this.redoTarget
     if (!target) throw Error('There is nothing to ' + direction + '.')
-    this.head += direction === 'undo' ? -1 : 1
+    this.applied += direction === 'undo' ? -1 : 1
   }
 }
 
 /**
- * Changes made together, which become one commit. Tools change labels only through
- * a transaction, so they need no undo of their own: it records what each change
- * did, applies it right away, and builds the request for the server.
+ * The changes of one edit, such as a move or a split. Tools change labels only
+ * through an edit, so they need no undo of their own: it applies each change right
+ * away, records what it did, and builds the request for the server.
  */
-export class Transaction {
+export class Edit {
   readonly changes: FieldChange[] = []
   private readonly assignments: Assignment[] = []
   private readonly points: Uint32Array[] = []
@@ -67,7 +71,7 @@ export class Transaction {
     return { group, count: this.record(field, { label }, points, change) }
   }
 
-  /** Keeps a change for the commit. The server leaves out points that already have the label, as the viewer did. */
+  /** Keeps a change. The server leaves out points that already have the label, as the viewer did. */
   private record(field: number, to: Assignment['to'], points: Uint32Array, change: LabelChange | undefined) {
     if (!change) return 0
     this.changes.push({ ...change, field })
@@ -78,13 +82,10 @@ export class Transaction {
 
   get empty() { return this.changes.length === 0 }
 
-  /** How many point labels the transaction changes. */
+  /** How many point labels the edit changes. */
   get count() { return this.changes.reduce((sum, change) => sum + change.count, 0) }
 
-  /** The fields it changes, in order of the first change. */
-  get fields() { return [...new Set(this.changes.map(change => change.field))] }
-
-  /** The commit request for the server. */
+  /** The request that adds the edit to the open transaction on the server. */
   request(message: string): EditRequest {
     const points = new Uint32Array(this.points.reduce((sum, part) => sum + part.length, 0))
     let offset = 0
@@ -92,13 +93,61 @@ export class Transaction {
       points.set(part, offset)
       offset += part.length
     }
-    return { kind: 'commit', message, changes: this.assignments, points }
+    return { kind: 'step', message, changes: this.assignments, points }
   }
 }
 
+/** The fields of some changes, in order of their first change. */
+export function fieldsOf(changes: readonly FieldChange[]) {
+  return [...new Set(changes.map(change => change.field))]
+}
+
 /**
- * Reads the changes of a commit as `GET …/commits/{id}` sends them: a change count,
- * then per change its field, group after, point count, the points, and their groups before.
+ * The net change of edits applied in order, as the server computes it on commit:
+ * the points whose groups now differ from before the first edit, one change per
+ * field and group after. A point changed and then changed back drops out.
+ */
+export function squash(edits: readonly (readonly FieldChange[])[], labels: (field: number) => InstanceEdits | undefined) {
+  const first = new Map<number, Map<number, number>>()
+  for (const changes of edits) {
+    for (const change of changes) {
+      let before = first.get(change.field)
+      if (!before) first.set(change.field, before = new Map())
+      const points = before
+      forEachPoint(change, 'before', (point, group) => {
+        if (!points.has(point)) points.set(point, group)
+      })
+    }
+  }
+  const result: FieldChange[] = []
+  for (const [field, before] of first) {
+    const groups = labels(field)?.groups
+    if (!groups) throw Error('The labels of field ' + field + ' are not loaded.')
+    const byGroup = new Map<number, { points: number[]; before: number[] }>()
+    for (const point of [...before.keys()].sort((a, b) => a - b)) {
+      const after = groups[point]
+      const previous = before.get(point)!
+      if (after === previous) continue
+      let entry = byGroup.get(after)
+      if (!entry) byGroup.set(after, entry = { points: [], before: [] })
+      entry.points.push(point)
+      entry.before.push(previous)
+    }
+    for (const after of [...byGroup.keys()].sort((a, b) => a - b)) {
+      const entry = byGroup.get(after)!
+      const affected = new Set(entry.before)
+      affected.add(after)
+      const change = packPointChange(Uint32Array.from(entry.points), Uint32Array.from(entry.before), after)
+      result.push({ ...change, affected, field })
+    }
+  }
+  return result
+}
+
+/**
+ * Reads the changes of a commit or step as `GET …/commits/{id}` sends them: a change
+ * count, then per change its field, group after, point count, the points, and their
+ * groups before.
  */
 export function decodeCommit(bytes: ArrayBuffer): FieldChange[] {
   const words = new Uint32Array(bytes)

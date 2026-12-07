@@ -475,7 +475,7 @@ impl Plot {
         let mut state = self.state();
         if state.edits.check(&self.cloud, op, points)? {
             let op = &EditOperation {
-                time: (op.kind == EditKind::Commit).then(now),
+                time: matches!(op.kind, EditKind::Commit | EditKind::Step).then(now),
                 ..op.clone()
             };
             // Log first: an edit counts once it is on disk.
@@ -681,6 +681,7 @@ mod tests {
                     .collect(),
             ),
             commit: None,
+            step: None,
             time: None,
         }
     }
@@ -692,6 +693,7 @@ mod tests {
             message: None,
             changes: None,
             commit: Some(commit),
+            step: None,
             time: None,
         }
     }
@@ -848,6 +850,105 @@ mod tests {
         assert!(!workspaces.list()[0].edited);
         workspaces.delete(&id).unwrap();
         assert!(workspaces.list().is_empty() && workspaces.open(&id).is_err());
+    }
+
+    /// An operation that moves through the open transaction, or commits or discards it.
+    fn move_op(seq: u64, kind: EditKind, step: Option<u64>) -> EditOperation {
+        EditOperation {
+            seq,
+            kind,
+            message: Some(format!("edit {seq}")),
+            changes: None,
+            commit: None,
+            step,
+            time: None,
+        }
+    }
+
+    fn step(seq: u64, field: usize, changes: &[(&str, u32)]) -> EditOperation {
+        EditOperation {
+            kind: EditKind::Step,
+            ..commit(seq, field, changes)
+        }
+    }
+
+    /// The cursor and step IDs of the open transaction.
+    fn steps(plot: &Plot) -> Option<(usize, Vec<u64>)> {
+        let transaction = plot.details(false).history.transaction?;
+        Some((
+            transaction.cursor,
+            transaction.steps.iter().map(|step| step.id).collect(),
+        ))
+    }
+
+    #[test]
+    fn transactions_step_back_and_forth_and_commit_their_net_change() {
+        let (_directory, workspaces, id, field) = workspace(&[1, 1, 2, 2]);
+        let plot = workspaces.open(&id).unwrap();
+        let edit = |op: EditOperation, points: &[u32]| plot.edit(&op, points);
+        let invalid = |op: EditOperation| matches!(plot.edit(&op, &[]), Err(EditError::Invalid(_)));
+
+        assert!(invalid(move_op(1, EditKind::Back, Some(1))));
+        assert!(invalid(move_op(1, EditKind::Discard, None)));
+        edit(step(1, field, &[("5", 2)]), &[0, 1]).unwrap();
+        edit(step(2, field, &[("1", 1)]), &[1]).unwrap();
+        edit(step(3, field, &[("2", 1)]), &[0]).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["2", "1", "2", "2"]);
+        // Commit history stays out of reach while the transaction is open.
+        assert!(invalid(history(4, EditKind::Undo, 1)));
+        assert!(invalid(move_op(4, EditKind::Back, Some(2))));
+        assert!(invalid(move_op(4, EditKind::Forward, Some(3))));
+        edit(move_op(4, EditKind::Back, Some(3)), &[]).unwrap();
+        edit(move_op(5, EditKind::Back, Some(2)), &[]).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["5", "5", "2", "2"]);
+        edit(move_op(6, EditKind::Forward, Some(2)), &[]).unwrap();
+        edit(move_op(7, EditKind::Back, Some(2)), &[]).unwrap();
+        // A new step drops the steps that could be applied again.
+        edit(step(8, field, &[("-", 1)]), &[3]).unwrap();
+        assert_eq!(steps(&plot), Some((2, vec![1, 8])));
+        assert!(plot.commit_bytes(8).is_some());
+        drop(plot);
+
+        // The open transaction survives a restart.
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["5", "5", "2", "-"]);
+        assert_eq!(steps(&plot), Some((2, vec![1, 8])));
+        assert!(matches!(
+            plot.edit(&commit(9, field, &[("1", 1)]), &[0]),
+            Err(EditError::Invalid(_))
+        ));
+        plot.edit(&move_op(9, EditKind::Commit, None), &[]).unwrap();
+        assert_eq!(steps(&plot), None);
+        let info = plot.details(false).history;
+        assert_eq!(info.head, 1);
+        assert_eq!(info.commits[0].id, 9);
+        assert_eq!(info.commits[0].message, "edit 9");
+        assert_eq!(info.commits[0].points, 3);
+        plot.edit(&history(10, EditKind::Undo, 9), &[]).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["1", "1", "2", "2"]);
+        plot.edit(&history(11, EditKind::Redo, 9), &[]).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["5", "5", "2", "-"]);
+
+        // Steps that cancel out commit nothing.
+        plot.edit(&step(12, field, &[("2", 1)]), &[0]).unwrap();
+        plot.edit(&step(13, field, &[("5", 1)]), &[0]).unwrap();
+        plot.edit(&move_op(14, EditKind::Commit, None), &[])
+            .unwrap();
+        assert_eq!(commit_ids(&plot), (1, vec![9]));
+
+        // Discarding takes back every applied step.
+        plot.edit(&step(15, field, &[("1", 2)]), &[0, 3]).unwrap();
+        plot.edit(&step(16, field, &[("2", 1)]), &[1]).unwrap();
+        plot.edit(&move_op(17, EditKind::Back, Some(16)), &[])
+            .unwrap();
+        plot.edit(&move_op(18, EditKind::Discard, None), &[])
+            .unwrap();
+        assert_eq!(steps(&plot), None);
+        assert_eq!(groups_as_labels(&plot, field), ["5", "5", "2", "-"]);
+        drop(plot);
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), ["5", "5", "2", "-"]);
+        assert_eq!(commit_ids(&plot), (1, vec![9]));
     }
 
     #[test]

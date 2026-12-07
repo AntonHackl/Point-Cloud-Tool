@@ -8,7 +8,7 @@
 //! and redoing doesn't depend on the tool that made it.
 
 use std::{
-    collections::HashMap,
+    collections::{BTreeMap, HashMap},
     io::{self, Write},
 };
 
@@ -28,11 +28,11 @@ pub struct EditOperation {
     #[ts(type = "number")]
     pub seq: u64,
     pub kind: EditKind,
-    /// For a commit: what it does, as the history shows it.
+    /// For a commit or a step: what it does, as the history shows it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub message: Option<String>,
-    /// For a commit: its assignments, applied in order.
+    /// For a commit without an open transaction, or a step: its assignments, applied in order.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub changes: Option<Vec<Assignment>>,
@@ -41,8 +41,12 @@ pub struct EditOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub commit: Option<u64>,
-    /// When the server stored a commit, in milliseconds since the Unix epoch. The
-    /// server sets it; a value from the viewer is ignored.
+    /// For back and forward: the ID of the step to take back or apply again.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, type = "number")]
+    pub step: Option<u64>,
+    /// When the server stored a commit or a step, in milliseconds since the Unix
+    /// epoch. The server sets it; a value from the viewer is ignored.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub time: Option<u64>,
@@ -52,9 +56,19 @@ pub struct EditOperation {
 #[serde(rename_all = "lowercase")]
 #[ts(export)]
 pub enum EditKind {
+    /// With changes and no open transaction: commits them. Without changes: commits
+    /// the open transaction.
     Commit,
     Undo,
     Redo,
+    /// Adds an edit to the open transaction, and opens one if none is open.
+    Step,
+    /// Takes back the latest applied step of the open transaction.
+    Back,
+    /// Applies the next step of the open transaction again.
+    Forward,
+    /// Takes back every step of the open transaction and closes it.
+    Discard,
 }
 
 /// Gives points of one field a label. The points are the next `count` entries of
@@ -381,6 +395,27 @@ pub struct HistoryInfo {
     #[ts(type = "number")]
     pub head: usize,
     pub commits: Vec<CommitInfo>,
+    /// The open transaction, if any.
+    pub transaction: Option<TransactionInfo>,
+}
+
+/// The steps of the open transaction, oldest first. The first `cursor` are applied.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TransactionInfo {
+    #[ts(type = "number")]
+    pub cursor: usize,
+    pub steps: Vec<CommitInfo>,
+}
+
+/// Edits made one step at a time, which become one commit. Its labels are part
+/// of the current labels.
+#[derive(Default)]
+struct Transaction {
+    steps: Vec<Commit>,
+    /// How many steps are applied.
+    cursor: usize,
 }
 
 /// The edit state of a plot: the last applied `seq`, the edited fields, and the history.
@@ -391,6 +426,29 @@ pub struct EditState {
     commits: Vec<Commit>,
     /// How many commits are applied.
     head: usize,
+    transaction: Option<Transaction>,
+}
+
+impl Commit {
+    fn info(&self) -> CommitInfo {
+        let mut fields: Vec<usize> = Vec::new();
+        for change in &self.changes {
+            if !fields.contains(&change.field) {
+                fields.push(change.field);
+            }
+        }
+        CommitInfo {
+            id: self.id,
+            message: self.message.clone(),
+            time: self.time,
+            fields,
+            points: self
+                .changes
+                .iter()
+                .map(|change| change.points.len() as u32)
+                .sum(),
+        }
+    }
 }
 
 impl EditState {
@@ -418,32 +476,60 @@ impl EditState {
         op: &EditOperation,
         points: &[u32],
     ) -> Result<(), EditError> {
+        let names = |commit: bool, step: bool| {
+            if op.commit.is_some() != commit || op.step.is_some() != step {
+                return Err(EditError::from(
+                    "The edit names a commit or step it doesn't take.",
+                ));
+            }
+            Ok(())
+        };
+        let open = self.transaction.is_some();
         match op.kind {
-            EditKind::Commit => {
-                if op.commit.is_some() {
-                    return Err("A commit doesn't name another commit.".into());
+            EditKind::Commit if open => {
+                names(false, false)?;
+                if op.changes.is_some() || !points.is_empty() {
+                    return Err("Committing the open transaction takes no changes.".into());
                 }
-                let changes = op.changes.as_deref().unwrap_or_default();
-                if changes.is_empty() {
-                    return Err("A commit needs changes.".into());
+                Ok(())
+            }
+            EditKind::Commit | EditKind::Step => {
+                names(false, false)?;
+                self.validate_changes(cloud, op, points)
+            }
+            EditKind::Back | EditKind::Forward | EditKind::Discard => {
+                names(false, op.kind != EditKind::Discard)?;
+                if op.changes.is_some() || !points.is_empty() {
+                    return Err("Moving through a transaction takes no changes.".into());
                 }
-                let mut offset = 0_usize;
-                for assignment in changes {
-                    let end = offset
-                        .checked_add(assignment.count as usize)
-                        .filter(|end| *end <= points.len())
-                        .ok_or("The commit has fewer points than its changes count.")?;
-                    let state = self.field(cloud, assignment.field)?;
-                    state.check_points(&points[offset..end])?;
-                    state.destination(&assignment.to)?;
-                    offset = end;
-                }
-                if offset != points.len() {
-                    return Err("The commit has more points than its changes count.".into());
+                let transaction = self
+                    .transaction
+                    .as_ref()
+                    .ok_or("There is no open transaction.")?;
+                let target = match op.kind {
+                    EditKind::Back => transaction
+                        .cursor
+                        .checked_sub(1)
+                        .map(|index| &transaction.steps[index]),
+                    EditKind::Forward => transaction.steps.get(transaction.cursor),
+                    _ => return Ok(()),
+                };
+                let target = target.ok_or("There is no step to move to.")?;
+                if op.step != Some(target.id) {
+                    return Err(format!(
+                        "The step to move over is {}, not {}.",
+                        target.id,
+                        op.step.unwrap_or_default()
+                    )
+                    .into());
                 }
                 Ok(())
             }
             EditKind::Undo | EditKind::Redo => {
+                names(true, false)?;
+                if open {
+                    return Err("Commit or discard the open transaction first.".into());
+                }
                 if op.changes.is_some() || !points.is_empty() {
                     return Err("Undo and redo take no changes or points.".into());
                 }
@@ -472,6 +558,34 @@ impl EditState {
         }
     }
 
+    /// Checks the assignments of a commit or a step against their points.
+    fn validate_changes(
+        &mut self,
+        cloud: &Cloud,
+        op: &EditOperation,
+        points: &[u32],
+    ) -> Result<(), EditError> {
+        let changes = op.changes.as_deref().unwrap_or_default();
+        if changes.is_empty() {
+            return Err("An edit needs changes.".into());
+        }
+        let mut offset = 0_usize;
+        for assignment in changes {
+            let end = offset
+                .checked_add(assignment.count as usize)
+                .filter(|end| *end <= points.len())
+                .ok_or("The commit has fewer points than its changes count.")?;
+            let state = self.field(cloud, assignment.field)?;
+            state.check_points(&points[offset..end])?;
+            state.destination(&assignment.to)?;
+            offset = end;
+        }
+        if offset != points.len() {
+            return Err("The commit has more points than its changes count.".into());
+        }
+        Ok(())
+    }
+
     /// Applies an operation that passed `check`.
     pub fn apply(
         &mut self,
@@ -480,54 +594,158 @@ impl EditState {
         points: &[u32],
     ) -> Result<(), EditError> {
         self.validate(cloud, op, points)?;
+        let made = |changes| Commit {
+            id: op.seq,
+            message: op.message.clone().unwrap_or_default(),
+            time: op.time,
+            changes,
+        };
         match op.kind {
+            EditKind::Commit if self.transaction.is_some() => {
+                let changes = self.squash();
+                self.transaction = None;
+                self.add_commit(made(changes));
+            }
             EditKind::Commit => {
-                let mut changes = Vec::new();
-                let mut offset = 0;
-                for assignment in op.changes.as_deref().unwrap_or_default() {
-                    let end = offset + assignment.count as usize;
-                    let state = self.fields.get_mut(&assignment.field).expect("validated");
-                    // An earlier change of the same commit may have created the label.
-                    let destination = state.destination(&assignment.to)?;
-                    let group = state.group_of(destination);
-                    changes.extend(state.set(assignment.field, &points[offset..end], group));
-                    offset = end;
-                }
-                // A commit that changes nothing adds no history, as in the viewer.
+                let changes = self.assign(op, points)?;
+                self.add_commit(made(changes));
+            }
+            EditKind::Step => {
+                let changes = self.assign(op, points)?;
+                let transaction = self.transaction.get_or_insert_with(Transaction::default);
+                // A step that changes nothing adds no step, as in the viewer.
                 if !changes.is_empty() {
-                    self.commits.truncate(self.head);
-                    self.commits.push(Commit {
-                        id: op.seq,
-                        message: op.message.clone().unwrap_or_default(),
-                        time: op.time,
-                        changes,
-                    });
-                    self.head = self.commits.len();
+                    transaction.steps.truncate(transaction.cursor);
+                    transaction.steps.push(made(changes));
+                    transaction.cursor = transaction.steps.len();
+                }
+            }
+            EditKind::Back => {
+                let transaction = self.transaction.as_mut().expect("validated");
+                transaction.cursor -= 1;
+                Self::restore(
+                    &mut self.fields,
+                    &transaction.steps[transaction.cursor],
+                    true,
+                );
+            }
+            EditKind::Forward => {
+                let transaction = self.transaction.as_mut().expect("validated");
+                Self::restore(
+                    &mut self.fields,
+                    &transaction.steps[transaction.cursor],
+                    false,
+                );
+                transaction.cursor += 1;
+            }
+            EditKind::Discard => {
+                let transaction = self.transaction.take().expect("validated");
+                for step in transaction.steps[..transaction.cursor].iter().rev() {
+                    Self::restore(&mut self.fields, step, true);
                 }
             }
             EditKind::Undo => {
                 self.head -= 1;
-                let commit = &self.commits[self.head];
-                for change in commit.changes.iter().rev() {
-                    self.fields
-                        .get_mut(&change.field)
-                        .expect("changed field")
-                        .restore(change, true);
-                }
+                Self::restore(&mut self.fields, &self.commits[self.head], true);
             }
             EditKind::Redo => {
-                let commit = &self.commits[self.head];
-                for change in &commit.changes {
-                    self.fields
-                        .get_mut(&change.field)
-                        .expect("changed field")
-                        .restore(change, false);
-                }
+                Self::restore(&mut self.fields, &self.commits[self.head], false);
                 self.head += 1;
             }
         }
         self.seq = op.seq;
         Ok(())
+    }
+
+    /// Applies the assignments of a validated commit or step.
+    fn assign(
+        &mut self,
+        op: &EditOperation,
+        points: &[u32],
+    ) -> Result<Vec<FieldChange>, EditError> {
+        let mut changes = Vec::new();
+        let mut offset = 0;
+        for assignment in op.changes.as_deref().unwrap_or_default() {
+            let end = offset + assignment.count as usize;
+            let state = self.fields.get_mut(&assignment.field).expect("validated");
+            // An earlier change of the same edit may have created the label.
+            let destination = state.destination(&assignment.to)?;
+            let group = state.group_of(destination);
+            changes.extend(state.set(assignment.field, &points[offset..end], group));
+            offset = end;
+        }
+        Ok(changes)
+    }
+
+    /// Adds a commit after the applied ones. A commit that changes nothing adds no
+    /// history, as in the viewer.
+    fn add_commit(&mut self, commit: Commit) {
+        if commit.changes.is_empty() {
+            return;
+        }
+        self.commits.truncate(self.head);
+        self.commits.push(commit);
+        self.head = self.commits.len();
+    }
+
+    /// Puts the points of a commit or step back to their groups before it, or again after it.
+    fn restore(fields: &mut HashMap<usize, FieldState>, commit: &Commit, before: bool) {
+        let changes: Box<dyn Iterator<Item = &FieldChange>> = if before {
+            Box::new(commit.changes.iter().rev())
+        } else {
+            Box::new(commit.changes.iter())
+        };
+        for change in changes {
+            fields
+                .get_mut(&change.field)
+                .expect("changed field")
+                .restore(change, before);
+        }
+    }
+
+    /// The net change of the open transaction's applied steps: the points whose groups
+    /// differ from before the transaction, one change per field and group after. A point
+    /// changed and then changed back drops out.
+    fn squash(&self) -> Vec<FieldChange> {
+        let Some(transaction) = &self.transaction else {
+            return Vec::new();
+        };
+        let mut first: Vec<(usize, BTreeMap<u32, u32>)> = Vec::new();
+        for step in &transaction.steps[..transaction.cursor] {
+            for change in &step.changes {
+                let index = match first.iter().position(|(field, _)| *field == change.field) {
+                    Some(index) => index,
+                    None => {
+                        first.push((change.field, BTreeMap::new()));
+                        first.len() - 1
+                    }
+                };
+                for (point, before) in change.points.iter().zip(&change.before) {
+                    first[index].1.entry(*point).or_insert(*before);
+                }
+            }
+        }
+        let mut changes = Vec::new();
+        for (field, before) in first {
+            let groups = self.fields[&field].groups();
+            let mut by_group: BTreeMap<u32, FieldChange> = BTreeMap::new();
+            for (point, before) in before {
+                let after = groups[point as usize];
+                if after == before {
+                    continue;
+                }
+                let change = by_group.entry(after).or_insert_with(|| FieldChange {
+                    field,
+                    points: Vec::new(),
+                    before: Vec::new(),
+                    after,
+                });
+                change.points.push(point);
+                change.before.push(before);
+            }
+            changes.extend(by_group.into_values());
+        }
+        changes
     }
 
     pub fn field(&mut self, cloud: &Cloud, field: usize) -> Result<&mut FieldState, EditError> {
@@ -541,32 +759,29 @@ impl EditState {
     pub fn history(&self) -> HistoryInfo {
         HistoryInfo {
             head: self.head,
-            commits: self
-                .commits
-                .iter()
-                .map(|commit| {
-                    let mut fields: Vec<usize> =
-                        commit.changes.iter().map(|change| change.field).collect();
-                    fields.dedup();
-                    CommitInfo {
-                        id: commit.id,
-                        message: commit.message.clone(),
-                        time: commit.time,
-                        fields,
-                        points: commit
-                            .changes
-                            .iter()
-                            .map(|change| change.points.len() as u32)
-                            .sum(),
-                    }
-                })
-                .collect(),
+            commits: self.commits.iter().map(Commit::info).collect(),
+            transaction: self
+                .transaction
+                .as_ref()
+                .map(|transaction| TransactionInfo {
+                    cursor: transaction.cursor,
+                    steps: transaction.steps.iter().map(Commit::info).collect(),
+                }),
         }
     }
 
-    /// The changes of a commit in the binary format of `GET …/commits/{id}`.
+    /// The changes of a commit or a step of the open transaction, in the binary
+    /// format of `GET …/commits/{id}`.
     pub fn commit_bytes(&self, id: u64) -> Option<Vec<u8>> {
-        let commit = self.commits.iter().find(|commit| commit.id == id)?;
+        let steps = self
+            .transaction
+            .iter()
+            .flat_map(|transaction| &transaction.steps);
+        let commit = self
+            .commits
+            .iter()
+            .chain(steps)
+            .find(|commit| commit.id == id)?;
         let size: usize = commit
             .changes
             .iter()

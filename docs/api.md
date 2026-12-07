@@ -49,22 +49,29 @@ Groups and labels include all stored edits. Labels created by edits are appended
 
 ## Edits
 
-Edits form one history per plot, across all fields. A **commit** is a set of assignments made together; undo and redo move over whole commits. Every commit keeps the points it changed with their labels before and after, so undoing it doesn't depend on the tool that made it. [`HistoryInfo`](../web/src/api-types/HistoryInfo.ts) in `PlotDetails` lists the commits, oldest first: the first `head` are applied, the rest can be redone. A commit's ID is the `seq` of the edit that made it.
+Edits form one history per plot, across all fields. A **commit** is a set of changes made together; undo and redo move over whole commits. Every commit keeps the points it changed with their labels before and after, so undoing it doesn't depend on the tool that made it. [`HistoryInfo`](../web/src/api-types/HistoryInfo.ts) in `PlotDetails` lists the commits, oldest first: the first `head` are applied, the rest can be redone. A commit's ID is the `seq` of the edit that made it.
+
+Commits are usually made through a **transaction**: `step`s change labels right away and are kept as the transaction's steps, `back` and `forward` move over them, and `commit` turns the applied steps into one commit with their net change: the points whose labels differ from before the first step, one change per field and label after. A point changed and changed back drops out, and a transaction that changes nothing adds no commit. `discard` takes back the applied steps instead. `HistoryInfo.transaction` lists the open transaction's steps (as [`CommitInfo`](../web/src/api-types/CommitInfo.ts), the ID being the step's `seq`) and its `cursor`, the number applied; it is `null` without one. While a transaction is open, `undo` and `redo` are refused.
 
 `POST /api/plots/{id}/edits` takes a multipart form:
 
 - `op`: an [`EditOperation`](../web/src/api-types/EditOperation.ts) as JSON.
-- `points`: for a commit only, the points of its assignments one after another, as `u32`. Each assignment takes the next `count` points, which must be strictly increasing.
+- `points`: for an edit with `changes` only, the points of its assignments one after another, as `u32`. Each assignment takes the next `count` points, which must be strictly increasing.
 
 | `kind` | Other fields | Effect |
 |---|---|---|
-| `commit` | `message`, `changes` | Applies the [`Assignment`](../web/src/api-types/Assignment.ts)s in order and adds a commit after the applied ones. Commits that could be redone are dropped |
+| `step` | `message`, `changes` | Applies the [`Assignment`](../web/src/api-types/Assignment.ts)s in order as the next step of the open transaction, opening one if needed. Steps that could be applied again are dropped |
+| `back` | `step` | Takes back the latest applied step, which must have this ID |
+| `forward` | `step` | Applies the next step again, which must have this ID |
+| `commit` | `message` | Commits the open transaction. Commits that could be redone are dropped |
+| `commit` | `message`, `changes` | Without an open transaction: applies the assignments and commits them at once |
+| `discard` | | Takes back the applied steps and closes the transaction |
 | `undo` | `commit` | Undoes the latest applied commit, which must have this ID |
 | `redo` | `commit` | Redoes the next commit, which must have this ID |
 
 An assignment's `to` is `{ "label": "21" }` or `"unassigned"`. Operations name labels as strings, never as group numbers, so 64-bit labels stay exact and the viewer's group numbering doesn't matter. A label the field doesn't have yet is created if the field is an integer LAS Extra Bytes field and the value is in range (as for Split); a later assignment of the same commit finds it. `"unassigned"` is only for integer LAS Extra Bytes fields.
 
-Points that already have the destination label are left out. A commit that changes nothing adds no history. These rules match the viewer, so both keep the same history. Undo and redo name their commit, so a viewer that has a different history is refused instead of undoing the wrong edit.
+Points that already have the destination label are left out. A step or commit that changes nothing adds no history. These rules match the viewer, so both keep the same history. Undo and redo name their commit, and back and forward their step, so a viewer that has a different history is refused instead of undoing the wrong edit.
 
 **Order:** `seq` counts edits per plot, starting at 1. [`PlotDetails`](../web/src/api-types/PlotDetails.ts) `editSeq` is the last stored one.
 
@@ -77,7 +84,7 @@ Points that already have the destination label are left out. A commit that chang
 
 ### Changes of a commit
 
-`GET /api/plots/{id}/commits/{commit}` returns what a commit changed, so the viewer can undo and redo commits made before it opened the plot. All values are little-endian `u32`, and the response is `no-store`:
+`GET /api/plots/{id}/commits/{commit}` returns what a commit, or a step of the open transaction, changed, so the viewer can undo and redo commits and steps made before it opened the plot. All values are little-endian `u32`, and the response is `no-store`:
 
 ```text
 C                 number of changes
@@ -97,11 +104,11 @@ Groups are numbered as in `…/groups`. Labels are never removed, so a group kee
 
 ```text
 u32  header length H
-H    EditOperation as JSON, with the server's `time` for commits
+H    EditOperation as JSON, with the server's `time` for commits and steps
 u32  points length P (bytes)
 P    points as u32
 ```
 
-Opening a plot replays the log from the original file, including undo and redo, so the history survives a server restart. A record cut short by a crash is dropped when the plot opens. A complete record the server can't read stops the plot from opening instead, so a log is never cut at a record another version wrote.
+Opening a plot replays the log from the original file, including undo and redo, so the history and an open transaction survive a server restart. A record cut short by a crash is dropped when the plot opens. A complete record the server can't read stops the plot from opening instead, so a log is never cut at a record another version wrote.
 
 Earlier versions wrote `edits.log`, with one assignment per record and undo and redo per field. When a plot without `history.log` opens, the server replays that log and turns each assignment still in effect into one commit, in log order. It checks that this gives the same labels, writes `history.log`, and renames `edits.log` to `edits.v1.log`. Edits that were undone, and could only have been redone, are not carried over. A server of an earlier version finds no `edits.log` afterwards and shows the original labels; an `edits.log` it writes is set aside as `edits.v1-2.log` the next time the plot opens here.

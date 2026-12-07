@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { decodeCommit, History, Transaction } from './history'
+import { decodeCommit, Edit, History, squash } from './history'
 import { InstanceEdits } from './instance-edits'
 
 function labels(groups: number[], names: string[]) {
@@ -13,7 +13,7 @@ const commit = (id: number) => ({ id, message: 'commit ' + id, time: null, field
 describe('History', () => {
   it('moves over whole commits and drops what could be redone after a new commit', () => {
     const history = new History()
-    history.reset({ head: 1, commits: [commit(1), commit(2)] })
+    history.reset({ head: 1, commits: [commit(1), commit(2)], transaction: null })
     expect(history.undoTarget?.id).toBe(1)
     expect(history.redoTarget?.id).toBe(2)
     history.step('redo')
@@ -30,24 +30,23 @@ describe('History', () => {
   })
 })
 
-describe('Transaction', () => {
-  it('applies changes to several fields and builds one commit request', () => {
+describe('Edit', () => {
+  it('applies changes to several fields and builds one step request', () => {
     const classes = labels([1, 1, 2, 2], ['ground', 'stem'])
     const instances = labels([0, 1, 1, 0], ['7'])
-    const transaction = new Transaction()
-    expect(transaction.assign(3, classes, new Uint32Array([0, 1, 2]), 2)).toBe(2)
+    const edit = new Edit()
+    expect(edit.assign(3, classes, new Uint32Array([0, 1, 2]), 2)).toBe(2)
     // Points already in the group change nothing and add no change.
-    expect(transaction.assign(3, classes, new Uint32Array([2]), 2)).toBe(0)
-    const split = transaction.split(5, instances, new Uint32Array([0, 1]), '8')
+    expect(edit.assign(3, classes, new Uint32Array([2]), 2)).toBe(0)
+    const split = edit.split(5, instances, new Uint32Array([0, 1]), '8')
     expect(split).toEqual({ group: 2, count: 2 })
-    expect(transaction.assign(5, instances, new Uint32Array([2]), 0)).toBe(1)
+    expect(edit.assign(5, instances, new Uint32Array([2]), 0)).toBe(1)
     expect([...classes.groups]).toEqual([2, 2, 2, 2])
     expect([...instances.groups]).toEqual([2, 2, 0, 0])
-    expect(transaction.count).toBe(5)
-    expect(transaction.fields).toEqual([3, 5])
-    const { points, ...request } = transaction.request('fix')
+    expect(edit.count).toBe(5)
+    const { points, ...request } = edit.request('fix')
     expect(request).toEqual({
-      kind: 'commit',
+      kind: 'step',
       message: 'fix',
       changes: [
         { field: 3, to: { label: 'stem' }, count: 3 },
@@ -56,10 +55,10 @@ describe('Transaction', () => {
       ],
     })
     expect([...points!]).toEqual([0, 1, 2, 0, 1, 2])
-    expect([...transaction.changes[1].affected].sort()).toEqual([0, 1, 2])
+    expect([...edit.changes[1].affected].sort()).toEqual([0, 1, 2])
 
     // Undoing applies the changes backwards.
-    for (const change of [...transaction.changes].reverse()) {
+    for (const change of [...edit.changes].reverse()) {
       ;(change.field === 3 ? classes : instances).apply(change, 'before')
     }
     expect([...classes.groups]).toEqual([1, 1, 2, 2])
@@ -67,7 +66,26 @@ describe('Transaction', () => {
   })
 
   it('refuses a group the field does not have', () => {
-    expect(() => new Transaction().assign(0, labels([1], ['a']), new Uint32Array([0]), 4)).toThrow()
+    expect(() => new Edit().assign(0, labels([1], ['a']), new Uint32Array([0]), 4)).toThrow()
+  })
+})
+
+describe('squash', () => {
+  it('keeps the net change of several edits, one change per group after', () => {
+    const field = labels([1, 1, 2, 2], ['a', 'b', 'c'])
+    const first = new Edit()
+    first.assign(0, field, new Uint32Array([0, 1, 2]), 3)
+    const second = new Edit()
+    // Point 0 goes back to its group, so it drops out.
+    second.assign(0, field, new Uint32Array([0]), 1)
+    second.assign(0, field, new Uint32Array([3]), 1)
+    const changes = squash([first.changes, second.changes], () => field)
+    expect(changes.map(change => change.count)).toEqual([1, 2])
+    for (const change of [...changes].reverse()) field.apply(change, 'before')
+    expect([...field.groups]).toEqual([1, 1, 2, 2])
+    for (const change of changes) field.apply(change, 'after')
+    expect([...field.groups]).toEqual([1, 3, 3, 1])
+    expect(() => squash([first.changes], () => undefined)).toThrow()
   })
 })
 

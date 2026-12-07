@@ -15,7 +15,7 @@ export type ActionBarModel =
   /** A move waits for its destination. */
   | { kind: 'move'; count: number }
 
-export type Action = 'assign' | 'neighbour' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others'
+export type Action = 'assign' | 'neighbour' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others' | 'isolate'
 
 const counts = new Intl.NumberFormat()
 
@@ -42,7 +42,7 @@ function button(label: string, action: Action, shortcut?: string, extra: Partial
 function hideButtons() {
   return [
     button('Hide', 'hide', 'H', { title: 'Hide the selected points' }),
-    button('Hide others', 'hide-others', 'Shift+H', { title: 'Hide everything except the selection' }),
+    button('Isolate', 'isolate', 'Shift+H', { title: 'Work on the selection only: the rest of the cloud fades and can\'t be edited' }),
   ]
 }
 
@@ -115,6 +115,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
       items.push(
         count('Instance ' + model.label + ' · ' + counts.format(model.count) + ' points'), separator(),
         button('Merge into…', 'merge', 'M', { title: 'Move all points of this instance to another instance' }),
+        button('Isolate', 'isolate', 'Shift+H', { title: "Work on this instance only: the rest of the cloud fades and can't be edited" }),
       )
       break
     case 'move':
