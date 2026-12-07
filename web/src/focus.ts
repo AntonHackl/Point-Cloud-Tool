@@ -2,8 +2,12 @@
 export type FocusMode = 'normal' | 'neighbours' | 'isolated'
 export type Box = { min: [number, number, number]; max: [number, number, number] }
 
-/** Whether a group or point is drawn. Hidden points can't be clicked or selected. */
+/**
+ * How a point is drawn. Hidden points are not drawn; context points, outside the
+ * scope being worked on, are drawn faded. Neither can be clicked or selected.
+ */
 export const VISIBLE = 255
+export const CONTEXT = 128
 export const HIDDEN = 0
 
 /** Instances with a point this close to the focused one are its neighbours, in the plot's units (metres). */

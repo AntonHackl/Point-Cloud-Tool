@@ -161,3 +161,37 @@ export function applyPointChange(groups: Uint32Array, change: PointChange, direc
     }
   }
 }
+
+/** Calls `visit` with each point of a change, in increasing order, and its label before or after. */
+export function forEachPoint(change: PointChange, direction: 'before' | 'after', visit: (point: number, label: number) => void) {
+  const { points } = change
+  const labels = change[direction]
+  const uniform = typeof labels === 'number' ? labels : undefined
+  const palette = typeof labels !== 'number' && 'palette' in labels ? labels.palette : undefined
+  const values = typeof labels === 'number' ? undefined : 'codes' in labels ? labels.codes : labels
+  const valueAt = (i: number) => {
+    if (uniform !== undefined) return uniform
+    const value = values![i]
+    return palette ? palette[value] : value
+  }
+  if (points instanceof Uint32Array) {
+    for (let i = 0; i < points.length; i++) visit(points[i], valueAt(i))
+    return
+  }
+  const { data } = points
+  const cursor = { offset: 0 }
+  let point = 0
+  let i = 0
+  if (points.encoding === 'deltas') {
+    for (; i < change.count; i++) {
+      point += readUnsigned(data, cursor)
+      visit(point, valueAt(i))
+    }
+    return
+  }
+  while (cursor.offset < data.length) {
+    point += readUnsigned(data, cursor)
+    const end = point + readUnsigned(data, cursor)
+    while (point < end) visit(point++, valueAt(i++))
+  }
+}

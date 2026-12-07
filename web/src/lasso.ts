@@ -56,9 +56,11 @@ const colors: Record<SelectionOp, { line: string; fill: string }> = {
 }
 
 /**
- * Polygon selection on top of the view. Left clicks place corners. While a
- * polygon is in progress the view doesn't move, because the corners are fixed
- * on screen; otherwise right-drag pans, middle-drag orbits, and scroll zooms.
+ * Polygon selection on top of the view. Left clicks place corners; a double click,
+ * a click on the first corner, or `finish` closes the polygon, and a right click
+ * drops it, keeping the selection as it was. While a polygon is in progress the
+ * view doesn't move, because the corners are fixed on screen; otherwise right-drag
+ * pans, middle-drag orbits, and scroll zooms.
  */
 export class Lasso {
   private readonly canvas = document.createElement('canvas')
@@ -158,7 +160,7 @@ export class Lasso {
     if (this.drafting) {
       // The view stays still while corners are being placed.
       this.claim(event)
-      if (event.button === 0) this.addCorner(this.position(event))
+      if (event.button === 0) this.addCorner(this.position(event), event.detail >= 2)
       else if (event.button === 2) this.rightDown = { x: event.clientX, y: event.clientY, id: event.pointerId }
       return
     }
@@ -177,7 +179,7 @@ export class Lasso {
     if (!down || event.button !== 2 || down.id !== event.pointerId) return
     this.rightDown = undefined
     this.claim(event)
-    if (Math.hypot(event.clientX - down.x, event.clientY - down.y) <= 4) this.finish()
+    if (Math.hypot(event.clientX - down.x, event.clientY - down.y) <= 4) this.cancelDraft()
   }
 
   private pointerMove(event: PointerEvent) {
@@ -196,11 +198,13 @@ export class Lasso {
     if (changed) this.update()
   }
 
-  private addCorner(point: LassoPoint) {
+  private addCorner(point: LassoPoint, repeated = false) {
     if (clickAction(this.points, point) === 'finish') {
       this.finish()
       return
     }
+    // The second click of a double click on a polygon too small to close adds no corner.
+    if (repeated) return
     this.points.push(point)
     this.cursor = point
     this.update()
