@@ -9,7 +9,8 @@ import { forEachPoint, packPointChange } from './point-history'
 export type FieldChange = LabelChange & { field: number }
 
 /** A commit, with its changes once the viewer has them. */
-export type Commit = CommitInfo & { changes?: FieldChange[] }
+/** A commit; `at` is when this viewer made it (see `tick`), for commits made since the plot opened. */
+export type Commit = CommitInfo & { changes?: FieldChange[]; at?: number }
 
 /**
  * The plot's commits, across all fields, as on the server. The first `head` are

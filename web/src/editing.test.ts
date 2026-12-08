@@ -23,10 +23,10 @@ function setup(groups: number[], names: string[], fetched?: Uint32Array, changed
     changed,
   }, 0)
   editing.reset({ field: 0, head: 0, commits: [], transaction: null })
-  const edit = (selection: Uint32Array, group: number, message: string, scope?: Uint32Array) => {
+  const edit = (selection: Uint32Array, group: number, message: string) => {
     const change = new Edit()
     change.assign(0, field, selection, group)
-    editing.edit(change, message, 'class', { selection, scope }, scope ? { selection: points(), scope } : undefined)
+    editing.edit(change, message, 'class', { selection })
     return change
   }
   return { field, sent, editing, edit, groups: () => [...field.groups] }
@@ -94,15 +94,15 @@ describe('Editing', () => {
     expect(sent).toEqual([])
   })
 
-  it('brings back the scope of each step', async () => {
+  it('times steps and commits, so other histories can be ordered against them', async () => {
     const { editing, edit } = setup([1, 1, 2], ['a', 'b'])
-    const scope = points(0, 1)
-    editing.select({ selection: scope, scope }, { selection: points() }, 'Isolated')
-    edit(points(0), 2, 'inside', scope)
-    editing.select({ selection: points(), scope: points(0, 1, 2) }, { selection: points(), scope }, 'Extended')
-    expect((await editing.back())?.view).toEqual({ selection: points(), scope })
-    expect((await editing.back())?.view).toEqual({ selection: scope, scope })
-    expect((await editing.back())?.view).toEqual({ selection: points() })
+    editing.select({ selection: points(0) }, { selection: points() }, 'Lasso')
+    edit(points(0), 2, 'inside')
+    const [lasso, step] = editing.transaction!.steps
+    expect(step.at).toBeGreaterThan(lasso.at!)
+    const result = await editing.commit()
+    expect(result?.commit?.at).toBeGreaterThan(step.at!)
+    expect(editing.undoTarget).toBe(result?.commit)
   })
 
   it('lists the points the open transaction changes, without ones changed back', async () => {

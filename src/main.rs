@@ -1,3 +1,4 @@
+mod area;
 mod cloud;
 mod edits;
 mod export;
@@ -266,6 +267,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         .route(
             "/api/plots/{id}/session",
             put(put_session).layer(DefaultBodyLimit::max(project::MAX_MANIFEST_BYTES)),
+        )
+        .route(
+            "/api/plots/{id}/area",
+            get(get_area)
+                .put(put_area)
+                .delete(delete_area)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/plots/{id}/camera", put(put_camera))
+        .route(
+            "/api/plots/{id}/areas",
+            get(list_saved_areas).post(save_area),
+        )
+        .route(
+            "/api/plots/{id}/areas/{area}/done/{field}",
+            put(mark_done).delete(unmark_done),
+        )
+        .route("/api/plots/{id}/fields/{field}/coverage", get(coverage))
+        .route("/api/plots/{id}/fields/{field}/left", get(left))
+        .route(
+            "/api/plots/{id}/areas/{area}",
+            get(get_saved_area)
+                .put(replace_saved_area)
+                .patch(rename_saved_area)
+                .delete(delete_saved_area),
         )
         .route("/api/plots/{id}/commits/{commit}", get(commit_changes))
         .route("/api/plots/{id}/compact", post(compact_log))
@@ -772,6 +798,164 @@ async fn put_session(
     let plot = plot(&app, &id).await?;
     let session = project::ProjectManifest::decode(&body).map_err(ApiError::invalid)?;
     blocking(move || plot.set_session(session).map_err(ApiError::invalid)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The ranges of the points the viewer works on.
+async fn get_area(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let ranges = plot
+        .area()
+        .ok_or_else(|| ApiError::missing("The viewer works on the whole plot."))?;
+    Ok(binary(ranges, Cache::None))
+}
+
+async fn put_area(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    if body.len() > plot.cloud.meta.point_count.saturating_mul(8) {
+        return Err(ApiError::invalid("The area is too large for this plot."));
+    }
+    blocking(move || {
+        plot.set_area(Some(body.to_vec()))
+            .map_err(ApiError::invalid)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_area(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    blocking(move || plot.set_area(None).map_err(ApiError::internal)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn put_camera(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let camera = area::CameraView::decode(&body).map_err(ApiError::invalid)?;
+    blocking(move || plot.set_camera(camera).map_err(ApiError::internal)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+impl From<workspace::AreaError> for ApiError {
+    fn from(error: workspace::AreaError) -> Self {
+        match error {
+            workspace::AreaError::Missing(message) => Self(StatusCode::NOT_FOUND, message, None),
+            workspace::AreaError::Conflict(message) => Self(StatusCode::CONFLICT, message, None),
+            workspace::AreaError::Invalid(message) => Self::invalid(message),
+            workspace::AreaError::Internal(message) => Self::internal(message),
+        }
+    }
+}
+
+/// Saves the current area under a name.
+async fn save_area(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    Json(request): Json<area::SaveArea>,
+) -> Result<(StatusCode, Json<area::SavedArea>), ApiError> {
+    let plot = plot(&app, &id).await?;
+    let saved = blocking(move || plot.save_area(request, None).map_err(ApiError::from)).await?;
+    Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn list_saved_areas(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    Ok(no_store(Json(plot.saved_areas())))
+}
+
+async fn mark_done(
+    State(app): State<Arc<App>>,
+    Path((id, area, field)): Path<(String, u32, usize)>,
+) -> Result<Json<area::SavedArea>, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let saved = blocking(move || plot.set_done(area, field, true).map_err(ApiError::from)).await?;
+    Ok(Json(saved))
+}
+
+async fn unmark_done(
+    State(app): State<Arc<App>>,
+    Path((id, area, field)): Path<(String, u32, usize)>,
+) -> Result<Json<area::SavedArea>, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let saved = blocking(move || plot.set_done(area, field, false).map_err(ApiError::from)).await?;
+    Ok(Json(saved))
+}
+
+/// How much of the plot the areas done for a field cover.
+async fn coverage(
+    State(app): State<Arc<App>>,
+    Path((id, field)): Path<(String, usize)>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let coverage = blocking(move || plot.coverage(field).map_err(ApiError::from)).await?;
+    Ok(no_store(Json(coverage)))
+}
+
+/// The points in no area done for a field, as ranges.
+async fn left(
+    State(app): State<Arc<App>>,
+    Path((id, field)): Path<(String, usize)>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let ranges = blocking(move || plot.left(field).map_err(ApiError::from)).await?;
+    Ok(binary(ranges, Cache::None))
+}
+
+/// The ranges of a saved area.
+async fn get_saved_area(
+    State(app): State<Arc<App>>,
+    Path((id, area)): Path<(String, u32)>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let ranges = blocking(move || plot.saved_area(area).map_err(ApiError::from)).await?;
+    Ok(binary(ranges, Cache::None))
+}
+
+/// Replaces a saved area's points, name, and camera with the current area.
+async fn replace_saved_area(
+    State(app): State<Arc<App>>,
+    Path((id, area)): Path<(String, u32)>,
+    Json(request): Json<area::SaveArea>,
+) -> Result<Json<area::SavedArea>, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let saved =
+        blocking(move || plot.save_area(request, Some(area)).map_err(ApiError::from)).await?;
+    Ok(Json(saved))
+}
+
+async fn rename_saved_area(
+    State(app): State<Arc<App>>,
+    Path((id, area)): Path<(String, u32)>,
+    Json(request): Json<area::RenameArea>,
+) -> Result<Json<area::SavedArea>, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let saved = blocking(move || plot.rename_area(area, request).map_err(ApiError::from)).await?;
+    Ok(Json(saved))
+}
+
+async fn delete_saved_area(
+    State(app): State<Arc<App>>,
+    Path((id, area)): Path<(String, u32)>,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    blocking(move || plot.delete_saved_area(area).map_err(ApiError::from)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

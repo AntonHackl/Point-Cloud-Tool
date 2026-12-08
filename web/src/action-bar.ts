@@ -6,16 +6,16 @@ export type ActionNeighbour = { group: number; label: string; color: Rgb; key?: 
 /** What the bar offers, derived from the current selection. */
 export type ActionBarModel =
   | { kind: 'hidden' }
-  /** Points are lassoed in Semantic mode. */
-  | { kind: 'classes'; count: number; classes: ActionClass[] }
+  /** Points are lassoed in Semantic mode. `area` is true while part of the cloud is isolated. */
+  | { kind: 'classes'; count: number; classes: ActionClass[]; area?: boolean }
   /** Points are lassoed in Instances mode. `labels` is false for fields that can't create or clear labels. */
-  | { kind: 'instances'; count: number; labels: boolean; neighbours: ActionNeighbour[] }
+  | { kind: 'instances'; count: number; labels: boolean; neighbours: ActionNeighbour[]; area?: boolean }
   /** An instance is selected in the view, without a lasso. */
   | { kind: 'instance'; label: string; count: number }
   /** A move waits for its destination. */
   | { kind: 'move'; count: number }
 
-export type Action = 'assign' | 'neighbour' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others' | 'isolate'
+export type Action = 'assign' | 'neighbour' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others' | 'isolate' | 'cut'
 
 const counts = new Intl.NumberFormat()
 
@@ -39,10 +39,11 @@ function button(label: string, action: Action, shortcut?: string, extra: Partial
   return element
 }
 
-function hideButtons() {
+function hideButtons(area = false) {
   return [
     button('Hide', 'hide', 'H', { title: 'Hide the selected points' }),
     button('Isolate', 'isolate', 'Shift+H', { title: 'Work on the selection only: the rest of the cloud fades and can\'t be edited' }),
+    button('Cut', 'cut', 'R', { title: area ? 'Take the selected points out of the isolated area; they fade into the context' : 'Cut the selected points away: the rest of the cloud becomes the area you work in, and they fade into the context' }),
   ]
 }
 
@@ -81,7 +82,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
         if (entry.key) element.setAttribute('aria-keyshortcuts', entry.key)
         items.push(element)
       }
-      items.push(separator(), ...hideButtons(), button('Clear', 'clear', 'Esc'))
+      items.push(separator(), ...hideButtons(model.area), button('Clear', 'clear', 'Esc'))
       break
     }
     case 'instances':
@@ -108,7 +109,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
         button(model.neighbours.length ? 'Other…' : 'Move to…', 'move', 'M', { title: 'Click the instance to move the points to' }),
         button('New instance', 'split', 'N', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
         button('Unassign', 'unassign', 'Del', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
-        separator(), ...hideButtons(), button('Clear', 'clear', 'Esc'),
+        separator(), ...hideButtons(model.area), button('Clear', 'clear', 'Esc'),
       )
       break
     case 'instance':

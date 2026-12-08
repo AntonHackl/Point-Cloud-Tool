@@ -3,30 +3,28 @@ import type { EditRequest } from './edit-sync'
 import { decodeCommit, fieldsOf, History, squash, type Commit, type Edit, type FieldChange } from './history'
 import type { InstanceEdits } from './instance-edits'
 import { forEachPoint } from './point-history'
+import { tick } from './area-history'
 
 /** The kind of edit a step made, for the transaction's summary. */
 export type EditTool = 'class' | 'move' | 'split' | 'unassign' | 'merge' | 'revert'
 
-/**
- * What the viewer works on: the selected points, and the scope, the points being
- * worked on while the rest of the cloud is context. Both are sorted; without a scope
- * the whole cloud is in scope.
- */
-export type View = { selection: Uint32Array; scope?: Uint32Array }
+/** The selected points, sorted. */
+export type View = { selection: Uint32Array }
 
 /**
  * One step of the open transaction. An edit step changed labels and is stored on the
- * server; a view step changed only the selection or the scope and lives in the viewer.
- * `view` is the view after the step.
+ * server; a view step changed only the selection and lives in the viewer. `view` is
+ * the view after the step, and `at` when it was taken (see `tick`); steps from before
+ * the plot opened have none.
  */
 export type Step =
-  | { kind: 'edit'; id: number; message: string; tool?: EditTool; points: number; changes?: FieldChange[]; view: View }
-  | { kind: 'view'; message: string; view: View }
+  | { kind: 'edit'; id: number; message: string; tool?: EditTool; points: number; changes?: FieldChange[]; view: View; at?: number }
+  | { kind: 'view'; message: string; view: View; at?: number }
 
 /** What a move through the history changed, for the view to show. */
 export type Moved = {
   changes: FieldChange[]
-  /** The selection and scope to restore, if the move restores them. */
+  /** The selection to restore, if the move restores it. */
   view?: View
   message: string
 }
@@ -125,7 +123,7 @@ export class Editing {
   /** True when applied steps of the open transaction changed labels. */
   get changesLabels() { return this.appliedEdits().length > 0 }
 
-  /** The selection and the scope at the open transaction's cursor; undefined without one. */
+  /** The selection at the open transaction's cursor; undefined without one. */
   get view(): View | undefined {
     return this.open ? this.viewAt(this.open, this.open.cursor) : undefined
   }
@@ -150,7 +148,7 @@ export class Editing {
     this.open!.server = true
   }
 
-  /** Adds a change of the selection or the scope as a step of the open transaction, opening one if needed. */
+  /** Adds a change of the selection as a step of the open transaction, opening one if needed. */
   select(view: View, previous: View, message: string) {
     this.add({ kind: 'view', message, view }, previous)
   }
@@ -158,7 +156,7 @@ export class Editing {
   private add(step: Step, previous: View) {
     const open = this.open ??= { steps: [], cursor: 0, start: previous, server: false }
     open.steps.length = open.cursor
-    open.steps.push(step)
+    open.steps.push({ ...step, at: tick() })
     open.cursor++
     this.changedState()
   }
@@ -292,7 +290,7 @@ export class Editing {
     this.close()
     if (!changes.length) return {}
     const commit: Commit = {
-      id, message: text, time: Date.now(), fields: fieldsOf(changes),
+      id, message: text, time: Date.now(), at: tick(), fields: fieldsOf(changes),
       points: changes.reduce((sum, change) => sum + change.count, 0), changes,
     }
     this.history.add(commit)

@@ -161,6 +161,10 @@
             </label>
           </div>
         </div>
+        <div class="menu">
+          <button id="areas-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="areas-menu" title="Saved areas: save the isolated area, or go back to one. A switches between the area and the whole plot." disabled>Areas</button>
+          <div id="areas-menu" class="menu-list areas-menu" role="menu" aria-label="Saved areas" hidden></div>
+        </div>
         <button id="view-top" type="button" title="Look straight down">Top</button>
         <button id="view-side" type="button" title="Look horizontally from the current side">Side</button>
         <button id="reset" type="button" title="Frame the whole plot. F frames the selection or the instance in focus." disabled>Reset view</button>
@@ -178,6 +182,7 @@
             <input id="context-opacity" type="range" min="0" max="1" step="0.05" aria-label="How visible the context is" title="How visible the context is">
           </span>
           <button id="extend-scope" type="button" aria-pressed="false" aria-keyshortcuts="E" title="Lasso or brush faded points to add them to the scope (E)">Extend <kbd aria-hidden="true">E</kbd></button>
+          <button id="cut-scope" type="button" aria-pressed="false" aria-keyshortcuts="R" title="Lasso or brush points to take them out of the area; they fade into the context (R)">Cut <kbd aria-hidden="true">R</kbd></button>
           <button id="end-scope" type="button" aria-keyshortcuts="Shift+H" title="Show the whole cloud again (Shift+H with nothing selected)">End</button>
         </div>
         <div id="status" class="status" role="status"></div>

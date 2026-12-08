@@ -102,6 +102,27 @@ kbd {
 .menu-list button { justify-content: flex-start; border: 0; background: none; padding: .45rem .6rem; }
 .menu-list button:not(:disabled):hover { background: #24363e; }
 .menu-list hr { width: 100%; border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+.menu-list button kbd { margin-left: auto; }
+.areas-menu { min-width: 17rem; max-width: min(24rem, calc(100vw - 32px)); max-height: min(60vh, 28rem); overflow-y: auto; }
+/* An open menu or panel stays above the chips at the top of the view. */
+.view-tools:has(.menu-list:not([hidden])) { z-index: 3; }
+.area-row { display: flex; align-items: center; }
+.menu-list .area-go { flex: 1; min-width: 0; display: flex; align-items: center; gap: .5rem; }
+.area-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.area-points { margin-left: auto; padding-left: .25rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+.area-go[aria-current="true"] .area-name::before { content: '● '; color: var(--accent); }
+.menu-list .area-row button:not(.area-go) { padding: .45rem; color: var(--muted); }
+.areas-empty { margin: .3rem .6rem; max-width: 16rem; color: var(--muted); font-size: .85rem; }
+.areas-coverage { margin: .3rem .6rem .45rem; color: var(--muted); font-size: .85rem; font-variant-numeric: tabular-nums; }
+.menu-list .area-row .area-done { color: var(--line); }
+/* Pressed menu items show a mark, not the fill of pressed toolbar buttons. */
+.view-tools .menu-list button[aria-pressed="true"] { background: none; border-color: transparent; }
+.view-tools .menu-list button[aria-pressed="true"]:not(:disabled):hover { background: #24363e; }
+.menu-list .area-row .area-done[aria-pressed="true"] { color: var(--ok); }
+.area-row[data-done="true"] .area-name { color: var(--muted); }
+.area-changed { flex: none; padding: 0 .4rem; border-radius: 999px; background: #4a3a1c; color: #ffd88a; font-size: .75rem; }
+.menu-list button[aria-pressed="true"]:not(.area-done) { color: var(--accent); }
+.menu-list button[aria-pressed="true"]:not(.area-done)::after { content: '✓'; margin-left: auto; }
 
 /* Layout */
 .workspace { display: grid; grid-template-columns: 280px minmax(0, 1fr); height: calc(100dvh - var(--topbar)); }

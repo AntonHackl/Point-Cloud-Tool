@@ -9,7 +9,10 @@ use serde::{Deserialize, Serialize};
 use tempfile::NamedTempFile;
 use zip::{CompressionMethod, ZipArchive, ZipWriter, write::SimpleFileOptions};
 
-use crate::review::{MAX_REVIEW_BYTES, ReviewDocument};
+use crate::{
+    area::{self, SavedArea},
+    review::{MAX_REVIEW_BYTES, ReviewDocument},
+};
 
 pub const MAX_MANIFEST_BYTES: usize = MAX_REVIEW_BYTES + 256 * 1024;
 const MAX_CLASS_FIELDS: usize = 64;
@@ -18,6 +21,11 @@ const MAX_CLASS_NAME: usize = 64;
 const MAX_CLASS_VALUE: usize = 32;
 const CLOUD_ENTRY: &str = "cloud.laz";
 const MANIFEST_ENTRY: &str = "project.json";
+/// Lists the saved areas, if the plot has any; `areas/<id>.bin` holds each one's ranges.
+const AREAS_ENTRY: &str = "areas.json";
+const MAX_AREAS_ENTRY: u64 = 1024 * 1024;
+/// A saved area's ranges: at most two per point of a cloud of `u32::MAX` points.
+const MAX_AREA_ENTRY: u64 = 512 * 1024 * 1024;
 
 /// The editing session of a plot: stored in its workspace and in project files.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -149,12 +157,63 @@ impl ProjectManifest {
     }
 }
 
+/// What a project file holds.
+pub struct Project {
+    pub manifest: ProjectManifest,
+    /// The embedded LAZ, extracted to a temporary file.
+    pub cloud: NamedTempFile,
+    /// Saved areas with their ranges, not yet checked against the cloud.
+    pub areas: Vec<(SavedArea, Vec<u8>)>,
+}
+
+fn area_entry(id: u32) -> String {
+    format!("areas/{id}.bin")
+}
+
+/// Reads a stored entry of at most `limit` bytes.
+fn read_entry<R: Read + io::Seek>(
+    archive: &mut ZipArchive<R>,
+    name: &str,
+    limit: u64,
+) -> Result<Vec<u8>, Box<dyn std::error::Error>> {
+    let file = archive.by_name(name)?;
+    if file.size() > limit || file.compression() != CompressionMethod::Stored {
+        return Err(format!("{name} is too large or has an unsupported encoding.").into());
+    }
+    let mut bytes = Vec::new();
+    file.take(limit + 1).read_to_end(&mut bytes)?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("{name} is too large.").into());
+    }
+    Ok(bytes)
+}
+
 /// Reads a project. The embedded LAZ is extracted to a temporary file in `temp_dir`.
-pub fn read(path: &Path, temp_dir: &Path) -> Result<(ProjectManifest, NamedTempFile), String> {
+pub fn read(path: &Path, temp_dir: &Path) -> Result<Project, String> {
     let read = || -> Result<_, Box<dyn std::error::Error>> {
         let mut archive = ZipArchive::new(BufReader::new(File::open(path)?))?;
-        if archive.len() != 2 {
-            return Err("A project must contain project.json and cloud.laz.".into());
+        let areas = if archive.index_for_name(AREAS_ENTRY).is_some() {
+            let list: Vec<SavedArea> =
+                serde_json::from_slice(&read_entry(&mut archive, AREAS_ENTRY, MAX_AREAS_ENTRY)?)?;
+            area::validate_saved(&list)?;
+            let mut areas = Vec::with_capacity(list.len());
+            for saved in list {
+                let bytes = read_entry(&mut archive, &area_entry(saved.id), MAX_AREA_ENTRY)?;
+                let ranges = bytes
+                    .strip_prefix(&area::AREA_MAGIC[..])
+                    .ok_or("A saved area has an unknown format.")?
+                    .to_vec();
+                areas.push((saved, ranges));
+            }
+            areas
+        } else {
+            Vec::new()
+        };
+        let expected = 2 + if areas.is_empty() { 0 } else { 1 + areas.len() };
+        if archive.len() != expected {
+            return Err(
+                "A project must contain project.json, cloud.laz, and its saved areas only.".into(),
+            );
         }
         let manifest = {
             let file = archive.by_name(MANIFEST_ENTRY)?;
@@ -182,12 +241,22 @@ pub fn read(path: &Path, temp_dir: &Path) -> Result<(ProjectManifest, NamedTempF
         if io::copy(&mut file, cloud.as_file_mut())? != size {
             return Err("The embedded LAZ is incomplete.".into());
         }
-        Ok((manifest, cloud))
+        Ok(Project {
+            manifest,
+            cloud,
+            areas,
+        })
     };
     read().map_err(|error| format!("Could not open project: {error}"))
 }
 
-pub fn write(cloud: &Path, manifest: &ProjectManifest) -> Result<NamedTempFile, String> {
+/// Writes a project. Saved areas go in only when there are some, so projects
+/// without them still open in versions that don't know saved areas.
+pub fn write(
+    cloud: &Path,
+    manifest: &ProjectManifest,
+    areas: &[(SavedArea, Vec<u8>)],
+) -> Result<NamedTempFile, String> {
     let write = || -> Result<_, Box<dyn std::error::Error>> {
         let bytes = serde_json::to_vec(manifest)?;
         if bytes.len() > MAX_MANIFEST_BYTES {
@@ -202,6 +271,16 @@ pub fn write(cloud: &Path, manifest: &ProjectManifest) -> Result<NamedTempFile, 
         zip.write_all(&bytes)?;
         zip.start_file(CLOUD_ENTRY, options.large_file(large))?;
         io::copy(&mut BufReader::new(file), &mut zip)?;
+        if !areas.is_empty() {
+            let list: Vec<_> = areas.iter().map(|(area, _)| area.clone()).collect();
+            zip.start_file(AREAS_ENTRY, options)?;
+            zip.write_all(&serde_json::to_vec(&list)?)?;
+            for (area, ranges) in areas {
+                zip.start_file(area_entry(area.id), options)?;
+                zip.write_all(area::AREA_MAGIC)?;
+                zip.write_all(ranges)?;
+            }
+        }
         zip.finish()?.flush()?;
         Ok(archive)
     };
