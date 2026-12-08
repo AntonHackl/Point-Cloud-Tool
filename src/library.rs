@@ -5,18 +5,23 @@
 //! ```text
 //! <data>/library.json         {"folders": ["C:\\data\\plots", …]}
 //! <data>/library-index.json   fingerprints by path, size and change time
-//! <folder>/manifest.json      optional: collection names and class names
+//! <folder>/manifest.json      optional: collection names, class names, unassigned labels
 //! ```
 //!
 //! `POINT_CLOUD_LIBRARY` adds folders (separated like `PATH`) that the viewer
-//! shows but cannot remove.
+//! shows but cannot remove, and so does a `samples` folder next to the
+//! executable, which the Windows release ships with.
 //!
 //! A manifest maps the first subfolder of a library folder to its description:
 //!
 //! ```json
 //! { "lautx": { "name": "LAUTx", "domain": "forest, handheld scanner", "licence": "CC BY 4.0",
-//!              "classification": { "2": "non-tree", "4": "tree" } } }
+//!              "classification": { "2": "non-tree", "4": "tree" },
+//!              "unassigned": { "instance_id": -1 } } }
 //! ```
+//!
+//! `unassigned` names, per integer field, the label of points that belong to no
+//! instance, for files that don't declare it in their Extra Bytes descriptor.
 
 use std::{
     collections::{BTreeMap, HashMap},
@@ -42,7 +47,7 @@ const MAX_DEPTH: usize = 6;
 #[ts(export)]
 pub struct LibraryFolder {
     pub path: String,
-    /// Set through `POINT_CLOUD_LIBRARY`, so it can't be removed in the viewer.
+    /// Set through `POINT_CLOUD_LIBRARY`, or the release's samples, so it can't be removed in the viewer.
     pub fixed: bool,
     pub exists: bool,
 }
@@ -61,6 +66,8 @@ struct Collection {
     licence: Option<String>,
     #[serde(default)]
     classification: BTreeMap<String, String>,
+    #[serde(default)]
+    unassigned: BTreeMap<String, i64>,
 }
 
 /// A LAS/LAZ file found in a library folder.
@@ -80,6 +87,7 @@ pub struct Entry {
     pub instances: bool,
     pub fingerprint: Option<String>,
     class_names: BTreeMap<String, String>,
+    unassigned: BTreeMap<String, i64>,
     size: u64,
     modified: u64,
 }
@@ -189,7 +197,9 @@ fn read_manifest(folder: &Path) -> HashMap<String, Collection> {
     let Ok(bytes) = std::fs::read(folder.join(MANIFEST)) else {
         return HashMap::new();
     };
-    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(&bytes) else {
+    // Notepad and PowerShell 5.1 may start the file with a byte order mark.
+    let json = bytes.strip_prefix(b"\xEF\xBB\xBF").unwrap_or(&bytes);
+    let Ok(serde_json::Value::Object(map)) = serde_json::from_slice(json) else {
         eprintln!(
             "Ignoring {}: not a JSON object",
             folder.join(MANIFEST).display()
@@ -288,6 +298,9 @@ fn scan_folder(
                 class_names: described
                     .map(|entry| entry.classification.clone())
                     .unwrap_or_default(),
+                unassigned: described
+                    .map(|entry| entry.unassigned.clone())
+                    .unwrap_or_default(),
                 size,
                 modified,
             });
@@ -317,6 +330,14 @@ impl Library {
                 ..State::default()
             }),
         }
+    }
+
+    /// Adds a folder the viewer shows but cannot remove, like those in `POINT_CLOUD_LIBRARY`.
+    pub fn with_fixed(mut self, folder: PathBuf) -> Self {
+        if !self.fixed.contains(&folder) {
+            self.fixed.push(folder);
+        }
+        self
     }
 
     fn state(&self) -> std::sync::MutexGuard<'_, State> {
@@ -518,6 +539,22 @@ impl Library {
             .map(|entry| BTreeMap::from([("classification".to_owned(), entry.class_names.clone())]))
             .unwrap_or_default()
     }
+
+    /// The unassigned label of each field the manifest names, for the plot with this ID.
+    pub fn unassigned(&self, plot_id: &str) -> BTreeMap<String, i64> {
+        self.state()
+            .entries
+            .iter()
+            .find(|entry| {
+                entry
+                    .fingerprint
+                    .as_deref()
+                    .is_some_and(|print| crate::workspace::plot_id(print) == plot_id)
+                    && !entry.unassigned.is_empty()
+            })
+            .map(|entry| entry.unassigned.clone())
+            .unwrap_or_default()
+    }
 }
 
 #[cfg(test)]
@@ -543,6 +580,17 @@ mod tests {
     }
 
     #[test]
+    fn reads_a_manifest_that_starts_with_a_byte_order_mark() {
+        let directory = tempfile::tempdir().unwrap();
+        std::fs::write(
+            directory.path().join(MANIFEST),
+            b"\xEF\xBB\xBF{\"demo\": {\"name\": \"Demo\"}}",
+        )
+        .unwrap();
+        assert_eq!(read_manifest(directory.path())["demo"].name.as_deref(), Some("Demo"));
+    }
+
+    #[test]
     fn scans_folders_names_collections_and_indexes_fingerprints() {
         let directory = tempfile::tempdir().unwrap();
         let data = directory.path().join("data");
@@ -556,7 +604,8 @@ mod tests {
         std::fs::write(
             root.join(MANIFEST),
             r#"{"lautx": {"name": "LAUTx", "domain": "forest", "licence": "CC BY 4.0",
-                "classification": {"4": "tree"}}, "note": "skipped"}"#,
+                "classification": {"4": "tree"}, "unassigned": {"instance_id": -1}},
+                "note": "skipped"}"#,
         )
         .unwrap();
 
@@ -600,6 +649,9 @@ mod tests {
         let print = library.entries()[0].fingerprint.clone().unwrap();
         assert_eq!(print, fingerprint(&root.join("lautx/p2.las")).unwrap());
         assert_eq!(library.class_names(&print)["classification"]["4"], "tree");
+        let id = crate::workspace::plot_id(&print);
+        assert_eq!(library.unassigned(&id)["instance_id"], -1);
+        assert!(library.unassigned("unknown").is_empty());
 
         // A new scan reuses the saved index instead of hashing again.
         let reopened = Library::new(data);

@@ -38,7 +38,7 @@
         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>
       </button>
       <span id="save-state" class="save-state" role="status" aria-live="polite"></span>
-      <button id="palette-button" class="palette-button" type="button" title="Search all commands (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K">Commands <kbd aria-hidden="true">Ctrl K</kbd></button>
+      <button id="palette-button" class="palette-button" type="button" title="Search all commands (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K" aria-label="Commands"><span class="palette-label">Commands</span> <kbd aria-hidden="true">Ctrl K</kbd></button>
       <div class="menu">
         <button id="menu-button" class="icon-button" type="button" aria-label="File" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">⋯</button>
         <div id="menu" class="menu-list" role="menu" hidden>
@@ -117,6 +117,7 @@
         <button id="focus-mode" type="button" aria-pressed="false" aria-keyshortcuts="I" title="The selected instance with its neighbours, then alone, then everything (I)" disabled><span id="focus-label">Focus</span> <kbd aria-hidden="true">I</kbd></button>
       </div>
       <div id="view-tools" class="view-tools">
+        <div class="view-group" role="group" aria-label="Display">
         <label class="color-control" title="Press C to switch between labels and the other coloring">
           <span>Colors <kbd aria-hidden="true">C</kbd></span>
           <select id="color" disabled></select>
@@ -161,6 +162,8 @@
             </label>
           </div>
         </div>
+        </div>
+        <div class="view-group" role="group" aria-label="View">
         <div class="menu">
           <button id="areas-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="areas-menu" title="Saved areas: save the isolated area, or go back to one. A switches between the area and the whole plot." disabled>Areas</button>
           <div id="areas-menu" class="menu-list areas-menu" role="menu" aria-label="Saved areas" hidden></div>
@@ -168,6 +171,7 @@
         <button id="view-top" type="button" title="Look straight down">Top</button>
         <button id="view-side" type="button" title="Look horizontally from the current side">Side</button>
         <button id="reset" type="button" title="Frame the whole plot. F frames the selection or the instance in focus." disabled>Reset view</button>
+        </div>
       </div>
       <div class="notices">
         <p id="gpu-warning" class="gpu-warning" role="alert" hidden></p>

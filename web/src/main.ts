@@ -515,7 +515,10 @@ try {
   })
   registerCommands()
   window.addEventListener('keydown', event => { commands.handle(event) })
-  new ResizeObserver(placeOverlays).observe(viewportContainer)
+  const overlays = new ResizeObserver(placeOverlays)
+  for (const observed of [viewportContainer, element('view-tools'), document.querySelector<HTMLElement>('.tools')!]) {
+    overlays.observe(observed)
+  }
   autosaver.state.subscribe(showSaveState)
   editQueue.state.subscribe(showSaveState)
   areaSaver.state.subscribe(showSaveState)
@@ -1132,12 +1135,23 @@ function actionModel(): ActionBarModel {
 
 /**
  * Keeps the overlays of the view apart: the action bar sits above the hint line,
- * however many lines it wraps to, and the tools on the left wrap before they reach
- * the view tools on the right.
+ * however many lines it wraps to, the tools on the left wrap before they reach
+ * the view tools on the right, and the bars in the middle sit below the view tools
+ * and right of the tools when those reach as low.
  */
 function placeOverlays() {
+  const viewTools = element('view-tools')
+  const tools = document.querySelector<HTMLElement>('.tools')!
   viewportContainer.style.setProperty('--hint-height', hint.offsetHeight + 'px')
-  viewportContainer.style.setProperty('--view-tools-width', element('view-tools').offsetWidth + 'px')
+  // The view tools wrap within a wide box, so their width is how far their groups reach to the left.
+  const groups = [...viewTools.children] as HTMLElement[]
+  const reach = viewTools.offsetWidth - Math.min(...groups.map(group => group.offsetLeft))
+  viewportContainer.style.setProperty('--view-tools-width', reach + 'px')
+  const viewToolsBottom = viewTools.offsetTop + viewTools.offsetHeight
+  viewportContainer.style.setProperty('--view-tools-bottom', viewToolsBottom + 'px')
+  // The bars in the middle start below the view tools, so they only make room for tools reaching lower.
+  const toolsBelow = tools.offsetTop + tools.offsetHeight > viewToolsBottom
+  viewportContainer.style.setProperty('--tools-right', toolsBelow ? tools.offsetLeft + tools.offsetWidth + 'px' : '0px')
 }
 
 /** One line at the bottom of the view with what the mouse and keys do right now. */
@@ -2853,7 +2867,7 @@ async function removeEntry(entry: PlotEntry) {
 }
 
 function fillColorOptions(dataset: Cloud) {
-  color.replaceChildren(new Option('Labels of the edited field', 'labels'), new Option('Solid grey', 'grey'))
+  color.replaceChildren(new Option('Edited labels', 'labels'), new Option('Solid grey', 'grey'))
   if (dataset.hasRgb) color.add(new Option('RGB', 'rgb'))
   for (const field of dataset.fields) color.add(new Option(field.name, String(field.id)))
 }

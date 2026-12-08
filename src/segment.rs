@@ -135,7 +135,7 @@ pub enum SegmentError {
     Failed(String),
 }
 
-pub const NOT_RUNNING: &str = "The SNAP service isn't running. The server starts it once it is set up as described in sam/README.md; it may still be loading.";
+pub const NOT_RUNNING: &str = "The Segment tool is off: it needs the SNAP service, which runs on an NVIDIA GPU and isn't running. sam/README.md says how to set it up. Right after the server starts, it may still be loading.";
 
 /// What the service needs to know about a plot.
 pub struct PlotPoints<'a> {

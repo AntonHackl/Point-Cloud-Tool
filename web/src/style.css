@@ -58,7 +58,8 @@ kbd {
 .topbar {
   height: var(--topbar);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  /* The controls on the right never shrink; the plot name gives way first. */
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   gap: 1rem;
   padding: 0 12px;
@@ -77,6 +78,8 @@ kbd {
 .mode-tabs button[aria-selected="true"] { background: #21403e; color: var(--accent); }
 .mode select { max-width: 14rem; }
 .top-status { display: flex; align-items: center; justify-content: flex-end; gap: .4rem; }
+.top-status > * { flex: none; }
+#point-count { white-space: nowrap; }
 .review-progress { display: flex; align-items: center; gap: .45rem; margin-right: .4rem; color: var(--muted); font-size: .85rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .progress-bar { width: 4.5rem; height: 5px; border-radius: 3px; background: #24343c; overflow: hidden; }
 .progress-bar > span { display: block; height: 100%; width: 0; background: var(--accent); }
@@ -168,27 +171,34 @@ kbd {
 #viewport .viewport-crosshair { inset: auto; z-index: 1; pointer-events: none; image-rendering: pixelated; }
 .empty { position: absolute; z-index: 1; inset: 0; display: grid; place-items: center; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
 .tools, .view-tools, .notices, .bottom, .hint, .frame-rate { position: absolute; z-index: 2; }
-.tools, .view-tools {
-  top: 10px;
+.tools, .view-tools, .view-group {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.tools, .view-tools { top: 10px; }
+/* The view tools are two bars side by side, so they can stack when the view is narrow. */
+.tools, .view-group {
   padding: 4px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: rgb(20 32 38 / .92);
 }
-.tools { left: 10px; flex-wrap: wrap; max-width: calc(100% - var(--view-tools-width, 0px) - 30px); }
-.view-tools { right: 10px; }
+/* The tools on the left keep room for their widest button; the view tools wrap before they reach them. */
+.tools { left: 10px; flex-wrap: wrap; min-width: var(--tools-min); max-width: max(var(--tools-min), calc(100% - var(--view-tools-width, 0px) - 30px)); }
+.view-tools { right: 10px; flex-wrap: wrap; justify-content: flex-end; max-width: calc(100% - var(--tools-min) - 30px); pointer-events: none; }
+.view-group { flex-wrap: wrap; justify-content: flex-end; pointer-events: auto; }
+#viewport { --tools-min: 11.6rem; }
 .tools [aria-pressed="true"] { background: var(--selection); border-color: var(--selection); color: #3a0b25; }
 .brush-size { display: flex; align-items: center; gap: .4rem; padding: 0 .3rem; color: var(--muted); font-size: .85rem; }
 .brush-size[hidden] { display: none; }
-.brush-size input { width: 7rem; accent-color: var(--selection); }
-.brush-size output { min-width: 3.2rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
+.brush-size { flex: 1 1 auto; min-width: 0; }
+.brush-size input { flex: 1 1 7rem; width: 7rem; min-width: 3rem; accent-color: var(--selection); }
+.brush-size output { min-width: 3.2rem; color: #e6eef2; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .color-control { display: flex; align-items: center; gap: .4rem; padding-left: .3rem; color: var(--muted); font-size: .85rem; }
-.color-control select { max-width: 11rem; }
+.color-control select { max-width: 9.5rem; }
 .point-size { display: flex; align-items: center; gap: .4rem; padding: 0 .3rem; color: var(--muted); font-size: .85rem; }
-.point-size input { width: 6rem; accent-color: var(--accent); }
+.point-size input { width: 5rem; accent-color: var(--accent); }
 .point-size[hidden] { display: none; }
 .split-button { display: flex; }
 .split-button > button:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
@@ -205,7 +215,20 @@ kbd {
 .point-size output { min-width: 2.8rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
 /* While the history drawer is open, the bars in the middle center on the space left of it. */
 .history-open { --drawer-space: calc(20rem + 20px); }
-.notices { top: 60px; left: calc((100% - var(--drawer-space, 0px)) / 2); transform: translateX(-50%); display: grid; gap: 6px; width: min(34rem, max(16rem, calc(100% - 32px - var(--drawer-space, 0px)))); pointer-events: none; }
+/*
+ * The chips and the edit bar sit below the view tools, centered, but move right of
+ * the tools on the left when the view is too narrow to center them beside those.
+ */
+.notices {
+  --notices-width: min(34rem, max(16rem, calc(100% - 32px - var(--drawer-space, 0px))), calc(100% - var(--tools-right, 0px) - 20px - var(--drawer-space, 0px)));
+  top: calc(var(--view-tools-bottom, 53px) + 7px);
+  left: max(calc((100% - var(--drawer-space, 0px)) / 2), calc(var(--tools-right, 0px) + 10px + var(--notices-width) / 2));
+  transform: translateX(-50%);
+  display: grid;
+  gap: 6px;
+  width: var(--notices-width);
+  pointer-events: none;
+}
 .notices > * { pointer-events: auto; }
 .status, .gpu-warning { padding: .5rem .75rem; border-radius: 6px; background: #20303a; overflow-wrap: anywhere; }
 .status:empty { display: none; }
@@ -239,7 +262,7 @@ kbd {
 .history-drawer {
   position: absolute;
   z-index: 2;
-  top: 56px;
+  top: calc(var(--view-tools-bottom, 51px) + 5px);
   right: 10px;
   bottom: 40px;
   width: min(20rem, calc(100% - 20px));
@@ -387,6 +410,11 @@ button.danger { color: var(--error); background: var(--error-bg); border-color: 
 .class-editor select { width: auto; padding: .3rem .4rem; }
 .form-error { color: #ffb4a8; min-height: 1.2em; margin: .5rem 0 0; }
 .form-error:empty { display: none; }
+
+/* On smaller screens the top bar drops the point count, the progress bar and a label, so the plot name stays readable. */
+@media (max-width: 1240px) {
+  #point-count, .progress-bar, .palette-label { display: none; }
+}
 
 @media (max-width: 900px) {
   .topbar { grid-template-columns: minmax(0, 1fr) auto; height: auto; padding: 8px 12px; }

@@ -1,0 +1,97 @@
+# Builds the Windows zip: the server with the viewer next to it, started with a double-click.
+# It runs on GitHub's machines, not locally:
+# - Every push to main (a merged pull request) builds the zip and keeps it for a week as a build
+#   artifact, so a broken Windows build shows up right away. No release is made.
+# - A tag such as v0.1.0 on a commit of main makes a draft release with the zip. A tag on a
+#   commit that isn't on main fails before anything is built.
+# - Running it by hand (Actions → Windows release → Run workflow) builds the zip as an artifact.
+#
+# Example plots: when a release named `sample-data` has a `samples.zip`, its contents go into
+# the `samples` folder of the zip, which the tool lists in its library. The data must allow
+# redistribution, with its licence and attribution in the folder's manifest.json.
+name: Windows release
+
+on:
+  push:
+    branches: [main]
+    tags: ['v*']
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    env:
+      # Opens the browser on start and keeps the window open after an error (src/main.rs).
+      POINT_CLOUD_RELEASE: '1'
+      # No Visual C++ runtime to install on the user's machine.
+      RUSTFLAGS: -C target-feature=+crt-static
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          # The whole history, to check that a tag is on main.
+          fetch-depth: 0
+      - name: Check that the tag is on main
+        if: github.ref_type == 'tag'
+        run: |
+          git fetch origin main
+          if ! git merge-base --is-ancestor "$GITHUB_SHA" origin/main; then
+            echo "::error::$GITHUB_REF_NAME is not on main. Releases are made only from main."
+            exit 1
+          fi
+        shell: bash
+
+      - uses: pnpm/action-setup@v4
+        with:
+          package_json_file: web/package.json
+      - uses: actions/setup-node@v4
+        with:
+          node-version: 24
+          cache: pnpm
+          cache-dependency-path: web/pnpm-lock.yaml
+      - name: Build the viewer
+        run: |
+          pnpm --dir web install --frozen-lockfile
+          pnpm --dir web test
+          pnpm --dir web build
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Build the server
+        run: cargo build --release --locked
+
+      - name: Package
+        shell: pwsh
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $name = if ($env:GITHUB_REF_TYPE -eq 'tag') { "point-cloud-tool-$env:GITHUB_REF_NAME-windows" } else { 'point-cloud-tool-windows' }
+          $dir = "package/$name"
+          New-Item -ItemType Directory "$dir/web" | Out-Null
+          Copy-Item target/release/point-cloud-tool.exe $dir
+          Copy-Item -Recurse web/dist "$dir/web/dist"
+          Copy-Item packaging/windows/README.txt "$dir/README.txt"
+          gh release download sample-data --pattern samples.zip --dir package 2>$null
+          # Without that release gh fails, which must not fail the step.
+          $global:LASTEXITCODE = 0
+          if (Test-Path package/samples.zip) {
+            Expand-Archive package/samples.zip "$dir/samples"
+          } else {
+            Write-Host 'No sample-data release: the zip has no example plots.'
+          }
+          Compress-Archive "$dir" "package/$name.zip"
+          "NAME=$name" >> $env:GITHUB_ENV
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ env.NAME }}
+          path: package/${{ env.NAME }}/
+          retention-days: 7
+
+      - name: Draft the release
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "${{ github.ref_name }}" "package/${{ env.NAME }}.zip" --draft --title "${{ github.ref_name }}" --generate-notes

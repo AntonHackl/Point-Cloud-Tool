@@ -2,6 +2,10 @@
 
 Local browser viewer for inspecting LAS and LAZ point clouds. Colors and instance selection are independent, so you can select an instance while looking at RGB or any other scalar field.
 
+## Download for Windows
+
+Download the zip from the latest [release](https://github.com/AntonHackl/Point-Cloud-Tool/releases), unzip it and double-click `point-cloud-tool.exe`. The viewer opens in the browser; `README.txt` in the zip explains the rest. Nothing else needs to be installed. The Segment tool isn't included, because SNAP needs an NVIDIA GPU and a Python setup (see [sam/README.md](sam/README.md)).
+
 ## Build and run on Windows
 
 Install the stable MSVC Rust toolchain with [rustup](https://rustup.rs/), Visual Studio C++ Build Tools with a Windows SDK, Node.js 22.12 or newer, and pnpm 11.25.0 (`npm install --global pnpm@11.25.0`). From the repository root run:
@@ -38,8 +42,11 @@ A library folder can hold a `manifest.json` that names its subfolders and their 
 
 ```json
 { "lautx": { "name": "LAUTx", "domain": "forest, handheld scanner", "licence": "CC BY 4.0",
-             "classification": { "2": "non-tree", "3": "unlabelled", "4": "tree" } } }
+             "classification": { "2": "non-tree", "3": "unlabelled", "4": "tree" },
+             "unassigned": { "instance_id": 0 } } }
 ```
+
+`unassigned` names, per integer field, the label of points that belong to no instance, such as ground points with instance 0. Those points show as unassigned, can't be selected as an instance, and stay out of review and the neighbour list. A file that declares a no-data value for the field in its Extra Bytes keeps its own, and an exported LAZ declares the value, so it reads the same without the manifest.
 
 ### Editing
 
@@ -107,6 +114,12 @@ The server binds to loopback and keeps one plot in memory; opening another plot 
 ## Development
 
 Run `cargo run --release` at the repository root and `pnpm --dir web dev` in a second terminal for Vite hot reload. Use the localhost URL printed by Vite. The server and Vite read `POINT_CLOUD_PORT` (default 3000) and `POINT_CLOUD_WEB_PORT` (default 5173); `scripts/t3-worktree-setup.ps1` gives each git worktree its own pair, see [AGENTS.md](AGENTS.md). Run `cargo test` for server checks (it also regenerates the shared API types in `web/src/api-types`), `pnpm --dir web test` for viewer unit tests, and `pnpm --dir web build` for TypeScript and the production build.
+
+### Releases
+
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds the Windows zip: the server built with `POINT_CLOUD_RELEASE` set (it then opens the browser on start and keeps its window open after an error), `web/dist`, and [`packaging/windows/README.txt`](packaging/windows/README.txt). It runs on GitHub, not locally. Every push to main (a merged pull request) builds the zip and keeps it for a week as a build artifact, without a release. A tag such as `v0.1.0` on a commit of main makes a draft release with the zip; a tag on any other commit fails. To release: merge into main, then `git tag v0.1.0 origin/main` and `git push origin v0.1.0`, check the draft on GitHub and publish it. Example plots come from `samples.zip` in a release named `sample-data`, if it exists, and go into a `samples` folder next to the program, which the library lists. Only include data whose licence allows sharing it, and give its licence and source in the folder's `manifest.json`.
+
+Without `POINT_CLOUD_PORT`, the server takes port 3000, or the next free one when another program has it. When the tool itself already runs at 3000, a second start opens the browser there and exits, so two servers never edit the same plots. `POINT_CLOUD_BROWSER=off` keeps a release build from opening the browser.
 
 ## Milestone 1 benchmark
 
