@@ -605,10 +605,10 @@ impl Cloud {
 
     #[cfg(test)]
     pub fn from_project(source: &Path, id: u64, name: String) -> Result<Self, String> {
-        let (manifest, laz) = crate::project::read(source, &std::env::temp_dir())?;
-        let mut cloud = Self::from_source(laz, id, name)?;
-        manifest.validate_fields(cloud.fields.len())?;
-        cloud.meta.project = Some(manifest);
+        let project = crate::project::read(source, &std::env::temp_dir())?;
+        let mut cloud = Self::from_source(project.cloud, id, name)?;
+        project.manifest.validate_fields(cloud.fields.len())?;
+        cloud.meta.project = Some(project.manifest);
         Ok(cloud)
     }
 
@@ -616,10 +616,11 @@ impl Cloud {
         &self,
         edits: Vec<FieldEdits>,
         manifest: &crate::project::ProjectManifest,
+        areas: &[(crate::area::SavedArea, Vec<u8>)],
     ) -> Result<tempfile::NamedTempFile, String> {
         manifest.validate_fields(self.fields.len())?;
         let laz = self.export_laz(edits, None)?;
-        crate::project::write(laz.path(), manifest)
+        crate::project::write(laz.path(), manifest, areas)
     }
 
     fn reserved_tree_values(&self, id: usize) -> Option<(HashSet<i128>, Option<i128>)> {
@@ -1164,6 +1165,7 @@ mod tests {
                     assignments: assignments.into(),
                 }],
                 &manifest,
+                &[],
             )
             .unwrap();
 

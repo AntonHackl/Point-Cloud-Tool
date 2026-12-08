@@ -3,6 +3,7 @@ import type { CameraView } from "./CameraView";
 import type { FieldInfo } from "./FieldInfo";
 import type { HistoryInfo } from "./HistoryInfo";
 import type { ProjectManifest } from "./ProjectManifest";
+import type { SavedArea } from "./SavedArea";
 
 /**
  * Everything the viewer needs to open a plot.
@@ -29,6 +30,10 @@ areaPoints: number | null,
  * Where the viewer's camera was last.
  */
 camera: CameraView | null, 
+/**
+ * Areas saved under a name, oldest first.
+ */
+areas: Array<SavedArea>, 
 /**
  * Class names from the library's manifest, by field name and label.
  */

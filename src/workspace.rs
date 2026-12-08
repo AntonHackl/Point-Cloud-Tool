@@ -7,6 +7,8 @@
 //!   session.json   editing mode, selected field, review progress, class lists
 //!   area.bin       the points the viewer works on, if it isolated part of the plot
 //!   camera.json    where the viewer's camera was
+//!   areas/         areas saved under a name: index.json lists them, <id>.bin holds
+//!                  each one's points in the format of area.bin
 //!   history.log    append-only edit operations
 //!   history.before-compact.log   the history log before it was last compacted
 //!   edits.v1.log   the edit log of earlier versions, kept after moving it into history.log
@@ -27,7 +29,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    area::{self, CameraView},
+    area::{self, AREA_MAGIC, CameraView, MAX_SAVED_AREAS, RenameArea, SaveArea, SavedArea},
     cloud::{Cloud, FieldEdits, FieldInfo, fingerprint},
     edits::{
         self, EditError, EditKind, EditOperation, EditState, HistoryInfo, LOG_MAGIC, LabelEntry,
@@ -41,9 +43,9 @@ const INFO: &str = "plot.json";
 const SESSION: &str = "session.json";
 const LOG: &str = "history.log";
 const AREA: &str = "area.bin";
-/// Starts `area.bin`, followed by the area's ranges (see `area.rs`).
-const AREA_MAGIC: &[u8; 8] = b"PCTAREA1";
 const CAMERA: &str = "camera.json";
+const AREAS: &str = "areas";
+const AREAS_INDEX: &str = "index.json";
 /// The history log as it was before the last compaction.
 const COMPACT_BACKUP: &str = "history.before-compact.log";
 /// The edit log of earlier versions. Opening a plot moves it into the history log
@@ -102,6 +104,8 @@ pub struct PlotDetails {
     pub area_points: Option<u32>,
     /// Where the viewer's camera was last.
     pub camera: Option<CameraView>,
+    /// Areas saved under a name, oldest first.
+    pub areas: Vec<SavedArea>,
     /// Class names from the library's manifest, by field name and label.
     pub class_names: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
@@ -189,6 +193,41 @@ fn read_view_file<T>(path: &Path, decode: impl FnOnce(&[u8]) -> Result<T, String
             let _ = std::fs::rename(path, damaged);
         })
         .ok()
+}
+
+/// Why a saved area could not be read or changed.
+#[derive(Debug)]
+pub enum AreaError {
+    Missing(String),
+    Conflict(String),
+    Invalid(String),
+    Internal(String),
+}
+
+fn saved_area_file(id: u32) -> String {
+    format!("{id}.bin")
+}
+
+/// The ranges of an area file (`area.bin` or a saved area), checked against the plot.
+fn decode_area(bytes: &[u8], point_count: usize) -> Result<(Vec<u8>, u32), String> {
+    let ranges = bytes.strip_prefix(AREA_MAGIC).ok_or("Unknown format.")?;
+    Ok((ranges.to_vec(), area::validate(ranges, point_count)?))
+}
+
+fn encode_area(ranges: &[u8]) -> Vec<u8> {
+    [&AREA_MAGIC[..], ranges].concat()
+}
+
+/// Writes saved areas into a plot's `areas` folder.
+fn write_saved_areas(directory: &Path, areas: &[(SavedArea, Vec<u8>)]) -> Result<(), String> {
+    let folder = directory.join(AREAS);
+    std::fs::create_dir_all(&folder).map_err(|error| error.to_string())?;
+    for (area, ranges) in areas {
+        write_atomic(&folder.join(saved_area_file(area.id)), &encode_area(ranges))?;
+    }
+    let index: Vec<_> = areas.iter().map(|(area, _)| area.clone()).collect();
+    let bytes = serde_json::to_vec(&index).map_err(|error| error.to_string())?;
+    write_atomic(&folder.join(AREAS_INDEX), &bytes)
 }
 
 /// Writes the history log of a plot without one: empty, or with the edits of an
@@ -327,11 +366,11 @@ impl Workspaces {
         name: String,
         kind: Import,
     ) -> Result<(String, bool), String> {
-        let (laz, manifest) = match kind {
-            Import::Cloud => (None, None),
+        let (laz, manifest, areas) = match kind {
+            Import::Cloud => (None, None, Vec::new()),
             Import::Project => {
-                let (manifest, laz) = crate::project::read(file, &self.root)?;
-                (Some(laz), Some(manifest))
+                let project = crate::project::read(file, &self.root)?;
+                (Some(project.cloud), Some(project.manifest), project.areas)
             }
         };
         let source = laz.as_ref().map_or(file, |laz| laz.path());
@@ -357,6 +396,7 @@ impl Workspaces {
                 .map_err(|error| error.to_string())?,
         }
         let cloud = Cloud::open(staging.path().join(SOURCE), 0, name.clone())?;
+        let point_count = cloud.meta.point_count;
         let session = match manifest {
             Some(manifest) => {
                 manifest.validate_fields(cloud.field_count())?;
@@ -375,6 +415,14 @@ impl Workspaces {
         let write = |file: &str, bytes: Vec<u8>| {
             std::fs::write(staging.path().join(file), bytes).map_err(|error| error.to_string())
         };
+        for (area, ranges) in &areas {
+            if area::validate(ranges, point_count)? != area.points {
+                return Err(format!("Saved area {:?} doesn't fit the cloud.", area.name));
+            }
+        }
+        if !areas.is_empty() {
+            write_saved_areas(staging.path(), &areas)?;
+        }
         if let Some(session) = session {
             write(
                 SESSION,
@@ -430,6 +478,7 @@ struct PlotState {
     /// The area's ranges and how many points they hold.
     area: Option<(Vec<u8>, u32)>,
     camera: Option<CameraView>,
+    saved: Vec<SavedArea>,
 }
 
 impl Plot {
@@ -447,10 +496,16 @@ impl Plot {
         let point_count = cloud.meta.point_count;
         // The area and the camera only restore the view, so a damaged file is set aside, not fatal.
         let area = read_view_file(&directory.join(AREA), |bytes| {
-            let ranges = bytes.strip_prefix(AREA_MAGIC).ok_or("Unknown format.")?;
-            Ok((ranges.to_vec(), area::validate(ranges, point_count)?))
+            decode_area(bytes, point_count)
         });
         let camera = read_view_file(&directory.join(CAMERA), CameraView::decode);
+        let saved = read_view_file(&directory.join(AREAS).join(AREAS_INDEX), |bytes| {
+            let saved: Vec<SavedArea> =
+                serde_json::from_slice(bytes).map_err(|error| error.to_string())?;
+            area::validate_saved(&saved)?;
+            Ok(saved)
+        })
+        .unwrap_or_default();
         let log_path = directory.join(LOG);
         if !log_path.exists() {
             migrate_legacy_log(&cloud, &directory)
@@ -489,6 +544,7 @@ impl Plot {
                 session,
                 area,
                 camera,
+                saved,
             }),
         })
     }
@@ -513,6 +569,7 @@ impl Plot {
             resumed,
             area_points: state.area.as_ref().map(|(_, points)| *points),
             camera: state.camera,
+            areas: state.saved.clone(),
             class_names: Default::default(),
         }
     }
@@ -548,6 +605,146 @@ impl Plot {
         write_atomic(&self.directory.join(CAMERA), &bytes)?;
         state.camera = Some(camera);
         Ok(())
+    }
+
+    /// The points of a saved area, as ranges.
+    pub fn saved_area(&self, id: u32) -> Result<Vec<u8>, AreaError> {
+        if !self.state().saved.iter().any(|area| area.id == id) {
+            return Err(AreaError::Missing(format!("There is no saved area {id}.")));
+        }
+        let path = self.directory.join(AREAS).join(saved_area_file(id));
+        let bytes = std::fs::read(&path).map_err(|error| AreaError::Internal(error.to_string()))?;
+        decode_area(&bytes, self.cloud.meta.point_count)
+            .map(|(ranges, _)| ranges)
+            .map_err(|error| AreaError::Internal(format!("Saved area {id} is damaged: {error}")))
+    }
+
+    /// Saves the current area under a name. With `replace`, the current area replaces
+    /// that saved area's points, name, and camera instead.
+    pub fn save_area(
+        &self,
+        request: SaveArea,
+        replace: Option<u32>,
+    ) -> Result<SavedArea, AreaError> {
+        let name = area::area_name(&request.name).map_err(AreaError::Invalid)?;
+        request.camera.validate().map_err(AreaError::Invalid)?;
+        let mut state = self.state();
+        let Some((ranges, points)) = state.area.clone() else {
+            return Err(AreaError::Conflict(
+                "There is no area to save: isolate part of the plot first.".into(),
+            ));
+        };
+        let time = now();
+        let area = match replace {
+            Some(id) => {
+                let old = state
+                    .saved
+                    .iter()
+                    .find(|area| area.id == id)
+                    .ok_or_else(|| AreaError::Missing(format!("There is no saved area {id}.")))?;
+                SavedArea {
+                    id,
+                    name,
+                    camera: request.camera,
+                    points,
+                    created_at: old.created_at,
+                    updated_at: time,
+                }
+            }
+            None => {
+                if state.saved.len() >= MAX_SAVED_AREAS {
+                    return Err(AreaError::Conflict(format!(
+                        "A plot keeps at most {MAX_SAVED_AREAS} saved areas; delete one first."
+                    )));
+                }
+                let id = state
+                    .saved
+                    .iter()
+                    .map(|area| area.id)
+                    .max()
+                    .map_or(1, |id| id + 1);
+                SavedArea {
+                    id,
+                    name,
+                    camera: request.camera,
+                    points,
+                    created_at: time,
+                    updated_at: time,
+                }
+            }
+        };
+        let folder = self.directory.join(AREAS);
+        std::fs::create_dir_all(&folder).map_err(|error| AreaError::Internal(error.to_string()))?;
+        write_atomic(
+            &folder.join(saved_area_file(area.id)),
+            &encode_area(&ranges),
+        )
+        .map_err(AreaError::Internal)?;
+        let mut saved = state.saved.clone();
+        match saved.iter_mut().find(|entry| entry.id == area.id) {
+            Some(entry) => *entry = area.clone(),
+            None => saved.push(area.clone()),
+        }
+        self.write_saved_index(&saved)?;
+        state.saved = saved;
+        Ok(area)
+    }
+
+    pub fn rename_area(&self, id: u32, request: RenameArea) -> Result<SavedArea, AreaError> {
+        let name = area::area_name(&request.name).map_err(AreaError::Invalid)?;
+        let mut state = self.state();
+        let mut saved = state.saved.clone();
+        let area = saved
+            .iter_mut()
+            .find(|area| area.id == id)
+            .ok_or_else(|| AreaError::Missing(format!("There is no saved area {id}.")))?;
+        area.name = name;
+        let area = area.clone();
+        self.write_saved_index(&saved)?;
+        state.saved = saved;
+        Ok(area)
+    }
+
+    pub fn delete_saved_area(&self, id: u32) -> Result<(), AreaError> {
+        let mut state = self.state();
+        if !state.saved.iter().any(|area| area.id == id) {
+            return Err(AreaError::Missing(format!("There is no saved area {id}.")));
+        }
+        let saved: Vec<_> = state
+            .saved
+            .iter()
+            .filter(|area| area.id != id)
+            .cloned()
+            .collect();
+        self.write_saved_index(&saved)?;
+        state.saved = saved;
+        let _ = std::fs::remove_file(self.directory.join(AREAS).join(saved_area_file(id)));
+        Ok(())
+    }
+
+    fn write_saved_index(&self, saved: &[SavedArea]) -> Result<(), AreaError> {
+        let bytes =
+            serde_json::to_vec(saved).map_err(|error| AreaError::Internal(error.to_string()))?;
+        write_atomic(&self.directory.join(AREAS).join(AREAS_INDEX), &bytes)
+            .map_err(AreaError::Internal)
+    }
+
+    /// Every saved area with its points, for a project file. Damaged ones are left out.
+    fn saved_areas_with_points(&self) -> Vec<(SavedArea, Vec<u8>)> {
+        let saved = self.state().saved.clone();
+        saved
+            .into_iter()
+            .filter_map(|area| match self.saved_area(area.id) {
+                Ok(ranges) => Some((area, ranges)),
+                Err(error) => {
+                    eprintln!(
+                        "Leaving saved area {} out of the project: {error:?}",
+                        area.id
+                    );
+                    None
+                }
+            })
+            .collect()
     }
 
     pub fn name(&self) -> &str {
@@ -730,7 +927,8 @@ impl Plot {
 
     pub fn export_project(&self) -> Result<tempfile::NamedTempFile, String> {
         let session = self.session().unwrap_or_default();
-        self.cloud.save_project(self.edits(), &session)
+        self.cloud
+            .save_project(self.edits(), &session, &self.saved_areas_with_points())
     }
 }
 
@@ -1442,6 +1640,99 @@ mod tests {
         drop(plot);
         assert!(!directory.join(AREA).exists());
         assert!(workspaces.open(&id).unwrap().area().is_none());
+    }
+
+    #[test]
+    fn saves_areas_under_a_name_and_carries_them_into_projects() {
+        let (directory, workspaces, id, _) = workspace(&[1, 2, 3, 4, 5]);
+        let camera = CameraView {
+            position: [1.0, 2.0, 3.0],
+            target: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let request = |name: &str| SaveArea {
+            name: name.into(),
+            camera,
+        };
+        let ranges = |pairs: &[u32]| {
+            pairs
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let plot = workspaces.open(&id).unwrap();
+        // Without an area there is nothing to save.
+        assert!(matches!(
+            plot.save_area(request("a"), None),
+            Err(AreaError::Conflict(_))
+        ));
+        plot.set_area(Some(ranges(&[0, 2]))).unwrap();
+        assert!(matches!(
+            plot.save_area(request("  "), None),
+            Err(AreaError::Invalid(_))
+        ));
+        let first = plot.save_area(request(" corner "), None).unwrap();
+        assert_eq!(
+            (first.id, first.name.as_str(), first.points),
+            (1, "corner", 2)
+        );
+        plot.set_area(Some(ranges(&[3, 2]))).unwrap();
+        let second = plot.save_area(request("edge"), None).unwrap();
+        assert_eq!(second.id, 2);
+        plot.rename_area(
+            1,
+            RenameArea {
+                name: "NE corner".into(),
+            },
+        )
+        .unwrap();
+        // Replacing keeps the id and the creation time.
+        plot.set_area(Some(ranges(&[1, 3]))).unwrap();
+        let replaced = plot.save_area(request("edge"), Some(2)).unwrap();
+        assert_eq!(
+            (replaced.id, replaced.points, replaced.created_at),
+            (2, 3, second.created_at)
+        );
+        assert!(matches!(plot.saved_area(9), Err(AreaError::Missing(_))));
+        drop(plot);
+
+        let plot = workspaces.open(&id).unwrap();
+        let names: Vec<_> = plot
+            .details(false)
+            .areas
+            .into_iter()
+            .map(|area| area.name)
+            .collect();
+        assert_eq!(names, ["NE corner", "edge"]);
+        assert_eq!(plot.saved_area(1).unwrap(), ranges(&[0, 2]));
+        assert_eq!(plot.saved_area(2).unwrap(), ranges(&[1, 3]));
+
+        // A project carries the saved areas into a new workspace.
+        let project = plot.export_project().unwrap();
+        let other = Workspaces::new(directory.path().join("other")).unwrap();
+        let (copy, _) = other
+            .import(project.path(), "trees.pctproject".into(), Import::Project)
+            .unwrap();
+        let copy = other.open(&copy).unwrap();
+        assert_eq!(copy.details(false).areas, plot.details(false).areas);
+        assert_eq!(copy.saved_area(2).unwrap(), ranges(&[1, 3]));
+
+        plot.delete_saved_area(1).unwrap();
+        assert!(matches!(
+            plot.delete_saved_area(1),
+            Err(AreaError::Missing(_))
+        ));
+        drop(plot);
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(plot.details(false).areas.len(), 1);
+        assert!(
+            !workspaces
+                .root()
+                .join(&id)
+                .join(AREAS)
+                .join("1.bin")
+                .exists()
+        );
     }
 
     #[test]

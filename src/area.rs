@@ -9,6 +9,9 @@
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
+/// Starts a file holding an area's ranges, such as `area.bin`.
+pub const AREA_MAGIC: &[u8; 8] = b"PCTAREA1";
+
 /// Where the camera was, in the coordinates of `…/positions` (relative to the
 /// center of the file's bounds).
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize, TS)]
@@ -27,6 +30,12 @@ impl CameraView {
     pub fn decode(bytes: &[u8]) -> Result<Self, String> {
         let view: Self =
             serde_json::from_slice(bytes).map_err(|error| format!("Invalid camera: {error}"))?;
+        view.validate()?;
+        Ok(view)
+    }
+
+    pub fn validate(&self) -> Result<(), String> {
+        let view = self;
         let values = view
             .position
             .iter()
@@ -47,8 +56,76 @@ impl CameraView {
         if view.position == view.target {
             return Err("The camera is at its orbit point.".into());
         }
-        Ok(view)
+        Ok(())
     }
+}
+
+/// The most saved areas a plot keeps.
+pub const MAX_SAVED_AREAS: usize = 200;
+const MAX_AREA_NAME: usize = 80;
+
+/// An area saved under a name, to go back to: its points (`GET …/areas/{id}`) and
+/// where the camera was.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct SavedArea {
+    pub id: u32,
+    pub name: String,
+    pub camera: CameraView,
+    /// How many points the area holds.
+    pub points: u32,
+    /// Milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub created_at: u64,
+    /// When its points were last replaced, in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub updated_at: u64,
+}
+
+/// Saves the current area under a name, or replaces a saved area's points with it.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct SaveArea {
+    pub name: String,
+    pub camera: CameraView,
+}
+
+/// Renames a saved area.
+#[derive(Debug, Clone, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct RenameArea {
+    pub name: String,
+}
+
+/// Trims a saved area's name and checks it.
+pub fn area_name(name: &str) -> Result<String, String> {
+    let name = name.trim();
+    if name.is_empty() || name.chars().count() > MAX_AREA_NAME || name.chars().any(char::is_control)
+    {
+        return Err(format!(
+            "An area's name must have 1 to {MAX_AREA_NAME} characters and no line breaks."
+        ));
+    }
+    Ok(name.to_owned())
+}
+
+/// Checks a list of saved areas, as stored in a workspace or a project.
+pub fn validate_saved(areas: &[SavedArea]) -> Result<(), String> {
+    if areas.len() > MAX_SAVED_AREAS {
+        return Err("There are too many saved areas.".into());
+    }
+    let mut ids = std::collections::HashSet::new();
+    for area in areas {
+        area_name(&area.name)?;
+        area.camera.validate()?;
+        if !ids.insert(area.id) {
+            return Err(format!("Saved area {} appears twice.", area.id));
+        }
+    }
+    Ok(())
 }
 
 /// Checks ranges for a plot of `point_count` points and returns how many points
@@ -106,6 +183,14 @@ mod tests {
         assert!(validate(&ranges(&[(0, 0)]), 10).is_err());
         assert!(validate(&ranges(&[(8, 3)]), 10).is_err());
         assert!(validate(&ranges(&[(u32::MAX, 1)]), 10).is_err());
+    }
+
+    #[test]
+    fn checks_saved_area_names() {
+        assert_eq!(area_name("  NE corner ").unwrap(), "NE corner");
+        assert!(area_name("   ").is_err());
+        assert!(area_name("two\nlines").is_err());
+        assert!(area_name(&"x".repeat(81)).is_err());
     }
 
     #[test]

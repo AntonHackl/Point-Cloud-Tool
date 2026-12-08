@@ -102,6 +102,17 @@ kbd {
 .menu-list button { justify-content: flex-start; border: 0; background: none; padding: .45rem .6rem; }
 .menu-list button:not(:disabled):hover { background: #24363e; }
 .menu-list hr { width: 100%; border: 0; border-top: 1px solid var(--line); margin: 4px 0; }
+.menu-list button kbd { margin-left: auto; }
+.areas-menu { min-width: 17rem; max-width: min(24rem, calc(100vw - 32px)); max-height: min(60vh, 28rem); overflow-y: auto; }
+/* An open menu or panel stays above the chips at the top of the view. */
+.view-tools:has(.menu-list:not([hidden])) { z-index: 3; }
+.area-row { display: flex; align-items: center; }
+.menu-list .area-go { flex: 1; min-width: 0; display: flex; justify-content: space-between; gap: .75rem; }
+.area-name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.area-points { color: var(--muted); font-variant-numeric: tabular-nums; }
+.area-go[aria-current="true"] .area-name::before { content: '● '; color: var(--accent); }
+.menu-list .area-row button:not(.area-go) { padding: .45rem; color: var(--muted); }
+.areas-empty { margin: .3rem .6rem; max-width: 16rem; color: var(--muted); font-size: .85rem; }
 
 /* Layout */
 .workspace { display: grid; grid-template-columns: 280px minmax(0, 1fr); height: calc(100dvh - var(--topbar)); }
