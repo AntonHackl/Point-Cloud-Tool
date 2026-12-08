@@ -23,10 +23,10 @@ function setup(groups: number[], names: string[], fetched?: Uint32Array, changed
     changed,
   }, 0)
   editing.reset({ field: 0, head: 0, commits: [], transaction: null })
-  const edit = (selection: Uint32Array, group: number, message: string, scope?: Uint32Array) => {
+  const edit = (selection: Uint32Array, group: number, message: string) => {
     const change = new Edit()
     change.assign(0, field, selection, group)
-    editing.edit(change, message, 'class', { selection, scope }, scope ? { selection: points(), scope } : undefined)
+    editing.edit(change, message, 'class', { selection })
     return change
   }
   return { field, sent, editing, edit, groups: () => [...field.groups] }
@@ -94,15 +94,26 @@ describe('Editing', () => {
     expect(sent).toEqual([])
   })
 
-  it('brings back the scope of each step', async () => {
+  it('changes the area back and forth only over the steps that changed it', async () => {
     const { editing, edit } = setup([1, 1, 2], ['a', 'b'])
-    const scope = points(0, 1)
-    editing.select({ selection: scope, scope }, { selection: points() }, 'Isolated')
-    edit(points(0), 2, 'inside', scope)
-    editing.select({ selection: points(), scope: points(0, 1, 2) }, { selection: points(), scope }, 'Extended')
-    expect((await editing.back())?.view).toEqual({ selection: points(), scope })
-    expect((await editing.back())?.view).toEqual({ selection: scope, scope })
-    expect((await editing.back())?.view).toEqual({ selection: points() })
+    const isolated = points(0, 1)
+    const extended = points(0, 1, 2)
+    editing.select({ selection: isolated }, { selection: points() }, 'Isolated', { after: isolated })
+    edit(points(0), 2, 'inside')
+    editing.select({ selection: points() }, { selection: points() }, 'Extended', { before: isolated, after: extended })
+    expect(await editing.back()).toMatchObject({ view: { selection: points() }, area: { from: extended, to: isolated } })
+    const edited = await editing.back()
+    expect(edited?.view).toEqual({ selection: isolated })
+    expect(edited).not.toHaveProperty('area')
+    expect(await editing.back()).toMatchObject({ view: { selection: points() }, area: { from: isolated, to: undefined } })
+    expect((await editing.forward())?.area).toEqual({ from: undefined, to: isolated })
+  })
+
+  it('leaves the area out of commits and discards', async () => {
+    const { editing, edit } = setup([1, 1, 2], ['a', 'b'])
+    editing.select({ selection: points(0) }, { selection: points() }, 'Isolated', { after: points(0) })
+    edit(points(0), 2, 'inside')
+    expect(await editing.discard()).not.toHaveProperty('area')
   })
 
   it('lists the points the open transaction changes, without ones changed back', async () => {

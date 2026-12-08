@@ -14,6 +14,7 @@ import { combineSelection, type SelectionOp } from './polygon'
 import { CONTEXT, VISIBLE } from './focus'
 import { choosePivot, DEPTH_PENALTY, PIVOT_MIN_POINT_SIZE, type PivotCandidate } from './pivot'
 import type { FarRange } from './far-limit'
+import type { CameraView } from './api-types/CameraView'
 
 export type Bounds = [[number, number, number], [number, number, number]]
 
@@ -562,6 +563,30 @@ export class Viewport {
 
   reset() {
     this.frame(new Vector3(), this.radius, new Vector3(1, -1, 0.8).normalize())
+  }
+
+  /** Where the camera is, for `setCameraView` to bring back. */
+  cameraView(): CameraView {
+    const [x, y, z, w] = this.viewRotation.toArray()
+    return {
+      position: this.camera.position.toArray(),
+      target: this.controls.target.toArray(),
+      rotation: [x, y, z, w],
+    }
+  }
+
+  /** Puts the camera back where `cameraView` found it. */
+  setCameraView(view: CameraView) {
+    const target = new Vector3(...view.target)
+    const offset = new Vector3(...view.position).sub(target)
+    const distance = offset.length()
+    if (!(distance > 0)) return
+    // As `frame` does, with the radius that puts the camera at this distance.
+    const fov = Math.atan(Math.tan(this.camera.fov * Math.PI / 360) * Math.min(1, this.camera.aspect))
+    this.frame(target, distance * Math.sin(fov) / 1.12, offset.normalize())
+    this.controls.minDistance = Math.min(this.radius / 80, distance)
+    this.viewRotation.fromArray(view.rotation).normalize()
+    this.draw()
   }
 
   focusTree(group: number) {

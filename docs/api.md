@@ -13,10 +13,18 @@ The server keeps every opened plot in a workspace under `POINT_CLOUD_DATA_DIR` (
   source.laz     the original file, never modified
   plot.json      name, fingerprint, creation time, point count
   session.json   editing mode, selected field, review progress, class lists
+  area.bin       the viewer's area, if it isolated part of the plot
+  camera.json    where the viewer's camera was
   history.log    append-only edit log
   history.before-compact.log   the edit log before it was last compacted
   edits.v1.log   the edit log of earlier versions, kept after moving it into history.log
 ```
+
+### Area and camera
+
+The area is the part of the plot the viewer works on (Shift+H): it shows those points and fades the rest into context. It belongs to the plot, not to a field's transaction, so commits don't end it. The server keeps it with the camera position so a reload brings both back; [`PlotDetails`](../web/src/api-types/PlotDetails.ts) `areaPoints` (null without an area) and `camera` say what is stored. Neither is part of the edit history or of projects, and discarding all edits or compacting the log leaves them as they are, since point indices never change.
+
+An area is sent as ranges: pairs of little-endian `u32`, the first point and the number of points, in increasing order. Ranges neither overlap nor touch and hold at least one point each, so every set of points has one encoding. Spatial cutouts are mostly long runs in record order, so this is smaller than a list of points. `area.bin` holds the ranges after the 8 bytes `PCTAREA1`. A damaged `area.bin` or `camera.json` is renamed to `*.damaged` when the plot opens, and the plot opens without it.
 
 ### Library
 
@@ -33,6 +41,10 @@ The plot ID is the first 16 hex characters of the SHA-256 fingerprint of the LAZ
 | `GET /api/plots/{id}` | [`PlotDetails`](../web/src/api-types/PlotDetails.ts), including the edit history |
 | `DELETE /api/plots/{id}` | 204. Deletes the workspace |
 | `PUT /api/plots/{id}/session` | Body: [`ProjectManifest`](../web/src/api-types/ProjectManifest.ts) JSON. 204. Last write wins |
+| `GET /api/plots/{id}/area` | The viewer's area as ranges (see [Area and camera](#area-and-camera)), `no-store`. 404 while it works on the whole plot |
+| `PUT /api/plots/{id}/area` | Body: the area as ranges. 204, or 400 for ranges that aren't canonical or name a point the plot doesn't have. Last write wins |
+| `DELETE /api/plots/{id}/area` | 204. The viewer works on the whole plot again |
+| `PUT /api/plots/{id}/camera` | Body: [`CameraView`](../web/src/api-types/CameraView.ts) JSON. 204. Last write wins |
 | `GET /api/plots/{id}/export.laz` | The original LAZ with all edits applied |
 | `GET /api/plots/{id}/project.pctproject` | A project: the edited LAZ and the session |
 

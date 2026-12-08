@@ -7,27 +7,36 @@ import { forEachPoint } from './point-history'
 /** The kind of edit a step made, for the transaction's summary. */
 export type EditTool = 'class' | 'move' | 'split' | 'unassign' | 'merge' | 'revert'
 
+/** The selected points, sorted. */
+export type View = { selection: Uint32Array }
+
 /**
- * What the viewer works on: the selected points, and the scope, the points being
- * worked on while the rest of the cloud is context. Both are sorted; without a scope
- * the whole cloud is in scope.
+ * A change of the area, the points being worked on while the rest of the plot is
+ * context: sorted points, or undefined for the whole plot. The area belongs to the
+ * plot, not to a field's transaction, so commits and other fields leave it be; a step
+ * that changed it changes it back when the history moves over it.
  */
-export type View = { selection: Uint32Array; scope?: Uint32Array }
+export type AreaChange = { before?: Uint32Array; after?: Uint32Array }
 
 /**
  * One step of the open transaction. An edit step changed labels and is stored on the
- * server; a view step changed only the selection or the scope and lives in the viewer.
+ * server; a view step changed only the selection or the area and lives in the viewer.
  * `view` is the view after the step.
  */
 export type Step =
   | { kind: 'edit'; id: number; message: string; tool?: EditTool; points: number; changes?: FieldChange[]; view: View }
-  | { kind: 'view'; message: string; view: View }
+  | { kind: 'view'; message: string; view: View; area?: AreaChange }
 
 /** What a move through the history changed, for the view to show. */
 export type Moved = {
   changes: FieldChange[]
-  /** The selection and scope to restore, if the move restores them. */
+  /** The selection to restore, if the move restores it. */
   view?: View
+  /**
+   * The step moved over changed the area from `from` to `to`. The viewer applies it
+   * only while the area is still `from`: another field may have changed it since.
+   */
+  area?: { from?: Uint32Array; to?: Uint32Array }
   message: string
 }
 
@@ -125,7 +134,7 @@ export class Editing {
   /** True when applied steps of the open transaction changed labels. */
   get changesLabels() { return this.appliedEdits().length > 0 }
 
-  /** The selection and the scope at the open transaction's cursor; undefined without one. */
+  /** The selection at the open transaction's cursor; undefined without one. */
   get view(): View | undefined {
     return this.open ? this.viewAt(this.open, this.open.cursor) : undefined
   }
@@ -150,9 +159,9 @@ export class Editing {
     this.open!.server = true
   }
 
-  /** Adds a change of the selection or the scope as a step of the open transaction, opening one if needed. */
-  select(view: View, previous: View, message: string) {
-    this.add({ kind: 'view', message, view }, previous)
+  /** Adds a change of the selection or the area as a step of the open transaction, opening one if needed. */
+  select(view: View, previous: View, message: string, area?: AreaChange) {
+    this.add({ kind: 'view', message, view, ...area && { area } }, previous)
   }
 
   private add(step: Step, previous: View) {
@@ -270,7 +279,10 @@ export class Editing {
     }
     open.cursor += direction === 'back' ? -1 : 1
     this.changedState()
-    return { changes, view: this.viewAt(open, open.cursor), message: step.message }
+    const area = step.kind === 'view' && step.area
+      ? direction === 'back' ? { from: step.area.after, to: step.area.before } : { from: step.area.before, to: step.area.after }
+      : undefined
+    return { changes, view: this.viewAt(open, open.cursor), ...area && { area }, message: step.message }
   }
 
   /**

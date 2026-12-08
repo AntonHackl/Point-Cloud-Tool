@@ -1,3 +1,4 @@
+mod area;
 mod cloud;
 mod edits;
 mod export;
@@ -267,6 +268,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             "/api/plots/{id}/session",
             put(put_session).layer(DefaultBodyLimit::max(project::MAX_MANIFEST_BYTES)),
         )
+        .route(
+            "/api/plots/{id}/area",
+            get(get_area)
+                .put(put_area)
+                .delete(delete_area)
+                .layer(DefaultBodyLimit::disable()),
+        )
+        .route("/api/plots/{id}/camera", put(put_camera))
         .route("/api/plots/{id}/commits/{commit}", get(commit_changes))
         .route("/api/plots/{id}/compact", post(compact_log))
         .route("/api/plots/{id}/segment", post(segment_object))
@@ -772,6 +781,55 @@ async fn put_session(
     let plot = plot(&app, &id).await?;
     let session = project::ProjectManifest::decode(&body).map_err(ApiError::invalid)?;
     blocking(move || plot.set_session(session).map_err(ApiError::invalid)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+/// The ranges of the points the viewer works on.
+async fn get_area(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let ranges = plot
+        .area()
+        .ok_or_else(|| ApiError::missing("The viewer works on the whole plot."))?;
+    Ok(binary(ranges, Cache::None))
+}
+
+async fn put_area(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    if body.len() > plot.cloud.meta.point_count.saturating_mul(8) {
+        return Err(ApiError::invalid("The area is too large for this plot."));
+    }
+    blocking(move || {
+        plot.set_area(Some(body.to_vec()))
+            .map_err(ApiError::invalid)
+    })
+    .await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn delete_area(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    blocking(move || plot.set_area(None).map_err(ApiError::internal)).await?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+async fn put_camera(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+    body: Bytes,
+) -> Result<StatusCode, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let camera = area::CameraView::decode(&body).map_err(ApiError::invalid)?;
+    blocking(move || plot.set_camera(camera).map_err(ApiError::internal)).await?;
     Ok(StatusCode::NO_CONTENT)
 }
 

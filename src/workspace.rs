@@ -5,6 +5,8 @@
 //!   source.laz     the original file, never modified
 //!   plot.json      name, fingerprint, creation time, point count
 //!   session.json   editing mode, selected field, review progress, class lists
+//!   area.bin       the points the viewer works on, if it isolated part of the plot
+//!   camera.json    where the viewer's camera was
 //!   history.log    append-only edit operations
 //!   history.before-compact.log   the history log before it was last compacted
 //!   edits.v1.log   the edit log of earlier versions, kept after moving it into history.log
@@ -25,6 +27,7 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
+    area::{self, CameraView},
     cloud::{Cloud, FieldEdits, FieldInfo, fingerprint},
     edits::{
         self, EditError, EditKind, EditOperation, EditState, HistoryInfo, LOG_MAGIC, LabelEntry,
@@ -37,6 +40,10 @@ const SOURCE: &str = "source.laz";
 const INFO: &str = "plot.json";
 const SESSION: &str = "session.json";
 const LOG: &str = "history.log";
+const AREA: &str = "area.bin";
+/// Starts `area.bin`, followed by the area's ranges (see `area.rs`).
+const AREA_MAGIC: &[u8; 8] = b"PCTAREA1";
+const CAMERA: &str = "camera.json";
 /// The history log as it was before the last compaction.
 const COMPACT_BACKUP: &str = "history.before-compact.log";
 /// The edit log of earlier versions. Opening a plot moves it into the history log
@@ -90,6 +97,11 @@ pub struct PlotDetails {
     pub history: Vec<HistoryInfo>,
     /// True when an import found an existing workspace for the same file.
     pub resumed: bool,
+    /// How many points the viewer's area holds; null when it works on the whole plot.
+    /// `GET …/area` sends them.
+    pub area_points: Option<u32>,
+    /// Where the viewer's camera was last.
+    pub camera: Option<CameraView>,
     /// Class names from the library's manifest, by field name and label.
     pub class_names: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
 }
@@ -158,6 +170,25 @@ pub(crate) fn write_atomic(path: &Path, bytes: &[u8]) -> Result<(), String> {
     temp.write_all(bytes).map_err(|error| error.to_string())?;
     temp.persist(path).map_err(|error| error.to_string())?;
     Ok(())
+}
+
+/// Reads a file that only restores the view. A missing file gives `None`; one that
+/// can't be read or decoded is renamed to `<name>.damaged` and gives `None`, so the
+/// plot still opens and the next save starts over.
+fn read_view_file<T>(path: &Path, decode: impl FnOnce(&[u8]) -> Result<T, String>) -> Option<T> {
+    let result = match std::fs::read(path) {
+        Ok(bytes) => decode(&bytes),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
+        Err(error) => Err(error.to_string()),
+    };
+    result
+        .inspect_err(|error| {
+            eprintln!("Setting aside {}: {error}", path.display());
+            let mut damaged = path.as_os_str().to_owned();
+            damaged.push(".damaged");
+            let _ = std::fs::rename(path, damaged);
+        })
+        .ok()
 }
 
 /// Writes the history log of a plot without one: empty, or with the edits of an
@@ -396,6 +427,9 @@ struct PlotState {
     edits: EditState,
     log: File,
     session: Option<ProjectManifest>,
+    /// The area's ranges and how many points they hold.
+    area: Option<(Vec<u8>, u32)>,
+    camera: Option<CameraView>,
 }
 
 impl Plot {
@@ -410,6 +444,13 @@ impl Plot {
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
             Err(error) => return Err(error.to_string()),
         };
+        let point_count = cloud.meta.point_count;
+        // The area and the camera only restore the view, so a damaged file is set aside, not fatal.
+        let area = read_view_file(&directory.join(AREA), |bytes| {
+            let ranges = bytes.strip_prefix(AREA_MAGIC).ok_or("Unknown format.")?;
+            Ok((ranges.to_vec(), area::validate(ranges, point_count)?))
+        });
+        let camera = read_view_file(&directory.join(CAMERA), CameraView::decode);
         let log_path = directory.join(LOG);
         if !log_path.exists() {
             migrate_legacy_log(&cloud, &directory)
@@ -446,6 +487,8 @@ impl Plot {
                 edits,
                 log,
                 session,
+                area,
+                camera,
             }),
         })
     }
@@ -468,8 +511,43 @@ impl Plot {
             edit_seq: state.edits.seq,
             history: state.edits.history(),
             resumed,
+            area_points: state.area.as_ref().map(|(_, points)| *points),
+            camera: state.camera,
             class_names: Default::default(),
         }
+    }
+
+    /// The area's ranges, if the viewer works on part of the plot.
+    pub fn area(&self) -> Option<Vec<u8>> {
+        self.state().area.as_ref().map(|(ranges, _)| ranges.clone())
+    }
+
+    /// Stores the area the viewer works on; `None` returns to the whole plot.
+    pub fn set_area(&self, ranges: Option<Vec<u8>>) -> Result<(), String> {
+        let path = self.directory.join(AREA);
+        let Some(ranges) = ranges else {
+            let mut state = self.state();
+            match std::fs::remove_file(&path) {
+                Ok(()) => {}
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+                Err(error) => return Err(error.to_string()),
+            }
+            state.area = None;
+            return Ok(());
+        };
+        let points = area::validate(&ranges, self.cloud.meta.point_count)?;
+        let mut state = self.state();
+        write_atomic(&path, &[&AREA_MAGIC[..], &ranges].concat())?;
+        state.area = Some((ranges, points));
+        Ok(())
+    }
+
+    pub fn set_camera(&self, camera: CameraView) -> Result<(), String> {
+        let bytes = serde_json::to_vec(&camera).map_err(|error| error.to_string())?;
+        let mut state = self.state();
+        write_atomic(&self.directory.join(CAMERA), &bytes)?;
+        state.camera = Some(camera);
+        Ok(())
     }
 
     pub fn name(&self) -> &str {
@@ -1322,5 +1400,60 @@ mod tests {
         assert!(workspaces.open(&id).is_err());
         assert_eq!(std::fs::read(directory.join(LEGACY_LOG)).unwrap(), legacy);
         assert!(!directory.join(LOG).exists());
+    }
+
+    #[test]
+    fn keeps_the_area_and_the_camera_across_reopening() {
+        let (_directory, workspaces, id, _) = workspace(&[1, 2, 3, 4, 5]);
+        let directory = workspaces.root().join(&id);
+        let ranges = [1_u32, 2, 4, 1]
+            .iter()
+            .flat_map(|value| value.to_le_bytes())
+            .collect::<Vec<_>>();
+        let camera = CameraView {
+            position: [1.0, 2.0, 3.0],
+            target: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let plot = workspaces.open(&id).unwrap();
+        assert!(plot.details(false).area_points.is_none());
+        // Points 5 and up don't exist.
+        assert!(
+            plot.set_area(Some(
+                [4_u32, 2].iter().flat_map(|v| v.to_le_bytes()).collect()
+            ))
+            .is_err()
+        );
+        plot.set_area(Some(ranges.clone())).unwrap();
+        plot.set_camera(camera).unwrap();
+        drop(plot);
+
+        let plot = workspaces.open(&id).unwrap();
+        let details = plot.details(false);
+        assert_eq!(details.area_points, Some(3));
+        assert_eq!(details.camera, Some(camera));
+        assert_eq!(plot.area(), Some(ranges));
+        // Discarding the edits keeps the view.
+        plot.discard_edits().unwrap();
+        assert_eq!(plot.details(false).area_points, Some(3));
+        plot.set_area(None).unwrap();
+        plot.set_area(None).unwrap();
+        assert!(plot.area().is_none());
+        drop(plot);
+        assert!(!directory.join(AREA).exists());
+        assert!(workspaces.open(&id).unwrap().area().is_none());
+    }
+
+    #[test]
+    fn sets_aside_a_damaged_area() {
+        let (_directory, workspaces, id, _) = workspace(&[1, 2]);
+        let directory = workspaces.root().join(&id);
+        std::fs::write(directory.join(AREA), b"PCTAREA1\x00").unwrap();
+        std::fs::write(directory.join(CAMERA), b"{").unwrap();
+        let plot = workspaces.open(&id).unwrap();
+        assert!(plot.area().is_none());
+        assert!(plot.details(false).camera.is_none());
+        assert!(directory.join("area.bin.damaged").exists());
+        assert!(directory.join("camera.json.damaged").exists());
     }
 }
