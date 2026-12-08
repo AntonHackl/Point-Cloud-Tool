@@ -6,6 +6,8 @@
 //! overlap nor touch, so every set has one encoding. Spatial cutouts of scans
 //! are mostly long runs in record order, so this is much smaller than a list.
 
+use std::collections::BTreeMap;
+
 use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
@@ -81,6 +83,101 @@ pub struct SavedArea {
     /// When its points were last replaced, in milliseconds since the Unix epoch.
     #[ts(type = "number")]
     pub updated_at: u64,
+    /// The fields this area is done for, by field name.
+    #[serde(default)]
+    pub done: BTreeMap<String, DoneMark>,
+}
+
+/// That a saved area is done for a field.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase", deny_unknown_fields)]
+#[ts(export)]
+pub struct DoneMark {
+    /// When it was marked done, in milliseconds since the Unix epoch.
+    #[ts(type = "number")]
+    pub at: u64,
+    /// True once a commit, undo, or redo changed the field's labels of a point in the
+    /// area after it was marked done. Marking it done again clears this.
+    pub changed: bool,
+}
+
+/// How much of a plot the areas done for a field cover.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct Coverage {
+    /// Points in at least one area done for the field.
+    pub points: u32,
+    /// Points of the plot.
+    pub total: u32,
+    /// Saved areas done for the field.
+    pub areas: u32,
+}
+
+/// The ranges as half-open intervals of point indices.
+pub fn intervals(bytes: &[u8]) -> impl Iterator<Item = (u64, u64)> + '_ {
+    bytes.chunks_exact(8).map(|pair| {
+        let start = u32::from_le_bytes(pair[..4].try_into().unwrap()) as u64;
+        let count = u32::from_le_bytes(pair[4..].try_into().unwrap()) as u64;
+        (start, start + count)
+    })
+}
+
+/// The union of several areas, as sorted intervals that neither overlap nor touch.
+pub fn union<'a>(areas: impl IntoIterator<Item = &'a [u8]>) -> Vec<(u64, u64)> {
+    let mut all: Vec<_> = areas.into_iter().flat_map(intervals).collect();
+    all.sort_unstable();
+    let mut merged: Vec<(u64, u64)> = Vec::with_capacity(all.len());
+    for (start, end) in all {
+        match merged.last_mut() {
+            Some(last) if start <= last.1 => last.1 = last.1.max(end),
+            _ => merged.push((start, end)),
+        }
+    }
+    merged
+}
+
+/// How many points sorted, separate intervals hold.
+pub fn count(intervals: &[(u64, u64)]) -> u64 {
+    intervals.iter().map(|(start, end)| end - start).sum()
+}
+
+/// The points of a plot of `point_count` points outside sorted, separate intervals,
+/// as ranges. Empty when the intervals hold every point.
+pub fn complement(intervals: &[(u64, u64)], point_count: usize) -> Vec<u8> {
+    let mut bytes = Vec::new();
+    let mut push = |start: u64, end: u64| {
+        if end > start {
+            bytes.extend_from_slice(&(start as u32).to_le_bytes());
+            bytes.extend_from_slice(&((end - start) as u32).to_le_bytes());
+        }
+    };
+    let mut next = 0;
+    for &(start, end) in intervals {
+        push(next, start.min(point_count as u64));
+        next = end;
+    }
+    push(next, point_count as u64);
+    bytes
+}
+
+/// Whether any of `points` lies in the area.
+pub fn touches(area: &[u8], points: &[u32]) -> bool {
+    let intervals: Vec<_> = intervals(area).collect();
+    points.iter().any(|&point| {
+        let point = point as u64;
+        let index = intervals.partition_point(|(start, _)| *start <= point);
+        index > 0 && intervals[index - 1].1 > point
+    })
+}
+
+/// Whether every point of area `inner` is in area `outer`.
+pub fn subset(inner: &[u8], outer: &[u8]) -> bool {
+    let outer: Vec<_> = intervals(outer).collect();
+    intervals(inner).all(|(start, end)| {
+        let index = outer.partition_point(|(first, _)| *first <= start);
+        index > 0 && outer[index - 1].1 >= end
+    })
 }
 
 /// Saves the current area under a name, or replaces a saved area's points with it.
@@ -183,6 +280,24 @@ mod tests {
         assert!(validate(&ranges(&[(0, 0)]), 10).is_err());
         assert!(validate(&ranges(&[(8, 3)]), 10).is_err());
         assert!(validate(&ranges(&[(u32::MAX, 1)]), 10).is_err());
+    }
+
+    #[test]
+    fn combines_areas() {
+        let a = ranges(&[(0, 3), (10, 2)]);
+        let b = ranges(&[(2, 4), (12, 1), (20, 1)]);
+        let merged = union([&a[..], &b[..]]);
+        assert_eq!(merged, [(0, 6), (10, 13), (20, 21)]);
+        assert_eq!(count(&merged), 10);
+        assert_eq!(complement(&merged, 25), ranges(&[(6, 4), (13, 7), (21, 4)]));
+        assert_eq!(complement(&merged, 21), ranges(&[(6, 4), (13, 7)]));
+        assert!(complement(&[(0, 5)], 5).is_empty());
+        assert_eq!(complement(&[], 3), ranges(&[(0, 3)]));
+        assert!(touches(&a, &[7, 11]));
+        assert!(!touches(&a, &[3, 9, 12]));
+        assert!(subset(&ranges(&[(1, 2), (10, 1)]), &a));
+        assert!(!subset(&ranges(&[(1, 3)]), &a));
+        assert!(!subset(&ranges(&[(5, 1)]), &a));
     }
 
     #[test]

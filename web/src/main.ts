@@ -3,9 +3,10 @@ import { renderActionBar, type Action, type ActionBarModel } from './action-bar'
 import { buffer, cloudUrl, request } from './api'
 import { decodeRanges, encodeRanges } from './area'
 import { AreaHistory, movesFirst } from './area-history'
-import { renderAreasMenu, type AreasMenuAction } from './areas-menu'
+import { percent, renderAreasMenu, type AreasMenuAction } from './areas-menu'
 import type { SavedArea } from './api-types/SavedArea'
 import type { CameraView } from './api-types/CameraView'
+import type { Coverage } from './api-types/Coverage'
 import { Autosaver } from './autosave'
 import { openClassEditor } from './class-editor'
 import { hexColor, resolveClasses, type ClassDefinition, type ResolvedClass } from './class-schema'
@@ -126,7 +127,12 @@ const editQueue = new EditQueue(message => editRejected(message))
 /** A field's commits and open transaction: edits become steps that back and forward move over, and a commit turns them into one entry of its history. */
 function createEditing(field: number) {
   return new Editing({
-    push: edit => editQueue.push(edit),
+    push: edit => {
+      const seq = editQueue.push(edit)
+      // The server marks done areas whose labels a commit, undo, or redo changes.
+      if (edit.kind === 'commit' || edit.kind === 'undo' || edit.kind === 'redo') refreshSavedAreasAfterEdits()
+      return seq
+    },
     flush: () => editQueue.flush(),
     fetchCommit: id => buffer(cloudUrl(cloud!) + '/commits/' + id),
     labels: field => fieldLabels.get(field),
@@ -213,6 +219,12 @@ type AreaOrigin = { id: number; points: Uint32Array }
 let areaOrigins = new WeakMap<Uint32Array, AreaOrigin>()
 /** The area left last for the whole plot, which A goes back to. */
 let lastArea: { points: Uint32Array; camera: CameraView } | undefined
+/** How much of the plot the areas done for the edited field cover, while the Areas menu shows it. */
+let coverage: { field: number; value: Coverage } | undefined
+/** True while the points in no area done for the edited field are highlighted. */
+let showingLeft = false
+/** The points in no done area, by field and the done marks they were computed from. */
+let leftPoints: { key: string; points: Promise<Uint32Array> } | undefined
 /** Back and forward over changes of the area, apart from the edits. */
 const areaHistory = new AreaHistory()
 /**
@@ -492,7 +504,8 @@ try {
   areasMenu.addEventListener('click', event => {
     const button = (event.target as Element).closest<HTMLButtonElement>('button[data-action]')
     if (!button) return
-    closeAreasMenu()
+    // Done marks and highlighting are toggled in place; the other actions leave the menu.
+    if (button.dataset.action !== 'done' && button.dataset.action !== 'show-left') closeAreasMenu()
     const area = savedAreas.find(entry => String(entry.id) === button.dataset.area)
     runAreaAction(button.dataset.action as AreasMenuAction, area)
   })
@@ -683,7 +696,9 @@ function historyItemAt(target: HTMLElement) {
  * drawer, or else those the open edit changes while Show is on.
  */
 function refreshMarks() {
-  const key = [cloud?.id, opening, editing.revision, showingChanges, hoveredChange?.id].join(':')
+  const field = activeFieldInfo()
+  const left = showingLeft && field && cloud ? pointsLeft(cloud, field) : undefined
+  const key = [cloud?.id, opening, editing.revision, showingChanges, hoveredChange?.id, left && leftPoints?.key].join(':')
   if (key === marksShown) return
   marksShown = key
   const request = ++marksRequest
@@ -694,6 +709,7 @@ function refreshMarks() {
       if (!cloud || opening) points = undefined
       else if (target) points = await editing.pointsChangedBy(target)
       else if (showingChanges && editing.transaction) points = await editing.changedPoints()
+      else if (left) points = await left
     } catch {
       points = undefined
     }
@@ -743,6 +759,7 @@ function openAreasMenu() {
   areasMenu.hidden = false
   areasButton.setAttribute('aria-expanded', 'true')
   renderAreasList()
+  void refreshCoverage()
 }
 
 function closeAreasMenu() {
@@ -760,12 +777,145 @@ function currentOrigin() {
 function renderAreasList() {
   if (areasMenu.hidden) return
   const origin = currentOrigin()
+  const field = activeFieldInfo()
   renderAreasMenu(areasMenu, {
     canSave: !!scope && !pending(),
     update: origin?.changed ? origin.area.name : undefined,
-    areas: savedAreas.map(area => ({ id: area.id, name: area.name, points: area.points, current: area === origin?.area && !origin.changed })),
+    areas: savedAreas.map(area => {
+      const mark = field && area.done[field.name]
+      return {
+        id: area.id, name: area.name, points: area.points, current: area === origin?.area && !origin.changed,
+        done: !!mark, changed: !!mark?.changed,
+      }
+    }),
     toggle: scope ? 'whole' : lastArea ? 'back' : undefined,
+    field: field?.name,
+    coverage: field && coverage?.field === field.id ? coverage.value : undefined,
+    showingLeft,
   })
+}
+
+/** The done mark of a saved area for the edited field. */
+function doneMark(area: SavedArea) {
+  const field = activeFieldInfo()
+  return field && area.done[field.name]
+}
+
+/** Fetches how much of the plot the areas done for the edited field cover. */
+async function refreshCoverage() {
+  const dataset = cloud
+  const field = activeFieldInfo()
+  if (!dataset || !field) return
+  try {
+    const value = await (await request(cloudUrl(dataset) + '/fields/' + field.id + '/coverage')).json() as Coverage
+    if (cloud !== dataset) return
+    coverage = { field: field.id, value }
+    renderAreasList()
+  } catch {
+    // The menu shows the count of done areas without the share of points.
+  }
+}
+
+/** The points in no area done for the edited field, fetched once per set of done marks. */
+function pointsLeft(dataset: Cloud, field: { id: number; name: string }) {
+  const marks = savedAreas.map(area => area.id + ':' + (area.done[field.name]?.at ?? '') + ':' + area.updatedAt).join(',')
+  const key = dataset.id + '/' + field.id + '/' + marks
+  if (leftPoints?.key !== key) {
+    const points = buffer(cloudUrl(dataset) + '/fields/' + field.id + '/left')
+      .then(ranges => ranges.byteLength ? decodeRanges(ranges, dataset.pointCount) : NO_POINTS)
+    points.catch(() => { if (leftPoints?.points === points) leftPoints = undefined })
+    leftPoints = { key, points }
+  }
+  return leftPoints.points
+}
+
+/**
+ * Marks a saved area done for the edited field, or not done. An area whose labels
+ * changed since it was marked done is confirmed as done again instead.
+ */
+function toggleDone(area: SavedArea) {
+  const field = activeFieldInfo()
+  const mark = field && area.done[field.name]
+  return field ? setDone(area, !mark || mark.changed) : Promise.resolve(undefined)
+}
+
+/** Marks a saved area done for the edited field, or not; marking it done again clears its changed flag. */
+async function setDone(area: SavedArea, done: boolean) {
+  const dataset = cloud
+  const field = activeFieldInfo()
+  if (!dataset || !field) return
+  try {
+    const response = await request(cloudUrl(dataset) + '/areas/' + area.id + '/done/' + field.id, { method: done ? 'PUT' : 'DELETE' })
+    const changed = await response.json() as SavedArea
+    if (cloud !== dataset) return
+    savedAreas = savedAreas.map(entry => entry.id === changed.id ? changed : entry)
+    renderUi()
+    await refreshCoverage()
+    return changed
+  } catch (error) {
+    if (cloud === dataset) report(error)
+  }
+}
+
+/** Shift+A: marks the current saved area done and goes to the next one that isn't. */
+async function markDoneAndNext() {
+  const origin = currentOrigin()
+  const field = activeFieldInfo()
+  if (!origin || origin.changed || !field || pending()) return
+  const mark = origin.area.done[field.name]
+  if ((!mark || mark.changed) && !await setDone(origin.area, true)) return
+  const index = savedAreas.findIndex(area => area.id === origin.area.id)
+  const next = [...savedAreas.slice(index + 1), ...savedAreas.slice(0, index)].find(area => !area.done[field.name])
+  if (next) {
+    await goToSavedArea(next)
+    return
+  }
+  await refreshCoverage()
+  const share = coverage?.field === field.id ? ' · ' + percent(coverage.value.points, coverage.value.total) + ' of the points' : ''
+  notify('Every saved area is done for ' + field.name + share + '. Isolate what’s left (Areas) to cut the next one.')
+}
+
+/** Makes every point outside the areas done for the edited field the area. */
+async function isolateLeft() {
+  const dataset = cloud
+  const field = activeFieldInfo()
+  if (!dataset || !field || opening || pending() || drafting()) return
+  try {
+    const points = await pointsLeft(dataset, field)
+    if (cloud !== dataset || opening || pending()) return
+    if (!points.length) {
+      notify('Every point is in an area done for ' + field.name + '.')
+      return
+    }
+    enterArea(points, viewport.cameraView(), 'Isolated what’s left for ' + field.name + ' · ' + counts.format(points.length) + ' points')
+  } catch (error) {
+    if (cloud === dataset) report(error)
+  }
+}
+
+function toggleShowLeft() {
+  showingLeft = !showingLeft && !!activeFieldInfo()
+  renderUi()
+}
+
+let savedAreasRefresh: Promise<void> | undefined
+/** Reloads the saved areas once the edits are stored, to show which done areas they changed. */
+function refreshSavedAreasAfterEdits() {
+  const dataset = cloud
+  if (!dataset || !savedAreas.some(area => Object.keys(area.done).length) || savedAreasRefresh) return
+  savedAreasRefresh = (async () => {
+    try {
+      await editQueue.flush()
+      const areas = await (await request(cloudUrl(dataset) + '/areas')).json() as SavedArea[]
+      if (cloud !== dataset) return
+      savedAreas = areas
+      renderUi()
+    } catch {
+      // The marks show at the next refresh or reload.
+    } finally {
+      savedAreasRefresh = undefined
+    }
+  })()
 }
 
 function runAreaAction(action: AreasMenuAction, area: SavedArea | undefined) {
@@ -779,6 +929,9 @@ function runAreaAction(action: AreasMenuAction, area: SavedArea | undefined) {
     case 'rename': return void (area && renameSavedArea(area))
     case 'delete': return void (area && deleteSavedArea(area))
     case 'toggle': return toggleArea()
+    case 'done': return void (area && toggleDone(area))
+    case 'isolate-left': return void isolateLeft()
+    case 'show-left': return toggleShowLeft()
   }
 }
 
@@ -836,7 +989,8 @@ function enterArea(points: Uint32Array, camera: CameraView, message: string, ori
   cancelMove()
   lasso.cancelDraft()
   if (origin) areaOrigins.set(points, origin)
-  changeArea(points, message, viewport.lassoSelection(), NO_POINTS)
+  // A new area, not a refinement of the current one: it keeps only an origin of its own.
+  changeArea(points, message, viewport.lassoSelection(), NO_POINTS, false)
   viewport.setCameraView(camera)
   cameraSaver.markDirty()
   renderUi()
@@ -1026,7 +1180,7 @@ function renderHint() {
   } else {
     title = 'View'
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'], ['S', 'segment'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot']] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot'], ...(currentOrigin() && !currentOrigin()!.changed ? [['Shift+A', 'done, next area']] : [])] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
   if (extending && !moveSelection) {
@@ -1867,14 +2021,15 @@ function endIsolation() {
 
 /**
  * Sets the area as a change of the area history, which Ctrl+Z takes back, with the
- * selection before and after it. Changing the area opens no edit.
+ * selection before and after it. Changing the area opens no edit. `refines` says the
+ * new area comes from the current one, so it keeps its saved area's name.
  */
-function changeArea(points: Uint32Array | undefined, message: string, selectionBefore: Uint32Array, selectionAfter: Uint32Array) {
+function changeArea(points: Uint32Array | undefined, message: string, selectionBefore: Uint32Array, selectionAfter: Uint32Array, refines = true) {
   const before = scope?.points
   // A goes back to the area left for the whole plot, with its view.
   if (before && !points) lastArea = { points: before, camera: viewport.cameraView() }
   const origin = before && areaOrigins.get(before)
-  if (points && origin && !areaOrigins.has(points)) areaOrigins.set(points, origin)
+  if (refines && points && origin && !areaOrigins.has(points)) areaOrigins.set(points, origin)
   setScope(points)
   showLassoCount(viewport.setSelection(selectionAfter))
   areaHistory.record({ message, before, after: points, selection: { before: selectionBefore, after: selectionAfter } })
@@ -1960,7 +2115,8 @@ function renderScope() {
   chip.hidden = !scope || !cloud || opening
   if (!scope || chip.hidden) return
   const origin = currentOrigin()
-  const named = origin ? origin.area.name + (origin.changed ? ' (changed) · ' : ' · ') : ''
+  const mark = origin && !origin.changed ? doneMark(origin.area) : undefined
+  const named = origin ? origin.area.name + (origin.changed ? ' (changed) · ' : mark ? (mark.changed ? ' · done, labels changed since · ' : ' · done · ') : ' · ') : ''
   element('scope-text').textContent = named + counts.format(scope.points.length) + ' points isolated'
     + (extending ? ' · lasso or brush faded points to add them' : cutting ? ' · lasso or brush points to cut them out' : '')
   element('extend-scope').setAttribute('aria-pressed', String(extending))
@@ -2774,6 +2930,9 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     savedAreas = dataset.areas
     areaOrigins = new WeakMap()
     lastArea = undefined
+    coverage = undefined
+    showingLeft = false
+    leftPoints = undefined
     contextShown = false
     viewport.setContextSelectable(false)
     const session = dataset.session ?? undefined
@@ -3337,6 +3496,18 @@ function registerCommands() {
     { id: 'extend', keys: ['e'], label: 'Extend the isolated area on / off', enabled: () => (!!scope || extending) && !drafting(), run: toggleExtend },
     { id: 'toggle-area', keys: ['a'], label: 'Switch between the area and the whole plot', enabled: () => (!!scope || !!lastArea) && !drafting() && !pending(), run: toggleArea },
     { id: 'save-area', keys: [], label: 'Save the area under a name…', enabled: () => !!scope && !pending(), run: () => void saveAreaAs() },
+    {
+      id: 'area-done', keys: [], label: 'Mark the saved area done / not done for the edited field',
+      enabled: () => { const origin = currentOrigin(); return !!origin && !origin.changed && !!activeFieldInfo() && !pending() },
+      run: () => { const origin = currentOrigin(); if (origin) void toggleDone(origin.area) },
+    },
+    {
+      id: 'area-done-next', keys: ['Shift+a'], label: 'Mark the saved area done and go to the next one',
+      enabled: () => { const origin = currentOrigin(); return !!origin && !origin.changed && !!activeFieldInfo() && !pending() && !drafting() },
+      run: () => void markDoneAndNext(),
+    },
+    { id: 'isolate-left', keys: [], label: 'Isolate what’s left: points in no done area', enabled: () => !!cloud && !!activeFieldInfo() && !pending() && !drafting(), run: () => void isolateLeft() },
+    { id: 'show-left', keys: [], label: 'Show what’s left: on / off', enabled: () => !!cloud && (!!activeFieldInfo() || showingLeft), run: toggleShowLeft },
     { id: 'cut', keys: ['r'], label: 'Cut the selection away / out of the area; cutting on / off', enabled: () => !!cloud && !drafting() && !pending(), run: cutCommand },
     { id: 'hide-others', keys: [], label: 'Hide everything except the selection', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
     { id: 'frame', keys: ['f'], label: 'Frame the selection or instance', enabled: () => !!cloud && !opening && !drafting(), run: frameView },

@@ -26,6 +26,8 @@ The area is the part of the plot the viewer works on (Shift+H): it shows those p
 
 Areas can also be saved under a name to go back to. A saved area is a copy of the current area with the camera the viewer sends; `PlotDetails.areas` lists them as [`SavedArea`](../web/src/api-types/SavedArea.ts), oldest first. They live in the workspace's `areas` folder: `index.json` lists them, and `<id>.bin` holds each one's ranges in the format of `area.bin`. A plot keeps at most 200; names have 1 to 80 characters and no line breaks. Projects carry them (see below).
 
+A saved area can be marked done for a field, such as when every instance in it is labeled. `SavedArea.done` maps field names to a [`DoneMark`](../web/src/api-types/DoneMark.ts): when it was marked, and `changed`, which turns true once a commit, undo, or redo changes that field's labels of a point in the area, or discarding all edits resets them. The mark stays until it is removed; marking the area done again clears `changed`. Replacing a saved area's points keeps its marks only when the new points are a subset of the old ones. Coverage is the union of the areas done for a field: [`Coverage`](../web/src/api-types/Coverage.ts) counts its points, and `…/left` returns the points outside it as ranges, to isolate the next chunk.
+
 An area is sent as ranges: pairs of little-endian `u32`, the first point and the number of points, in increasing order. Ranges neither overlap nor touch and hold at least one point each, so every set of points has one encoding. Spatial cutouts are mostly long runs in record order, so this is smaller than a list of points. `area.bin` holds the ranges after the 8 bytes `PCTAREA1`. A damaged `area.bin` or `camera.json` is renamed to `*.damaged` when the plot opens, and the plot opens without it.
 
 ### Library
@@ -51,7 +53,12 @@ The plot ID is the first 16 hex characters of the SHA-256 fingerprint of the LAZ
 | `GET /api/plots/{id}/areas/{area}` | The saved area as ranges, `no-store`. 404 for an unknown id |
 | `PUT /api/plots/{id}/areas/{area}` | Body: [`SaveArea`](../web/src/api-types/SaveArea.ts) JSON. Replaces the saved area's points with the stored area, and its name and camera; keeps its id and `createdAt`. [`SavedArea`](../web/src/api-types/SavedArea.ts); 404, 409 as for `POST` |
 | `PATCH /api/plots/{id}/areas/{area}` | Body: [`RenameArea`](../web/src/api-types/RenameArea.ts) JSON. Renames it. [`SavedArea`](../web/src/api-types/SavedArea.ts) |
+| `GET /api/plots/{id}/areas` | The saved areas, as in `PlotDetails.areas`, `no-store`. The viewer reloads them after commits to see `changed` marks |
 | `DELETE /api/plots/{id}/areas/{area}` | 204. The points keep their labels; only the saved area goes |
+| `PUT /api/plots/{id}/areas/{area}/done/{field}` | Marks the saved area done for field index `{field}`, or confirms it again, clearing `changed`. [`SavedArea`](../web/src/api-types/SavedArea.ts); 404 for an unknown area or field |
+| `DELETE /api/plots/{id}/areas/{area}/done/{field}` | Removes the mark. [`SavedArea`](../web/src/api-types/SavedArea.ts) |
+| `GET /api/plots/{id}/fields/{field}/coverage` | [`Coverage`](../web/src/api-types/Coverage.ts): the points in areas done for the field, of all points, and how many areas are done, `no-store` |
+| `GET /api/plots/{id}/fields/{field}/left` | The points in no area done for the field, as ranges, `no-store`; empty when every point is in one |
 | `GET /api/plots/{id}/export.laz` | The original LAZ with all edits applied |
 | `GET /api/plots/{id}/project.pctproject` | A project: the edited LAZ, the session, and the saved areas |
 

@@ -29,7 +29,10 @@ use serde::{Deserialize, Serialize};
 use ts_rs::TS;
 
 use crate::{
-    area::{self, AREA_MAGIC, CameraView, MAX_SAVED_AREAS, RenameArea, SaveArea, SavedArea},
+    area::{
+        self, AREA_MAGIC, CameraView, Coverage, DoneMark, MAX_SAVED_AREAS, RenameArea, SaveArea,
+        SavedArea,
+    },
     cloud::{Cloud, FieldEdits, FieldInfo, fingerprint},
     edits::{
         self, EditError, EditKind, EditOperation, EditState, HistoryInfo, LOG_MAGIC, LabelEntry,
@@ -612,6 +615,11 @@ impl Plot {
         if !self.state().saved.iter().any(|area| area.id == id) {
             return Err(AreaError::Missing(format!("There is no saved area {id}.")));
         }
+        self.read_saved_area(id)
+    }
+
+    /// Reads a saved area's ranges without the state lock, so callers may hold it.
+    fn read_saved_area(&self, id: u32) -> Result<Vec<u8>, AreaError> {
         let path = self.directory.join(AREAS).join(saved_area_file(id));
         let bytes = std::fs::read(&path).map_err(|error| AreaError::Internal(error.to_string()))?;
         decode_area(&bytes, self.cloud.meta.point_count)
@@ -642,6 +650,11 @@ impl Plot {
                     .iter()
                     .find(|area| area.id == id)
                     .ok_or_else(|| AreaError::Missing(format!("There is no saved area {id}.")))?;
+                // Done marks stay only if the area lost points: added points aren't done.
+                let done = match self.read_saved_area(id) {
+                    Ok(old_ranges) if area::subset(&ranges, &old_ranges) => old.done.clone(),
+                    _ => Default::default(),
+                };
                 SavedArea {
                     id,
                     name,
@@ -649,6 +662,7 @@ impl Plot {
                     points,
                     created_at: old.created_at,
                     updated_at: time,
+                    done,
                 }
             }
             None => {
@@ -670,6 +684,7 @@ impl Plot {
                     points,
                     created_at: time,
                     updated_at: time,
+                    done: Default::default(),
                 }
             }
         };
@@ -688,6 +703,82 @@ impl Plot {
         self.write_saved_index(&saved)?;
         state.saved = saved;
         Ok(area)
+    }
+
+    pub fn saved_areas(&self) -> Vec<SavedArea> {
+        self.state().saved.clone()
+    }
+
+    fn field_name(&self, field: usize) -> Result<String, AreaError> {
+        self.cloud
+            .meta
+            .fields
+            .get(field)
+            .map(|field| field.name.clone())
+            .ok_or_else(|| AreaError::Missing(format!("There is no field {field}.")))
+    }
+
+    /// Marks a saved area done for a field, or not done. Marking it done again clears
+    /// its changed mark.
+    pub fn set_done(&self, id: u32, field: usize, done: bool) -> Result<SavedArea, AreaError> {
+        let name = self.field_name(field)?;
+        let mut state = self.state();
+        let mut saved = state.saved.clone();
+        let area = saved
+            .iter_mut()
+            .find(|area| area.id == id)
+            .ok_or_else(|| AreaError::Missing(format!("There is no saved area {id}.")))?;
+        if done {
+            area.done.insert(
+                name,
+                DoneMark {
+                    at: now(),
+                    changed: false,
+                },
+            );
+        } else {
+            area.done.remove(&name);
+        }
+        let area = area.clone();
+        self.write_saved_index(&saved)?;
+        state.saved = saved;
+        Ok(area)
+    }
+
+    /// The union of the areas done for a field.
+    fn done_union(&self, field: usize) -> Result<(Vec<(u64, u64)>, u32), AreaError> {
+        let name = self.field_name(field)?;
+        let done: Vec<u32> = self
+            .state()
+            .saved
+            .iter()
+            .filter(|area| area.done.contains_key(&name))
+            .map(|area| area.id)
+            .collect();
+        let ranges = done
+            .iter()
+            .map(|id| self.saved_area(*id))
+            .collect::<Result<Vec<_>, _>>()?;
+        Ok((
+            area::union(ranges.iter().map(Vec::as_slice)),
+            done.len() as u32,
+        ))
+    }
+
+    /// How much of the plot the areas done for a field cover.
+    pub fn coverage(&self, field: usize) -> Result<Coverage, AreaError> {
+        let (union, areas) = self.done_union(field)?;
+        Ok(Coverage {
+            points: area::count(&union) as u32,
+            total: self.cloud.meta.point_count as u32,
+            areas,
+        })
+    }
+
+    /// The points in no area done for a field, as ranges; empty when every point is in one.
+    pub fn left(&self, field: usize) -> Result<Vec<u8>, AreaError> {
+        let (union, _) = self.done_union(field)?;
+        Ok(area::complement(&union, self.cloud.meta.point_count))
     }
 
     pub fn rename_area(&self, id: u32, request: RenameArea) -> Result<SavedArea, AreaError> {
@@ -768,8 +859,41 @@ impl Plot {
             })();
             stored.map_err(|error| format!("Could not store the edit: {error}"))?;
             state.edits.apply(&self.cloud, op, points)?;
+            self.flag_changed_areas(&mut state, op);
         }
         Ok(state.edits.seq)
+    }
+
+    /// Marks the done areas whose labels an applied commit, undo, or redo changed as
+    /// changed since done. The edit is stored already, so a failure is only logged.
+    fn flag_changed_areas(&self, state: &mut PlotState, op: &EditOperation) {
+        let PlotState { edits, saved, .. } = state;
+        let changed = edits.changed_by(op);
+        let mut flagged = false;
+        for area in saved.iter_mut() {
+            let mut ranges = None;
+            for (field, points) in &changed {
+                let Some(name) = self.cloud.meta.fields.get(*field).map(|field| &field.name) else {
+                    continue;
+                };
+                let Some(mark) = area.done.get_mut(name).filter(|mark| !mark.changed) else {
+                    continue;
+                };
+                if ranges.is_none() {
+                    ranges = self.read_saved_area(area.id).ok();
+                }
+                if ranges
+                    .as_deref()
+                    .is_some_and(|ranges| area::touches(ranges, points))
+                {
+                    mark.changed = true;
+                    flagged = true;
+                }
+            }
+        }
+        if flagged && let Err(error) = self.write_saved_index(saved) {
+            eprintln!("Could not mark saved areas as changed since done: {error:?}");
+        }
     }
 
     /// Rewrites the history log with only what the current state needs (see
@@ -830,6 +954,18 @@ impl Plot {
             .set_len(LOG_MAGIC.len() as u64)
             .map_err(|error| error.to_string())?;
         state.edits = EditState::default();
+        // Every label may have changed back, so no done area is sure to be done any more.
+        let mut saved = state.saved.clone();
+        let mut flagged = false;
+        for mark in saved.iter_mut().flat_map(|area| area.done.values_mut()) {
+            flagged |= !mark.changed;
+            mark.changed = true;
+        }
+        if flagged {
+            self.write_saved_index(&saved)
+                .map_err(|error| format!("{error:?}"))?;
+            state.saved = saved;
+        }
         Ok(())
     }
 
@@ -1733,6 +1869,109 @@ mod tests {
                 .join("1.bin")
                 .exists()
         );
+    }
+
+    #[test]
+    fn marks_areas_done_per_field_and_flags_later_changes() {
+        let (_directory, workspaces, id, field) = workspace(&[1, 1, 2, 2, 3, 3]);
+        let plot = workspaces.open(&id).unwrap();
+        let other = plot
+            .cloud
+            .meta
+            .fields
+            .iter()
+            .find(|f| f.name == "tree_id")
+            .unwrap()
+            .id;
+        let camera = CameraView {
+            position: [1.0, 2.0, 3.0],
+            target: [0.0; 3],
+            rotation: [0.0, 0.0, 0.0, 1.0],
+        };
+        let ranges = |pairs: &[u32]| {
+            pairs
+                .iter()
+                .flat_map(|v| v.to_le_bytes())
+                .collect::<Vec<_>>()
+        };
+        let save = |pairs: &[u32], name: &str| {
+            plot.set_area(Some(ranges(pairs))).unwrap();
+            plot.save_area(
+                SaveArea {
+                    name: name.into(),
+                    camera,
+                },
+                None,
+            )
+            .unwrap()
+        };
+        let first = save(&[0, 3], "first");
+        let second = save(&[2, 2], "second");
+        assert_eq!(plot.coverage(field).unwrap().points, 0);
+        assert_eq!(plot.left(field).unwrap(), ranges(&[0, 6]));
+
+        plot.set_done(first.id, field, true).unwrap();
+        plot.set_done(second.id, field, true).unwrap();
+        // Overlapping areas count once, and done is per field.
+        let coverage = plot.coverage(field).unwrap();
+        assert_eq!((coverage.points, coverage.total, coverage.areas), (4, 6, 2));
+        assert_eq!(plot.left(field).unwrap(), ranges(&[4, 2]));
+        assert_eq!(plot.coverage(other).unwrap().points, 0);
+        assert!(matches!(
+            plot.set_done(first.id, 99, true),
+            Err(AreaError::Missing(_))
+        ));
+
+        // A commit that changes a point of the second area flags only that one.
+        plot.edit(&commit(1, field, &[("9", 1)]), &[3]).unwrap();
+        let flags = |plot: &Plot| {
+            plot.saved_areas()
+                .iter()
+                .map(|area| area.done.values().any(|mark| mark.changed))
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(flags(&plot), [false, true]);
+        // Undoing it changes point 3 back, in the second area only.
+        plot.edit(&history(2, EditKind::Undo, 1), &[]).unwrap();
+        assert_eq!(flags(&plot), [false, true]);
+        // A change of the other field leaves both alone.
+        plot.edit(&commit(3, other, &[("9", 1)]), &[0]).unwrap();
+        assert_eq!(flags(&plot), [false, true]);
+        // Marking it done again clears the flag; the marks survive reopening.
+        plot.set_done(second.id, field, true).unwrap();
+        drop(plot);
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(flags(&plot), [false, false]);
+
+        // Updating an area keeps its marks only if it lost points.
+        plot.set_area(Some(ranges(&[2, 1]))).unwrap();
+        let kept = plot
+            .save_area(
+                SaveArea {
+                    name: "second".into(),
+                    camera,
+                },
+                Some(second.id),
+            )
+            .unwrap();
+        assert!(kept.done.contains_key(&plot.cloud.meta.fields[field].name));
+        plot.set_area(Some(ranges(&[2, 3]))).unwrap();
+        let grown = plot
+            .save_area(
+                SaveArea {
+                    name: "second".into(),
+                    camera,
+                },
+                Some(second.id),
+            )
+            .unwrap();
+        assert!(grown.done.is_empty());
+
+        plot.set_done(first.id, field, false).unwrap();
+        assert_eq!(plot.coverage(field).unwrap().areas, 0);
+        plot.set_done(first.id, field, true).unwrap();
+        plot.discard_edits().unwrap();
+        assert_eq!(flags(&plot), [true, false]);
     }
 
     #[test]

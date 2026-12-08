@@ -890,6 +890,29 @@ impl EditState {
             .collect()
     }
 
+    /// The points whose labels an applied commit, undo, or redo changed, by field.
+    /// Steps of an open transaction don't count until they are committed.
+    pub fn changed_by(&self, op: &EditOperation) -> Vec<(usize, &[u32])> {
+        let id = match op.kind {
+            EditKind::Commit => Some(op.seq),
+            EditKind::Undo | EditKind::Redo => op.commit,
+            _ => None,
+        };
+        id.and_then(|id| {
+            self.histories
+                .values()
+                .find_map(|history| history.commits.iter().find(|commit| commit.id == id))
+        })
+        .map(|commit| {
+            commit
+                .changes
+                .iter()
+                .map(|change| (change.field, change.points.as_slice()))
+                .collect()
+        })
+        .unwrap_or_default()
+    }
+
     /// The changes of a commit or a step of the open transaction, in the binary
     /// format of `GET …/commits/{id}`.
     pub fn commit_bytes(&self, id: u64) -> Option<Vec<u8>> {

@@ -276,7 +276,16 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
                 .layer(DefaultBodyLimit::disable()),
         )
         .route("/api/plots/{id}/camera", put(put_camera))
-        .route("/api/plots/{id}/areas", post(save_area))
+        .route(
+            "/api/plots/{id}/areas",
+            get(list_saved_areas).post(save_area),
+        )
+        .route(
+            "/api/plots/{id}/areas/{area}/done/{field}",
+            put(mark_done).delete(unmark_done),
+        )
+        .route("/api/plots/{id}/fields/{field}/coverage", get(coverage))
+        .route("/api/plots/{id}/fields/{field}/left", get(left))
         .route(
             "/api/plots/{id}/areas/{area}",
             get(get_saved_area)
@@ -861,6 +870,52 @@ async fn save_area(
     let plot = plot(&app, &id).await?;
     let saved = blocking(move || plot.save_area(request, None).map_err(ApiError::from)).await?;
     Ok((StatusCode::CREATED, Json(saved)))
+}
+
+async fn list_saved_areas(
+    State(app): State<Arc<App>>,
+    Path(id): Path<String>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    Ok(no_store(Json(plot.saved_areas())))
+}
+
+async fn mark_done(
+    State(app): State<Arc<App>>,
+    Path((id, area, field)): Path<(String, u32, usize)>,
+) -> Result<Json<area::SavedArea>, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let saved = blocking(move || plot.set_done(area, field, true).map_err(ApiError::from)).await?;
+    Ok(Json(saved))
+}
+
+async fn unmark_done(
+    State(app): State<Arc<App>>,
+    Path((id, area, field)): Path<(String, u32, usize)>,
+) -> Result<Json<area::SavedArea>, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let saved = blocking(move || plot.set_done(area, field, false).map_err(ApiError::from)).await?;
+    Ok(Json(saved))
+}
+
+/// How much of the plot the areas done for a field cover.
+async fn coverage(
+    State(app): State<Arc<App>>,
+    Path((id, field)): Path<(String, usize)>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let coverage = blocking(move || plot.coverage(field).map_err(ApiError::from)).await?;
+    Ok(no_store(Json(coverage)))
+}
+
+/// The points in no area done for a field, as ranges.
+async fn left(
+    State(app): State<Arc<App>>,
+    Path((id, field)): Path<(String, usize)>,
+) -> Result<Response, ApiError> {
+    let plot = plot(&app, &id).await?;
+    let ranges = blocking(move || plot.left(field).map_err(ApiError::from)).await?;
+    Ok(binary(ranges, Cache::None))
 }
 
 /// The ranges of a saved area.
