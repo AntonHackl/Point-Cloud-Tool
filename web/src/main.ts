@@ -2,6 +2,7 @@ import './style.css'
 import { renderActionBar, type Action, type ActionBarModel } from './action-bar'
 import { buffer, cloudUrl, request } from './api'
 import { decodeRanges, encodeRanges } from './area'
+import { AreaHistory, movesFirst } from './area-history'
 import { Autosaver } from './autosave'
 import { openClassEditor } from './class-editor'
 import { hexColor, resolveClasses, type ClassDefinition, type ResolvedClass } from './class-schema'
@@ -194,6 +195,10 @@ let quickMove = false
 let scope: { points: Uint32Array; mask: Uint8Array } | undefined
 /** The lasso and the brush add context points to the scope. */
 let extending = false
+/** The lasso and the brush take points out of the area. */
+let cutting = false
+/** Back and forward over changes of the area, apart from the edits. */
+const areaHistory = new AreaHistory()
 /**
  * The context shows, faded, around the isolation: switched on by tapping G or the
  * Context button. Holding G flips it while held; extending always shows it.
@@ -385,6 +390,7 @@ try {
     viewportContainer.focus({ preventScroll: true })
   })
   element('extend-scope').addEventListener('click', toggleExtend)
+  element('cut-scope').addEventListener('click', toggleCut)
   element('show-context').addEventListener('click', () => setContextShown(!contextShown))
   element('context-opacity').addEventListener('input', event => {
     display.set({ contextStrength: clampContextStrength(Number((event.target as HTMLInputElement).value)) })
@@ -560,7 +566,7 @@ function warn(message: string) {
 
 /** Confirms an edit and offers to undo it. Only the latest edit keeps its Undo button. */
 function confirmEdit(message: string) {
-  toasts.show(message, { kind: 'edit', action: { label: 'Undo', run: () => { void changeHistory('undo') } } })
+  toasts.show(message, { kind: 'edit', action: { label: 'Undo', run: () => { void changeHistory('undo', false, true) } } })
 }
 
 function openMenu() {
@@ -735,13 +741,14 @@ function renderUi() {
   finishLassoButton.hidden = !drafting()
   finishLassoButton.disabled = selection.get().corners < 3
   const inside = !!editing.transaction
-  const undoTarget = inside ? editing.backTarget : editing.undoTarget
-  const redoTarget = inside ? editing.forwardTarget : editing.redoTarget
+  const undoTarget = historyTarget('undo')
+  const redoTarget = historyTarget('redo')
   undoButton.disabled = busy || !cloud || !undoTarget
   redoButton.disabled = busy || !cloud || !redoTarget
   const keys = (id: string) => commands.keys(id).length ? ' (' + commands.keys(id).map(key => formatChord(key)).join(' or ') + ')' : ''
-  undoButton.title = (undoTarget ? (inside ? 'Back: ' : 'Undo: ') + undoTarget.message : inside ? 'Back' : 'Undo') + keys('undo')
-  redoButton.title = (redoTarget ? (inside ? 'Forward: ' : 'Redo: ') + redoTarget.message : inside ? 'Forward' : 'Redo') + keys('redo')
+  const back = (target: typeof undoTarget) => target?.kind === 'edit' && target.inside
+  undoButton.title = (undoTarget ? (back(undoTarget) ? 'Back: ' : 'Undo: ') + undoTarget.message : inside ? 'Back' : 'Undo') + keys('undo')
+  redoButton.title = (redoTarget ? (back(redoTarget) ? 'Forward: ' : 'Redo: ') + redoTarget.message : inside ? 'Forward' : 'Redo') + keys('redo')
   renderTransaction()
   renderScope()
   refreshMarks()
@@ -770,10 +777,10 @@ function actionModel(): ActionBarModel {
         const entry = activeClasses.get(label)
         return { group, name: entry?.name ?? 'Class ' + label, color: entry?.color ?? GREY, key: entry?.key }
       })
-      return { kind: 'classes', count: selectedCount(), classes }
+      return { kind: 'classes', count: selectedCount(), classes, area: !!scope }
     }
     return {
-      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits,
+      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope,
       neighbours: neighbours.slice(0, NEIGHBOUR_KEYS).map(({ group }, index) => ({
         group,
         label: edits.instances.get(group)?.label ?? '?',
@@ -839,12 +846,15 @@ function renderHint() {
   } else {
     title = 'View'
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'], ['S', 'segment'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'] as [string, string]] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
     if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
   }
   if (extending && !moveSelection) {
     title = 'Extend · ' + title
-    parts.unshift(['Lasso / brush faded points', 'add them to the scope'], ['E / Esc', 'stop extending'])
+    parts.unshift(['Lasso / brush faded points', 'add them to the area'], ['E / Esc', 'stop extending'])
+  } else if (cutting && !moveSelection) {
+    title = 'Cut · ' + title
+    parts.unshift(['Lasso / brush', scope ? 'cut points out of the area' : 'cut points away; the rest becomes the area'], ['R / Esc', 'stop cutting'])
   }
   const heading = document.createElement('b')
   heading.textContent = title
@@ -871,6 +881,7 @@ function runAction(action: Action, group: number, quick = false) {
     case 'hide': return hideSelection(false)
     case 'hide-others': return hideSelection(true)
     case 'isolate': return toggleIsolation()
+    case 'cut': return cutCommand()
     case 'cancel-move': return cancelMove()
     case 'neighbour': return moveSelectionTo(group, quick)
   }
@@ -1590,15 +1601,17 @@ function recordSelection(previous: Uint32Array, action: string) {
   if (sameSelection(previous, current)) return
   const before = scope?.points
   if (extending && before) {
-    // While extending, what the lasso or the brush picks up joins the scope.
+    // While extending, what the lasso or the brush picks up joins the area.
     const extended = mergePoints([before, current])
     if (extended.length !== before.length) {
-      setScope(extended)
-      editing.select({ selection: current }, { selection: previous },
-        'Extended the scope · ' + counts.format(extended.length - before.length) + ' points', { before, after: extended })
-      renderUi()
+      changeArea(extended, 'Extended the area · ' + counts.format(extended.length - before.length) + ' points', previous, current)
       return
     }
+  }
+  if (cutting && current.length) {
+    // While cutting, what the lasso or the brush picks up leaves the area at once.
+    cutFromArea(current, previous)
+    return
   }
   if (!current.length && !editing.transaction) return
   editing.select({ selection: current }, { selection: previous },
@@ -1624,6 +1637,7 @@ function setScope(points: Uint32Array | undefined) {
     scope = { points, mask }
   } else {
     scope = undefined
+    cutting = false
     if (extending) {
       extending = false
       showLassoCount(viewport.setContextSelectable(false))
@@ -1647,11 +1661,8 @@ function toggleIsolation() {
   const before = scope?.points
   const target = selected.length ? selected : !before ? activeGroupPoints() : undefined
   if (target?.length && !(before && sameSelection(target, before))) {
-    setScope(target)
     const what = selected.length ? '' : ' ' + (mode === 'semantic' ? className(activeEdits!.instances.get(activeGroup)!.label) : 'instance ' + activeEdits!.instances.get(activeGroup)!.label)
-    editing.select({ selection: selected }, { selection: selected },
-      (before ? 'Narrowed the scope' : 'Isolated' + what) + ' · ' + counts.format(target.length) + ' points', { before, after: target })
-    renderUi()
+    changeArea(target, (before ? 'Narrowed the area' : 'Isolated' + what) + ' · ' + counts.format(target.length) + ' points', selected, selected)
   } else if (before) {
     endIsolation()
   }
@@ -1667,21 +1678,91 @@ function activeGroupPoints() {
   return points.subarray(0, count)
 }
 
-/** Shows the whole cloud again, as a step. */
+/** Shows the whole cloud again; Ctrl+Z brings the area back. */
 function endIsolation() {
+  if (!scope || pending()) return
+  const selected = viewport.lassoSelection()
+  changeArea(undefined, 'Ended the isolation', selected, selected)
+}
+
+/**
+ * Sets the area as a change of the area history, which Ctrl+Z takes back, with the
+ * selection before and after it. Changing the area opens no edit.
+ */
+function changeArea(points: Uint32Array | undefined, message: string, selectionBefore: Uint32Array, selectionAfter: Uint32Array) {
   const before = scope?.points
-  if (!before || pending()) return
-  const previous = viewport.lassoSelection()
-  setScope(undefined)
-  editing.select({ selection: viewport.lassoSelection() }, { selection: previous }, 'Ended the isolation', { before })
+  setScope(points)
+  showLassoCount(viewport.setSelection(selectionAfter))
+  areaHistory.record({ message, before, after: points, selection: { before: selectionBefore, after: selectionAfter } })
   renderUi()
 }
 
-/** E: while isolated, lets the lasso and the brush pick up context points to add them to the scope. */
+/**
+ * Takes points out of the area; they fade into the context. Without an area, the
+ * rest of the cloud becomes the area. The area can't become empty.
+ */
+function cutFromArea(points: Uint32Array, selectionBefore: Uint32Array) {
+  if (!cloud || !points.length) return
+  const before = scope?.points
+  const rest = before ? withoutPoints(before, points) : allPointsExcept(cloud.pointCount, points)
+  const removed = (before?.length ?? cloud.pointCount) - rest.length
+  if (!removed) return
+  if (!rest.length) {
+    warn(before ? 'That would cut every point out of the area. To show the whole cloud, press End.' : 'That would cut away every point.')
+    return
+  }
+  changeArea(rest, 'Cut ' + counts.format(removed) + ' points ' + (before ? 'from the area' : 'away · ' + counts.format(rest.length) + ' points left'), selectionBefore, NO_POINTS)
+}
+
+/** The points 0 to `count` - 1 that are not in `taken` (sorted). */
+function allPointsExcept(count: number, taken: Uint32Array) {
+  const rest = new Uint32Array(count - taken.length)
+  let length = 0
+  let next = 0
+  for (let point = 0; point < count; point++) {
+    if (next < taken.length && taken[next] === point) { next++; continue }
+    rest[length++] = point
+  }
+  return rest.subarray(0, length)
+}
+
+/** R: with a selection, cuts it out of the area (or away from the cloud); without one, switches cutting on or off. */
+function cutCommand() {
+  if (!cloud || opening || pending() || drafting()) return
+  const selected = viewport.lassoSelection()
+  if (selected.length && !cutting) cutFromArea(selected, selected)
+  else toggleCut()
+}
+
+/** While cutting, every lasso polygon or brush stroke takes its points out of the area. */
+function toggleCut() {
+  if (!cloud && !cutting) return
+  segmenter?.finish()
+  cutting = !cutting
+  if (cutting && extending) toggleExtend()
+  if (cutting && !lassoTool() && !brushTool()) setTool('lasso')
+  renderUi()
+}
+
+/** The points of `all` that are not in `taken`; both sorted. */
+function withoutPoints(all: Uint32Array, taken: Uint32Array) {
+  const rest = new Uint32Array(all.length)
+  let count = 0
+  let next = 0
+  for (const point of all) {
+    while (next < taken.length && taken[next] < point) next++
+    if (next < taken.length && taken[next] === point) continue
+    rest[count++] = point
+  }
+  return rest.slice(0, count)
+}
+
+/** E: while isolated, lets the lasso and the brush pick up context points to add them to the area. */
 function toggleExtend() {
   if (!scope && !extending) return
   segmenter?.finish()
   extending = !extending
+  if (extending) cutting = false
   // Faded points must be seen to be picked up; when extending ends, the context shows as before.
   applyContext()
   showLassoCount(viewport.setContextSelectable(extending))
@@ -1695,8 +1776,9 @@ function renderScope() {
   chip.hidden = !scope || !cloud || opening
   if (!scope || chip.hidden) return
   element('scope-text').textContent = counts.format(scope.points.length) + ' points isolated'
-    + (extending ? ' · lasso or brush faded points to add them' : '')
+    + (extending ? ' · lasso or brush faded points to add them' : cutting ? ' · lasso or brush points to cut them out' : '')
   element('extend-scope').setAttribute('aria-pressed', String(extending))
+  element('cut-scope').setAttribute('aria-pressed', String(cutting))
 }
 
 function sameSelection(a: Uint32Array, b: Uint32Array) {
@@ -2135,10 +2217,14 @@ function afterChanges(changes: readonly FieldChange[]) {
  * and stop at its first step; otherwise they undo or redo whole commits. Changes
  * made before the plot was opened come from the server first.
  */
-async function changeHistory(direction: 'undo' | 'redo', quiet = false) {
+async function changeHistory(direction: 'undo' | 'redo', quiet = false, editsOnly = false) {
   const dataset = cloud
   if (!dataset || opening || pending()) return
   segmenter?.finish()
+  if (!editsOnly && historyTarget(direction)?.kind === 'area') {
+    moveArea(direction)
+    return
+  }
   const inside = !!editing.transaction
   try {
     const moved = inside
@@ -2153,6 +2239,31 @@ async function changeHistory(direction: 'undo' | 'redo', quiet = false) {
   }
 }
 
+/**
+ * What Ctrl+Z or Ctrl+Y moves over: a step or commit of the field's edits, or a change
+ * of the area, whichever was made last (undo) or first (redo).
+ */
+function historyTarget(direction: 'undo' | 'redo') {
+  const inside = !!editing.transaction
+  const edit = direction === 'undo' ? inside ? editing.backTarget : editing.undoTarget : inside ? editing.forwardTarget : editing.redoTarget
+  const area = direction === 'undo' ? areaHistory.backTarget : areaHistory.forwardTarget
+  if (area && movesFirst(direction, area, edit)) return { kind: 'area' as const, message: area.message }
+  return edit && { kind: 'edit' as const, message: edit.message, inside }
+}
+
+/** Takes back or makes again a change of the area, with its selection. */
+function moveArea(direction: 'undo' | 'redo') {
+  const change = direction === 'undo' ? areaHistory.back() : areaHistory.forward()
+  if (!change) return
+  pickRequest++
+  cancelMove()
+  lasso.cancelDraft()
+  setScope(direction === 'undo' ? change.before : change.after)
+  showLassoCount(viewport.setSelection(direction === 'undo' ? change.selection.before : change.selection.after))
+  notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + change.message)
+  renderUi()
+}
+
 /** Shows the labels and the selection after a move through the history. */
 function showMove(moved: Moved) {
   pickRequest++
@@ -2160,8 +2271,6 @@ function showMove(moved: Moved) {
   lasso.cancelDraft()
   // Labels first: updating them can drop an instance that lost its points, which clears the selection.
   if (moved.changes.length) afterChanges(moved.changes)
-  // A step changes the area back only if no other field changed it since.
-  if (moved.area && moved.area.from === scope?.points) setScope(moved.area.to)
   if (moved.view) {
     showLassoCount(viewport.setSelection(moved.view.selection))
   } else {
@@ -2472,6 +2581,8 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     hiddenPoints = undefined
     scope = undefined
     extending = false
+    cutting = false
+    areaHistory.reset()
     contextShown = false
     viewport.setContextSelectable(false)
     const session = dataset.session ?? undefined
@@ -2747,12 +2858,12 @@ function stepBack() {
   else if (moveSelection) cancelMove()
   else if (segmenting()) segmenter!.cancel()
   else if (extending) toggleExtend()
+  else if (cutting) toggleCut()
   else if (brushTool() && selectedCount() > 0) clearSelectionStep()
   else if (lassoTool() || brushTool() || segmentTool()) setTool('view')
   else if (selectedCount() > 0) clearSelectionStep()
   else if (focusMode !== 'normal') setFocus('normal')
   else if (hiddenPoints) showHiddenPoints()
-  else if (scope) endIsolation()
   else if (activeGroup) clearSelection()
   else if (idleTransaction()) void commitTransaction()
 }
@@ -2879,7 +2990,7 @@ async function jumpHistory(list: 'step' | 'commit', position: number) {
   for (;;) {
     const current = at()
     if (current === undefined || current === position) return
-    await changeHistory(position < current ? 'undo' : 'redo', true)
+    await changeHistory(position < current ? 'undo' : 'redo', true, true)
     if (at() === current) return
   }
 }
@@ -2974,7 +3085,7 @@ function registerCommands() {
       id: 'back',
       keys: ['Escape'],
       enabled: () => !menu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || selectedCount() > 0
-        || focusMode !== 'normal' || !!hiddenPoints || !!scope || extending || !!activeGroup || idleTransaction(),
+        || focusMode !== 'normal' || !!hiddenPoints || extending || cutting || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
     { id: 'palette', keys: ['Mod+k'], whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
@@ -3007,7 +3118,8 @@ function registerCommands() {
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || !!activeGroup) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
     { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },
-    { id: 'extend', keys: ['e'], label: 'Extend the isolated scope on / off', enabled: () => (!!scope || extending) && !drafting(), run: toggleExtend },
+    { id: 'extend', keys: ['e'], label: 'Extend the isolated area on / off', enabled: () => (!!scope || extending) && !drafting(), run: toggleExtend },
+    { id: 'cut', keys: ['r'], label: 'Cut the selection away / out of the area; cutting on / off', enabled: () => !!cloud && !drafting() && !pending(), run: cutCommand },
     { id: 'hide-others', keys: [], label: 'Hide everything except the selection', enabled: () => selectedCount() > 0 && !drafting(), run: () => hideSelection(true) },
     { id: 'frame', keys: ['f'], label: 'Frame the selection or instance', enabled: () => !!cloud && !opening && !drafting(), run: frameView },
     { id: 'colors', keys: ['c'], label: 'Switch colors: labels ↔ other', enabled: () => !!cloud && !opening, run: toggleColors },

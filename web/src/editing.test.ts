@@ -94,26 +94,15 @@ describe('Editing', () => {
     expect(sent).toEqual([])
   })
 
-  it('changes the area back and forth only over the steps that changed it', async () => {
+  it('times steps and commits, so other histories can be ordered against them', async () => {
     const { editing, edit } = setup([1, 1, 2], ['a', 'b'])
-    const isolated = points(0, 1)
-    const extended = points(0, 1, 2)
-    editing.select({ selection: isolated }, { selection: points() }, 'Isolated', { after: isolated })
+    editing.select({ selection: points(0) }, { selection: points() }, 'Lasso')
     edit(points(0), 2, 'inside')
-    editing.select({ selection: points() }, { selection: points() }, 'Extended', { before: isolated, after: extended })
-    expect(await editing.back()).toMatchObject({ view: { selection: points() }, area: { from: extended, to: isolated } })
-    const edited = await editing.back()
-    expect(edited?.view).toEqual({ selection: isolated })
-    expect(edited).not.toHaveProperty('area')
-    expect(await editing.back()).toMatchObject({ view: { selection: points() }, area: { from: isolated, to: undefined } })
-    expect((await editing.forward())?.area).toEqual({ from: undefined, to: isolated })
-  })
-
-  it('leaves the area out of commits and discards', async () => {
-    const { editing, edit } = setup([1, 1, 2], ['a', 'b'])
-    editing.select({ selection: points(0) }, { selection: points() }, 'Isolated', { after: points(0) })
-    edit(points(0), 2, 'inside')
-    expect(await editing.discard()).not.toHaveProperty('area')
+    const [lasso, step] = editing.transaction!.steps
+    expect(step.at).toBeGreaterThan(lasso.at!)
+    const result = await editing.commit()
+    expect(result?.commit?.at).toBeGreaterThan(step.at!)
+    expect(editing.undoTarget).toBe(result?.commit)
   })
 
   it('lists the points the open transaction changes, without ones changed back', async () => {

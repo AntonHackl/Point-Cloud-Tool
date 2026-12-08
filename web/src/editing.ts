@@ -3,6 +3,7 @@ import type { EditRequest } from './edit-sync'
 import { decodeCommit, fieldsOf, History, squash, type Commit, type Edit, type FieldChange } from './history'
 import type { InstanceEdits } from './instance-edits'
 import { forEachPoint } from './point-history'
+import { tick } from './area-history'
 
 /** The kind of edit a step made, for the transaction's summary. */
 export type EditTool = 'class' | 'move' | 'split' | 'unassign' | 'merge' | 'revert'
@@ -11,32 +12,20 @@ export type EditTool = 'class' | 'move' | 'split' | 'unassign' | 'merge' | 'reve
 export type View = { selection: Uint32Array }
 
 /**
- * A change of the area, the points being worked on while the rest of the plot is
- * context: sorted points, or undefined for the whole plot. The area belongs to the
- * plot, not to a field's transaction, so commits and other fields leave it be; a step
- * that changed it changes it back when the history moves over it.
- */
-export type AreaChange = { before?: Uint32Array; after?: Uint32Array }
-
-/**
  * One step of the open transaction. An edit step changed labels and is stored on the
- * server; a view step changed only the selection or the area and lives in the viewer.
- * `view` is the view after the step.
+ * server; a view step changed only the selection and lives in the viewer. `view` is
+ * the view after the step, and `at` when it was taken (see `tick`); steps from before
+ * the plot opened have none.
  */
 export type Step =
-  | { kind: 'edit'; id: number; message: string; tool?: EditTool; points: number; changes?: FieldChange[]; view: View }
-  | { kind: 'view'; message: string; view: View; area?: AreaChange }
+  | { kind: 'edit'; id: number; message: string; tool?: EditTool; points: number; changes?: FieldChange[]; view: View; at?: number }
+  | { kind: 'view'; message: string; view: View; at?: number }
 
 /** What a move through the history changed, for the view to show. */
 export type Moved = {
   changes: FieldChange[]
   /** The selection to restore, if the move restores it. */
   view?: View
-  /**
-   * The step moved over changed the area from `from` to `to`. The viewer applies it
-   * only while the area is still `from`: another field may have changed it since.
-   */
-  area?: { from?: Uint32Array; to?: Uint32Array }
   message: string
 }
 
@@ -159,15 +148,15 @@ export class Editing {
     this.open!.server = true
   }
 
-  /** Adds a change of the selection or the area as a step of the open transaction, opening one if needed. */
-  select(view: View, previous: View, message: string, area?: AreaChange) {
-    this.add({ kind: 'view', message, view, ...area && { area } }, previous)
+  /** Adds a change of the selection as a step of the open transaction, opening one if needed. */
+  select(view: View, previous: View, message: string) {
+    this.add({ kind: 'view', message, view }, previous)
   }
 
   private add(step: Step, previous: View) {
     const open = this.open ??= { steps: [], cursor: 0, start: previous, server: false }
     open.steps.length = open.cursor
-    open.steps.push(step)
+    open.steps.push({ ...step, at: tick() })
     open.cursor++
     this.changedState()
   }
@@ -279,10 +268,7 @@ export class Editing {
     }
     open.cursor += direction === 'back' ? -1 : 1
     this.changedState()
-    const area = step.kind === 'view' && step.area
-      ? direction === 'back' ? { from: step.area.after, to: step.area.before } : { from: step.area.before, to: step.area.after }
-      : undefined
-    return { changes, view: this.viewAt(open, open.cursor), ...area && { area }, message: step.message }
+    return { changes, view: this.viewAt(open, open.cursor), message: step.message }
   }
 
   /**
@@ -304,7 +290,7 @@ export class Editing {
     this.close()
     if (!changes.length) return {}
     const commit: Commit = {
-      id, message: text, time: Date.now(), fields: fieldsOf(changes),
+      id, message: text, time: Date.now(), at: tick(), fields: fieldsOf(changes),
       points: changes.reduce((sum, change) => sum + change.count, 0), changes,
     }
     this.history.add(commit)
