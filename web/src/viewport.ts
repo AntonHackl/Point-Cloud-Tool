@@ -1251,27 +1251,13 @@ export class Viewport {
     return next
   }
 
-  pick(x: number, y: number): Promise<number | undefined> {
-    const currentCloud = this.geometry
-    return this.queuePick(async () => {
-      if (!currentCloud || currentCloud !== this.geometry) return
-      const rect = this.renderer.domElement.getBoundingClientRect()
-      const width = this.drawingSize.x
-      const height = this.drawingSize.y
-      const px = Math.floor((x - rect.left) * width / rect.width)
-      const py = height - 1 - Math.floor((y - rect.top) * height / rect.height)
-      if (px < 0 || py < 0 || px >= width || py >= height) return
-      const bytes = await this.readPickRegion(px, py, 1, 1)
-      const code = new DataView(bytes.buffer).getUint32(0, true)
-      return code === 0 ? undefined : code - 1
-    })
-  }
-
   /**
-   * The point a click within `radius` CSS pixels is meant for: the nearest drawn there, where points
-   * farther back count as a little farther away, so a click doesn't slip through a gap to the background.
+   * The point a click within `radius` CSS pixels is meant for, found as the orbit pivot is: points
+   * are drawn at least `PIVOT_MIN_POINT_SIZE` wide, so a click between them doesn't slip through a gap,
+   * and the nearest drawn there wins, where points farther back count as farther away. With `accept`,
+   * only the points it accepts count, unless there are none; clicks on instances skip unassigned ground.
    */
-  pickNear(x: number, y: number, radius = 8): Promise<number | undefined> {
+  pickNear(x: number, y: number, radius = 8, accept?: (point: number) => boolean): Promise<number | undefined> {
     const currentCloud = this.geometry
     return this.queuePick(async () => {
       if (!currentCloud || currentCloud !== this.geometry) return
@@ -1288,10 +1274,13 @@ export class Viewport {
       const rows = Math.min(height, Math.floor(centerY + tolerance) + 1) - bottom
       if (columns <= 0 || rows <= 0) return
       const camera = this.syncViewCamera().clone()
-      const bytes = await this.readPickRegion(left, bottom, columns, rows, camera)
+      const pickSize = Math.max(this.pointSize, PIVOT_MIN_POINT_SIZE) * pixelRatio
+      const bytes = await this.readPickRegion(left, bottom, columns, rows, camera, pickSize)
       if (currentCloud !== this.geometry) return
       const region = { x: left, y: bottom, columns, rows }
-      return choosePivot(pickCandidates(bytes, region, centerX, centerY, tolerance, camera, currentCloud), tolerance)
+      const candidates = [...pickCandidates(bytes, region, centerX, centerY, tolerance, camera, currentCloud)]
+      const accepted = accept ? candidates.filter(candidate => accept(candidate.point)) : candidates
+      return choosePivot(accepted.length ? accepted : candidates, DEPTH_PENALTY * pixelRatio)
     })
   }
 }

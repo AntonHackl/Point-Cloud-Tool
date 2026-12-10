@@ -90,7 +90,6 @@ const ssaoStrengthSlider = element<HTMLInputElement>('ssao-strength-slider')
 const ssaoStrengthValue = element<HTMLOutputElement>('ssao-strength-value')
 const ssaoRadiusSlider = element<HTMLInputElement>('ssao-radius-slider')
 const ssaoRadiusValue = element<HTMLOutputElement>('ssao-radius-value')
-const startReviewButton = element<HTMLButtonElement>('start-review')
 const previousTreeButton = element<HTMLButtonElement>('review-previous')
 const nextTreeButton = element<HTMLButtonElement>('review-next')
 const markReviewedButton = element<HTMLButtonElement>('review-done')
@@ -258,8 +257,6 @@ let activeEdits: InstanceEdits | undefined
 const reviewByField = new Map<number, ReviewProgress>()
 let reviewProgress: ReviewProgress | undefined
 let reviewRows: ReviewTree[] = []
-let reviewRequest = 0
-let reviewLoading = false
 /** The labels of every field loaded since the plot opened, kept up to date by edits, undo, and redo. */
 const fieldLabels = new Map<number, InstanceEdits>()
 let moveSelection: Uint32Array | undefined
@@ -477,7 +474,6 @@ try {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
     if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
   })
-  startReviewButton.addEventListener('click', () => { void startReview() })
   previousTreeButton.addEventListener('click', () => stepReview(-1))
   nextTreeButton.addEventListener('click', () => stepReview(1))
   markReviewedButton.addEventListener('click', markReviewed)
@@ -1203,7 +1199,7 @@ function renderHint() {
     title = 'View'
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'], ['S', 'segment'],
       ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot'], ...(currentOrigin() && !currentOrigin()!.changed ? [['Shift+A', 'done, next area']] : [])] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
-    if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
+    if (!markReviewedButton.disabled) parts.push(['Space', reviewRows.some(row => row.group === activeGroup) ? 'done, next' : 'start review'])
   }
   if (extending && !moveSelection) {
     title = 'Extend · ' + title
@@ -1788,51 +1784,42 @@ function applyClassLists() {
 }
 
 function reviewControls() {
-  const busy = opening || pending() || reviewLoading || !!moveSelection
+  const busy = opening || pending() || !!moveSelection
   const index = reviewRows.findIndex(row => row.group === activeGroup)
-  startReviewButton.disabled = busy || !activeEdits
   previousTreeButton.disabled = busy || !reviewProgress || index <= 0
   nextTreeButton.disabled = busy || !reviewProgress || index >= reviewRows.length - 1
-  markReviewedButton.disabled = busy || !reviewProgress || index < 0
+  // Without a selected instance, Space starts with the next one to review.
+  markReviewedButton.disabled = busy || !reviewProgress || (index < 0 && !nextToReview())
 }
 
 function resetReview() {
-  reviewRequest++
-  reviewLoading = false
   reviewProgress = undefined
   reviewRows = []
   reviewList.replaceChildren()
-  startReviewButton.hidden = false
-  element('review-queue').hidden = true
   element('review-status').textContent = ''
   element('review-progress').hidden = true
 }
 
-async function startReview(saved?: ReviewProgress) {
-  const dataset = cloud
+/**
+ * Opens the review queue of the instance field. It shows the whole cloud and selects nothing:
+ * Space, Skip, or a row in the list starts with an instance.
+ */
+function openReview(saved?: ReviewProgress) {
   const field = activeField
   const edits = activeEdits
-  if (!dataset || field === undefined || !edits || reviewLoading) return
-  const serial = ++reviewRequest
-  reviewLoading = true
-  reviewControls()
-  try {
-    if (serial !== reviewRequest || cloud !== dataset || activeEdits !== edits) return
-    reviewProgress = saved ?? reviewByField.get(field) ?? { reviewed: new Set() }
-    reviewByField.set(field, reviewProgress)
-    startReviewButton.hidden = true
-    element('review-queue').hidden = false
-    updateReviewRows(edits)
-    const current = reviewRows.find(row => row.label === reviewProgress?.current && !reviewProgress.reviewed.has(row.label))
-    const next = current ?? reviewRows.find(row => !reviewProgress?.reviewed.has(row.label))
-    if (next && !opening) focusReviewTree(next.group)
-    else renderReview()
-  } finally {
-    if (serial === reviewRequest) {
-      reviewLoading = false
-      renderUi()
-    }
-  }
+  if (!cloud || field === undefined || !edits) return
+  reviewProgress = saved ?? reviewByField.get(field) ?? { reviewed: new Set() }
+  reviewByField.set(field, reviewProgress)
+  updateReviewRows(edits)
+  renderReview()
+}
+
+/** The instance review goes to next: where it stopped, else the first not reviewed yet. */
+function nextToReview() {
+  const progress = reviewProgress
+  if (!progress) return
+  const unfinished = (tree: ReviewTree) => !progress.reviewed.has(tree.label)
+  return reviewRows.find(row => row.label === progress.current && unfinished(row)) ?? reviewRows.find(unfinished)
 }
 
 function updateReviewRows(edits: InstanceEdits) {
@@ -1892,7 +1879,8 @@ function renderReview() {
   element('review-status').textContent = counts.format(total - reviewed) + ' to go'
   element('review-current').textContent = current
     ? 'Instance ' + current.label + ' · ' + counts.format(current.pointCount) + ' points'
-    : reviewed === total ? 'All instances reviewed ✓' : 'Pick an instance from the list.'
+    : reviewed === total ? 'All instances reviewed ✓' : 'Press Space to start, or pick an instance from the list.'
+  element('review-done-label').textContent = current ? 'Done → next' : 'Start'
   element('review-progress').hidden = false
   element('review-progress-text').textContent = counts.format(reviewed) + ' / ' + counts.format(total) + ' reviewed'
   element('review-progress-bar').style.width = (total ? reviewed / total * 100 : 0) + '%'
@@ -1919,7 +1907,12 @@ function stepReview(direction: -1 | 1) {
 function markReviewed() {
   const progress = reviewProgress
   const index = reviewRows.findIndex(row => row.group === activeGroup)
-  if (!progress || index < 0 || markReviewedButton.disabled) return
+  if (!progress || markReviewedButton.disabled) return
+  if (index < 0) {
+    const next = nextToReview()
+    if (next) focusReviewTree(next.group)
+    return
+  }
   progress.reviewed.add(reviewRows[index].label)
   sessionChanged()
   const unfinished = (tree: ReviewTree) => !progress.reviewed.has(tree.label)
@@ -3150,11 +3143,7 @@ async function updateInstanceField(keepStatus = false) {
     if (serial !== groupRequest) return
     renderUi()
     if (!opening) status(note, noteIsError)
-    const progress = reviewByField.get(activeField)
-    if (!semantic && progress) {
-      reviewByField.set(activeField, progress)
-      await startReview(progress)
-    }
+    if (!semantic) openReview(reviewByField.get(activeField))
   } catch (error) {
     if (serial !== groupRequest) return
     instanceField.value = ''
@@ -3201,6 +3190,9 @@ async function loadPair(dataset: Cloud, serial: number) {
   }
 }
 
+/** How far from a click, in CSS pixels, a point can be and still be the one clicked. */
+const CLICK_RADIUS = 16
+
 async function selectPoint(x: number, y: number) {
   const dataset = cloud
   const field = activeField
@@ -3209,7 +3201,8 @@ async function selectPoint(x: number, y: number) {
   const serial = ++pickRequest
   const start = performance.now()
   try {
-    const point = await viewport.pick(x, y)
+    // Picked like the orbit pivot, so a click between the points of a tree still takes the tree.
+    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
     if (serial !== pickRequest) return
     const group = point === undefined ? 0 : edits.groups[point]
     if (point === undefined || !group) {
@@ -3589,7 +3582,6 @@ function registerCommands() {
     { id: 'points-larger', keys: [], label: 'Points: larger', run: () => display.set({ pointSize: stepPointSize(display.get().pointSize, 1) }) },
     { id: 'view-top', keys: [], label: 'View from the top', enabled: () => !!cloud, run: () => viewport.viewFrom('top') },
     { id: 'view-side', keys: [], label: 'View from the side', enabled: () => !!cloud, run: () => viewport.viewFrom('side') },
-    { id: 'start-review', keys: [], label: 'Start review', enabled: () => !startReviewButton.hidden && !startReviewButton.disabled && mode === 'instances', run: () => void startReview() },
     { id: 'edit-classes', keys: [], label: 'Edit classes…', enabled: () => !editClassesButton.disabled && mode === 'semantic', run: editClasses },
     { id: 'show-classes', keys: [], label: 'Show all classes', enabled: () => !!hiddenSet()?.size, run: () => setAllClasses(true) },
     { id: 'hide-classes', keys: [], label: 'Hide all classes', enabled: () => !!classSource(), run: () => setAllClasses(false) },

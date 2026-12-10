@@ -71,11 +71,10 @@
       </section>
       <section id="instance-review" class="panel-section" hidden>
         <div class="panel-head"><h2>Review</h2><span id="review-status" class="muted" role="status"></span></div>
-        <button id="start-review" type="button" disabled>Start review</button>
-        <div id="review-queue" hidden>
+        <div id="review-queue">
           <div class="review-card">
             <p id="review-current" class="review-current"></p>
-            <button id="review-done" class="primary" type="button" aria-keyshortcuts="Space">Done → next <kbd aria-hidden="true">Space</kbd></button>
+            <button id="review-done" class="primary" type="button" aria-keyshortcuts="Space"><span id="review-done-label">Done → next</span> <kbd aria-hidden="true">Space</kbd></button>
             <div class="review-actions">
               <button id="review-previous" type="button" aria-keyshortcuts="ArrowLeft">◀ Back <kbd aria-hidden="true">←</kbd></button>
               <button id="review-next" type="button" aria-keyshortcuts="ArrowRight">Skip <kbd aria-hidden="true">→</kbd></button>

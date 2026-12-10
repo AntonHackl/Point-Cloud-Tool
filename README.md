@@ -76,6 +76,8 @@ In Instances mode, **I** or **Focus** cycles the focus on the selected instance:
 
 **F** frames the selection, else the instance in focus or the selected class or instance. **Top** looks straight down and **Side** looks horizontally from the current side. **Point size** sets the size of the points, from 1 to 10 pixels; the browser remembers it. The command search also has **Points: smaller** and **Points: larger**. **EDL** turns on eye-dome lighting, which darkens points where the depth jumps, so trunks, branches and the outline of the plot stand out. **SSAO** turns on ambient occlusion, which darkens hollows such as where stems meet the ground or the inside of a crown; EDL and SSAO can be combined. The arrow next to each opens its options: **Strength** sets how dark edges or hollows get, and for SSAO, **Radius** sets how far, in metres, it looks for hollows. All of these settings are remembered.
 
+A click selects the class or instance of the point under it. Clicks find their point as the orbit pivot does, so a click between the points of a tree, or just beside it, still takes the tree; in Instances mode, unassigned points such as the ground count only when no instance is within 16 pixels of the click.
+
 A bar with the fixes for the selection appears at the bottom of the view:
 
 | Mode | With a lasso selection | Keys |
@@ -107,7 +109,7 @@ Choose **⋯ → Export LAZ** to download a regular `*_edited.laz` with the curr
 
 ### Review
 
-In Instances mode, choose **Start review** to open the queue for the selected instance field. Click a row to frame the instance. **Back** and **Skip** (**←** and **→**) browse the queue, and **Done → next** (**Space**) marks the instance reviewed and moves to the next unfinished one. Space works unless a text field or a button you reached with Tab has focus. The top bar shows how many instances are reviewed. Edits and history actions return affected instances to the unfinished queue. Review progress is saved on the server and stored in projects. Earlier LAZ exports with embedded review progress can still be opened.
+In Instances mode, the left panel shows the review queue of the instance field right away, with the whole cloud in view and nothing selected. **Start** (**Space**) goes to where the review stopped, or the first instance not reviewed yet; click a row to frame that instance instead. Each instance of the review shows in **Neighbours** focus. **Back** and **Skip** (**←** and **→**) browse the queue, and **Done → next** (**Space**) marks the instance reviewed and moves to the next unfinished one. Space works unless a text field or a button you reached with Tab has focus. The top bar shows how many instances are reviewed. Edits and history actions return affected instances to the unfinished queue. Review progress is saved on the server and stored in projects. Earlier LAZ exports with embedded review progress can still be opened.
 
 The server binds to loopback and keeps one plot in memory; opening another plot replaces it. Points retain their original LAS record index. The viewer centers coordinates for rendering. Instance labels remain exact, including 64-bit integers, and points with a declared missing label cannot be selected as an instance.
 
