@@ -15,6 +15,7 @@ import { CONTEXT, VISIBLE } from './focus'
 import { choosePivot, DEPTH_PENALTY, PIVOT_MIN_POINT_SIZE, type PivotCandidate } from './pivot'
 import type { FarRange } from './far-limit'
 import type { CameraView } from './api-types/CameraView'
+import type { StepView } from './api-types/StepView'
 
 export type Bounds = [[number, number, number], [number, number, number]]
 
@@ -573,6 +574,34 @@ export class Viewport {
       target: this.controls.target.toArray(),
       rotation: [x, y, z, w],
     }
+  }
+
+  /**
+   * The view the lasso and the brush select through now, for the source of a
+   * selection step: the camera, the exact view-projection matrix, and the view's size.
+   */
+  stepView(): StepView {
+    const width = this.container.clientWidth
+    const height = this.container.clientHeight
+    const camera = this.syncViewCamera()
+    camera.updateMatrixWorld()
+    const matrix = new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements
+    return {
+      camera: this.cameraView(), matrix: [...matrix], width, height, fov: camera.fov, near: camera.near, far: camera.far,
+    }
+  }
+
+  /** How many points the lasso and the brush could select now. */
+  selectableCount() {
+    const visibility = this.geometry?.getAttribute('visibility').array
+    let count = 0
+    if (visibility) for (let i = 0; i < visibility.length; i++) if (this.selectable(visibility[i])) count++
+    return count
+  }
+
+  /** The depth limit the lasso and the brush keep to now, if any. */
+  activeFarLimit() {
+    return this.lassoTool ? this.farLimit : undefined
   }
 
   /** Puts the camera back where `cameraView` found it. */

@@ -347,6 +347,8 @@ kbd {
 
 .neighbour-list { max-height: 30vh; overflow: auto; }
 .palette-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; }
+.annotator-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; white-space: nowrap; }
+.annotator-button[data-unset] { color: #ffd28a; }
 
 /* Command search (Ctrl+K) */
 .palette { width: min(36rem, calc(100vw - 2rem)); padding: 0; margin-top: 12vh; overflow: hidden; }

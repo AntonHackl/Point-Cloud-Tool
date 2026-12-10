@@ -33,6 +33,16 @@ function setup(groups: number[], names: string[], fetched?: Uint32Array, changed
 }
 
 describe('Editing', () => {
+  it('sends the source of an edit with the points of its steps after the edit\'s own', () => {
+    const { sent, editing, field } = setup([1, 1, 2, 2], ['a', 'b'])
+    const change = new Edit()
+    change.assign(0, field, points(0, 1), 2)
+    const source = { v: 1 as const, at: 5, session: 's', tool: 'class' as const, selected: 2, steps: [] }
+    editing.edit(change, 'to b', 'class', { selection: points(0, 1) }, undefined, { source, points: points(0, 1) })
+    expect(sent[0]).toMatchObject({ kind: 'step', source })
+    expect([...sent[0].points!]).toEqual([0, 1, 0, 1])
+  })
+
   it('moves back and forth over the steps of a transaction and commits their net change', async () => {
     const { sent, editing, edit, groups } = setup([1, 1, 2, 2], ['a', 'b'])
     editing.select({ selection: points(0, 1) }, { selection: points() }, 'Lasso')

@@ -13,7 +13,7 @@ use ts_rs::TS;
 pub const MAX_CLICKS: usize = 64;
 
 /// How SNAP normalises a cloud, matching what it was trained on.
-#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, TS)]
+#[derive(Clone, Copy, Debug, Default, Deserialize, PartialEq, Eq, Serialize, TS)]
 #[ts(export)]
 pub enum SegmentDomain {
     /// Street and terrain scans: mobile, terrestrial, or drone lidar seen from the ground (5 cm grid).
@@ -66,6 +66,19 @@ pub struct SegmentInfo {
     /// prepared, if this request needed one.
     pub wait_seconds: Option<f64>,
     pub segment_seconds: f64,
+    /// The checkpoint that computed the mask; services from before it was reported leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub model: Option<SegmentModel>,
+}
+
+/// A model checkpoint: its file name and the SHA-256 of its bytes, as lowercase hex.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct SegmentModel {
+    pub file: String,
+    pub sha256: String,
 }
 
 /// The body of `POST /api/plots/{id}/segment/map`.

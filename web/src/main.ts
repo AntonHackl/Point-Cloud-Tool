@@ -27,7 +27,7 @@ import { InstanceEdits } from './instance-edits'
 import { Brush, radiusAt, sliderPosition } from './brush'
 import { Lasso } from './lasso'
 import { operationFor, type SelectionOp } from './polygon'
-import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, Segmenter, type SegmentDomain } from './segment'
+import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, Segmenter, type SegmentDomain, type SegmentObject } from './segment'
 import type { SegmentStatus } from './api-types/SegmentStatus'
 import { createStore } from './store'
 import { Toasts } from './toasts'
@@ -37,8 +37,13 @@ import type {
 } from './types'
 import { Viewport } from './viewport'
 import type { CompactResult } from './api-types/CompactResult'
+import type { SelectionContext } from './api-types/SelectionContext'
+import type { StepView } from './api-types/StepView'
+import { editSource, sameSelection, single, SelectionTracker, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
+/** The annotator code stored with each edit, set once per browser. */
+const ANNOTATOR = 'point-cloud-tool:annotator'
 /** `?debug` in the URL shows the frame rate and, in the Segment tool, the prepared tiles and the click window. */
 const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
@@ -77,6 +82,7 @@ const exportButton = element<HTMLButtonElement>('export-laz')
 const saveProjectButton = element<HTMLButtonElement>('save-project')
 const discardButton = element<HTMLButtonElement>('discard-edits')
 const compactButton = element<HTMLButtonElement>('compact-log')
+const annotatorButton = element<HTMLButtonElement>('annotator-button')
 const menuButton = element<HTMLButtonElement>('menu-button')
 const menu = element('menu')
 const areasButton = element<HTMLButtonElement>('areas-button')
@@ -128,7 +134,9 @@ const editQueue = new EditQueue(message => editRejected(message))
 function createEditing(field: number) {
   return new Editing({
     push: edit => {
-      const seq = editQueue.push(edit)
+      const seq = editQueue.push({ ...edit, source: edit.source ?? baseSource() })
+      // The log now records sources, so the server keeps it whole.
+      compactable = false
       // The server marks done areas whose labels a commit, undo, or redo changes.
       if (edit.kind === 'commit' || edit.kind === 'undo' || edit.kind === 'redo') refreshSavedAreasAfterEdits()
       return seq
@@ -197,6 +205,8 @@ let editPending = false
 const pending = () => editPending || editing.busy
 /** The next click on an instance moves the points there and commits at once. */
 let quickMove = false
+/** The points waiting for a click are a whole instance (Merge), not a selection (Move). */
+let moveMerges = false
 /**
  * The area: the points being worked on, sorted, with a mask (1 = in scope). The rest
  * of the cloud is context: drawn faded, and out of reach of the lasso, the brush, and
@@ -243,6 +253,21 @@ let marksRequest = 0
 let marksShown = ''
 /** The selection when the current brush stroke began. */
 let strokeStart: Uint32Array | undefined
+/** The view the current brush stroke paints through, and what it could select when it began. */
+let strokeView: { view: StepView; context: SelectionContext } | undefined
+/** How the selection came about, step by step, for the source of the edit made with it. */
+const tracker = new SelectionTracker()
+/**
+ * The steps that built each selection handed out by `selectionNow`, so that going back
+ * to a selection, or showing hidden points again, brings back how it came about.
+ */
+const stepsOf = new WeakMap<Uint32Array, SelectionSteps>()
+/** A random ID per page load, which groups the operations of one sitting in the edit log. */
+const sourceSession = randomId()
+/** The server would compact the open plot's edit log: no operation in it records a source. */
+let compactable = false
+/** The annotator code was asked for since the page loaded, so opening another plot doesn't ask again. */
+let annotatorAsked = false
 /** What the history drawer last showed, so it redraws only after a change. */
 let historyShown = ''
 let activeField: number | undefined
@@ -315,24 +340,31 @@ try {
   ssaoRadiusSlider.addEventListener('input', () => display.set({ ssaoRadius: clampSsaoRadius(Number(ssaoRadiusSlider.value)) }))
   lasso = new Lasso(viewportContainer, {
     canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool() && !segmentTool(),
-    finish: (path, op) => {
-      const previous = viewport.lassoSelection()
+    finish: (path, op, started) => {
+      const previous = selectionNow()
+      const corners = path.map(({ x, y }): [number, number] => [tenth(x), tenth(y)])
+      const draft: StepDraft = { kind: 'lasso', corners, mode: op, start: started, view: viewport.stepView(), context: selectionContext() }
       showLassoCount(viewport.applyLasso(path, op))
-      recordSelection(previous, LASSO_NAMES[op])
+      recordSelection(previous, LASSO_NAMES[op], draft)
     },
     change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
   })
   brush = new Brush(viewportContainer, {
     canStart: () => !!cloud && !opening && !pending() && !moveSelection,
     begin: () => {
-      strokeStart = viewport.lassoSelection()
+      strokeStart = selectionNow()
+      strokeView = { view: viewport.stepView(), context: selectionContext() }
       viewport.beginStroke()
     },
     paint: (mask, op) => viewport.paintStroke(mask, op),
-    end: (mask, op) => {
+    end: (mask, op, stroke) => {
       showLassoCount(viewport.endStroke(mask, op))
-      recordSelection(strokeStart ?? NO_POINTS, op === 'subtract' ? 'Brush −' : 'Brush')
+      const draft: StepDraft = { kind: 'brush', dabs: stroke.dabs, mode: op, start: stroke.started, ...strokeView }
+      // Without the selection the stroke began with, its points can't be told apart from
+      // earlier steps', so the change is recorded as unexplained rather than as the brush's.
+      recordSelection(strokeStart ?? NO_POINTS, op === 'subtract' ? 'Brush −' : 'Brush', strokeStart && draft)
       strokeStart = undefined
+      strokeView = undefined
     },
     change: ({ tool, op, radius }) => selection.set({ brush: tool, erasing: op === 'subtract', brushRadius: radius }),
   })
@@ -346,13 +378,13 @@ try {
       return requestMap(cloud.id, domain)
     },
     apply: (points, op, replace) => {
-      if (!replace) segmentStart = viewport.lassoSelection()
+      if (!replace) segmentStart = selectionNow()
       showLassoCount(viewport.applyPoints(points, op, replace))
     },
     remove: () => showLassoCount(viewport.removeLastPoints()),
     // A finished object is one step of the selection's history.
-    done: op => {
-      if (segmentStart) recordSelection(segmentStart, SEGMENT_NAMES[op])
+    done: (op, object) => {
+      if (segmentStart) recordSelection(segmentStart, SEGMENT_NAMES[op], snapStep(op, object))
       segmentStart = undefined
     },
     error: message => warn(message),
@@ -535,27 +567,30 @@ try {
   plotButton.addEventListener('click', showPlotBrowser)
   element('open-plot').addEventListener('click', showPlotBrowser)
   element('library-folders').addEventListener('click', () => void editLibraryFolders())
-  // Dropping LAS/LAZ or project files on the window uploads the first one, like Open file….
+  // Dropping LAS/LAZ or project files on the window uploads the first one, like Open file…;
+  // a `*.labels.json` dropped with it says where its labels came from.
   window.addEventListener('dragover', event => {
     if (!event.dataTransfer?.types.includes('Files')) return
     event.preventDefault()
     event.dataTransfer.dropEffect = 'copy'
   })
   window.addEventListener('drop', event => {
-    const file = event.dataTransfer?.files[0]
-    if (!file) return
+    const files = [...event.dataTransfer?.files ?? []]
+    if (!files.length) return
     event.preventDefault()
-    if (!opening) void openFile(file)
+    if (!opening) openFiles(files)
   })
   reset.addEventListener('click', () => {
     lasso.cancelDraft()
     viewport.reset()
   })
   input.addEventListener('change', () => {
-    const file = input.files?.[0]
+    const files = [...input.files ?? []]
     input.value = ''
-    if (file) void openFile(file)
+    if (files.length) openFiles(files)
   })
+  annotatorButton.addEventListener('click', () => void askAnnotator())
+  renderAnnotator()
   color.addEventListener('change', () => {
     const field = cloud?.fields.find(field => String(field.id) === color.value)
     if (field) scale.value = field.categorical ? 'categories' : 'gradient'
@@ -990,7 +1025,7 @@ function enterArea(points: Uint32Array, camera: CameraView, message: string, ori
   lasso.cancelDraft()
   if (origin) areaOrigins.set(points, origin)
   // A new area, not a refinement of the current one: it keeps only an origin of its own.
-  changeArea(points, message, viewport.lassoSelection(), NO_POINTS, false)
+  changeArea(points, message, selectionNow(), NO_POINTS, false)
   viewport.setCameraView(camera)
   cameraSaver.markDirty()
   renderUi()
@@ -1000,7 +1035,7 @@ function enterArea(points: Uint32Array, camera: CameraView, message: string, ori
 function toggleArea() {
   if (!cloud || opening || pending() || drafting()) return
   if (scope) {
-    const selected = viewport.lassoSelection()
+    const selected = selectionNow()
     changeArea(undefined, 'Showed the whole plot', selected, selected)
   } else if (lastArea) {
     const { points, camera } = lastArea
@@ -1087,7 +1122,11 @@ function renderUi() {
   renderScope()
   refreshMarks()
   renderHistory()
-  exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = compactButton.disabled = busy || !!downloading || !cloud
+  exportButton.disabled = saveProjectButton.disabled = discardButton.disabled = busy || !!downloading || !cloud
+  compactButton.disabled = busy || !!downloading || !cloud || !compactable
+  compactButton.title = cloud && !compactable
+    ? 'This plot\'s edit log records how each edit was made, for evaluating annotation errors. Compacting would drop undone and discarded edits, so it is off.'
+    : ''
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
   lassoButton.disabled = brushButton.disabled = segmentButton.disabled = busy || !cloud
@@ -1357,8 +1396,9 @@ function toggleHidden(others: boolean) {
   // H selects the points it hid again; Shift+H kept its selection all along.
   if (!others && selections.length) {
     segmenter?.finish()
-    const previous = viewport.lassoSelection()
+    const previous = selectionNow()
     showLassoCount(viewport.setSelection(mergePoints(selections)))
+    tracker.restore(selections.flatMap(hidden => stepsOf.get(hidden) ?? []), viewport.lassoSelection())
     recordSelection(previous, 'Showed the hidden points')
   }
 }
@@ -1380,7 +1420,7 @@ function mergePoints(lists: readonly Uint32Array[]) {
 
 function hideSelection(others: boolean) {
   if (!cloud || opening || !selectedCount()) return
-  const selected = viewport.lassoSelection()
+  const selected = selectionNow()
   const mask = hiddenPoints?.mask ?? new Uint8Array(cloud.pointCount)
   if (others) {
     const keep = new Uint8Array(cloud.pointCount)
@@ -1478,7 +1518,7 @@ function moveSelectionTo(group: number, quick = false) {
   const edits = activeEdits
   const field = activeField
   if (!edits || field === undefined || mode !== 'instances' || opening || pending() || !selectedCount()) return
-  const selection = viewport.lassoSelection()
+  const selection = selectionNow()
   const edit = new Edit()
   const changed = edit.assign(field, edits, selection, group)
   if (!changed) {
@@ -1915,8 +1955,9 @@ function markReviewed() {
  * it to the server, updates the view, flashes the changed points, and offers Undo.
  * A quick edit commits the transaction at once.
  */
-function recordEdit(edit: Edit, points: Uint32Array, message: string, tool: EditTool, quick: boolean) {
-  editing.edit(edit, message, tool, currentView(), { selection: NO_POINTS })
+function recordEdit(edit: Edit, points: Uint32Array, message: string, tool: EditTool, quick: boolean, steps?: SelectionSteps) {
+  const origin = editSource(baseSource(), tool, points, steps ?? stepsOf.get(points) ?? [], selectionContext())
+  editing.edit(edit, message, tool, currentView(), { selection: NO_POINTS }, origin)
   pickRequest++
   clearLasso()
   afterChanges(edit.changes)
@@ -1928,10 +1969,12 @@ function recordEdit(edit: Edit, points: Uint32Array, message: string, tool: Edit
 /**
  * Adds a change of the selection as a step, so back brings the earlier selection
  * back. Selecting opens a transaction; clearing the selection only adds to an open one.
+ * `draft` describes the tool's step, for the source of the edit made with the selection.
  */
-function recordSelection(previous: Uint32Array, action: string) {
+function recordSelection(previous: Uint32Array, action: string, draft?: StepDraft) {
   if (!cloud || opening) return
   const current = viewport.lassoSelection()
+  stepsOf.set(current, draft ? tracker.record(previous, current, draft) : tracker.explain(current))
   if (sameSelection(previous, current)) return
   const before = scope?.points
   if (extending && before) {
@@ -1955,7 +1998,110 @@ function recordSelection(previous: Uint32Array, action: string) {
 
 /** The selection, as a step records it. */
 function currentView(): View {
-  return { selection: viewport.lassoSelection() }
+  return { selection: selectionNow() }
+}
+
+/** The selection now. It remembers the steps that built it, for the edit made with it. */
+function selectionNow() {
+  const selection = viewport.lassoSelection()
+  stepsOf.set(selection, tracker.explain(selection))
+  return selection
+}
+
+/**
+ * After a history put `selection` back: the steps that built it, then an `other`
+ * step for any difference to what the view selects now.
+ */
+function restoreSteps(selection: Uint32Array) {
+  const now = viewport.lassoSelection()
+  stepsOf.set(now, tracker.restore(stepsOf.get(selection) ?? [], now))
+}
+
+/** What the lasso and the brush can select now, for a selection step or an edit. */
+function selectionContext(): SelectionContext {
+  const context: SelectionContext = { selectable: viewport.selectableCount() }
+  const far = viewport.activeFarLimit()
+  if (far !== undefined) context.farLimit = far
+  if (hiddenPoints) context.hidden = { points: hiddenPoints.count, key: hiddenPoints.others ? 'Shift+H' : 'H' }
+  const classes = classSource()
+  const hidden = classes && hiddenClasses.get(classes.field)
+  if (classes && hidden?.size) context.hiddenClasses = [{ field: classes.field, labels: [...hidden].sort() }]
+  const focused = focusMode !== 'normal' && focusTarget > 0 && instanceSource() && activeField !== undefined
+    ? activeEdits?.instances.get(focusTarget) : undefined
+  if (focused && focusMode !== 'normal') context.focus = { mode: focusMode, field: activeField!, label: String(focused.label) }
+  if (scope) {
+    const name = currentOrigin()?.area.name
+    context.area = { points: scope.points.length, ...(name !== undefined ? { name } : {}), extending }
+  }
+  return context
+}
+
+/** A finished Segment object as a selection step. */
+function snapStep(op: SelectionOp, { clicks, domain, info, started }: SegmentObject): StepDraft {
+  const positions = viewport.positions
+  const xyz = (point: number): [number, number, number] =>
+    positions ? [positions[point * 3], positions[point * 3 + 1], positions[point * 3 + 2]] : [NaN, NaN, NaN]
+  return {
+    kind: 'snap', mode: op, start: started, domain,
+    clicks: clicks.map(point => ({ point, xyz: xyz(point) })),
+    ...info ? { score: info.score } : {},
+    ...info?.model ? { model: info.model } : {},
+    view: viewport.stepView(),
+    context: selectionContext(),
+  }
+}
+
+/** What every operation's source carries: format version, time, session, and annotator. */
+function baseSource(): SourceBase {
+  const base: SourceBase = { v: 1, at: Date.now(), session: sourceSession }
+  const code = annotator()
+  if (code) base.annotator = code
+  return base
+}
+
+/** The annotator code set in this browser, if any. */
+function annotator() {
+  try {
+    return localStorage.getItem(ANNOTATOR) ?? undefined
+  } catch {
+    return undefined
+  }
+}
+
+function renderAnnotator() {
+  const code = annotator()
+  annotatorButton.textContent = 'Annotator: ' + (code ?? 'none')
+  annotatorButton.toggleAttribute('data-unset', !code)
+}
+
+/** Asks for the annotator code; an empty one removes it. */
+async function askAnnotator() {
+  annotatorAsked = true
+  const code = await askText('Annotator code, stored with each edit to tell annotators apart when evaluating annotation errors, such as P07. '
+    + 'Leave it empty to store none.', 'Save', annotator() ?? '', 40)
+  if (code === undefined) return
+  try {
+    if (code.trim()) localStorage.setItem(ANNOTATOR, code.trim())
+    else localStorage.removeItem(ANNOTATOR)
+  } catch {
+    warn('This browser does not allow storing the annotator code.')
+  }
+  renderAnnotator()
+}
+
+/** Rounds to a tenth, for screen positions in CSS pixels. */
+function tenth(value: number) {
+  return Math.round(value * 10) / 10
+}
+
+/** A random UUID. `crypto.randomUUID` needs a secure context, which a plain-HTTP address on the network isn't. */
+function randomId() {
+  if (typeof crypto.randomUUID === 'function') return crypto.randomUUID()
+  const bytes = crypto.getRandomValues(new Uint8Array(16))
+  bytes[6] = (bytes[6] & 0x0f) | 0x40
+  bytes[8] = (bytes[8] & 0x3f) | 0x80
+  const hex = [...bytes].map(byte => byte.toString(16).padStart(2, '0')).join('')
+  return [hex.slice(0, 8), hex.slice(8, 12), hex.slice(12, 16), hex.slice(16, 20), hex.slice(20)].join('-')
 }
 
 /** Sets the area; undefined puts the whole cloud back in it. The server stores it. */
@@ -1991,7 +2137,7 @@ function setScope(points: Uint32Array | undefined) {
  */
 function toggleIsolation() {
   if (!cloud || opening || pending() || drafting()) return
-  const selected = viewport.lassoSelection()
+  const selected = selectionNow()
   const before = scope?.points
   const target = selected.length ? selected : !before ? activeGroupPoints() : undefined
   if (target?.length && !(before && sameSelection(target, before))) {
@@ -2015,7 +2161,7 @@ function activeGroupPoints() {
 /** Shows the whole cloud again; Ctrl+Z brings the area back. */
 function endIsolation() {
   if (!scope || pending()) return
-  const selected = viewport.lassoSelection()
+  const selected = selectionNow()
   changeArea(undefined, 'Ended the isolation', selected, selected)
 }
 
@@ -2032,6 +2178,7 @@ function changeArea(points: Uint32Array | undefined, message: string, selectionB
   if (refines && points && origin && !areaOrigins.has(points)) areaOrigins.set(points, origin)
   setScope(points)
   showLassoCount(viewport.setSelection(selectionAfter))
+  restoreSteps(selectionAfter)
   areaHistory.record({ message, before, after: points, selection: { before: selectionBefore, after: selectionAfter } })
   renderUi()
 }
@@ -2068,7 +2215,7 @@ function allPointsExcept(count: number, taken: Uint32Array) {
 /** R: with a selection, cuts it out of the area (or away from the cloud); without one, switches cutting on or off. */
 function cutCommand() {
   if (!cloud || opening || pending() || drafting()) return
-  const selected = viewport.lassoSelection()
+  const selected = selectionNow()
   if (selected.length && !cutting) cutFromArea(selected, selected)
   else toggleCut()
 }
@@ -2123,15 +2270,9 @@ function renderScope() {
   element('cut-scope').setAttribute('aria-pressed', String(cutting))
 }
 
-function sameSelection(a: Uint32Array, b: Uint32Array) {
-  if (a.length !== b.length) return false
-  for (let index = 0; index < a.length; index++) if (a[index] !== b[index]) return false
-  return true
-}
-
 /** Clears the selection on request, as a step of the open transaction. */
 function clearSelectionStep() {
-  const previous = viewport.lassoSelection()
+  const previous = selectionNow()
   clearLasso()
   recordSelection(previous, 'Cleared the selection')
 }
@@ -2194,7 +2335,8 @@ async function revertCommit(commit: Commit) {
   if (cloud !== dataset || editing !== target || editing.transaction || pending() || editing.history.commits[index] !== commit) return
   const edit = new Edit()
   for (const [group, points] of plan.byGroup) edit.assign(target.field, labels, points, group)
-  recordEdit(edit, mergePoints([...plan.byGroup.values()]), 'Reverted ' + what, 'revert', true)
+  const points = mergePoints([...plan.byGroup.values()])
+  recordEdit(edit, points, 'Reverted ' + what, 'revert', true, single({ kind: 'commit', commit: commit.id, mode: 'replace', start: Date.now() }, points))
 }
 
 /** Names a commit as a checkpoint, renames it, or removes its name. */
@@ -2277,6 +2419,7 @@ function useEditing(next: Editing) {
   hoveredChange = undefined
   const view = next.view
   showLassoCount(view?.selection.length ? viewport.setSelection(view.selection) : viewport.clearLasso())
+  restoreSteps(view?.selection ?? NO_POINTS)
   renderUi()
 }
 
@@ -2310,7 +2453,7 @@ function assignClass(group: number, quick = false) {
   const edits = activeEdits
   const field = activeField
   if (mode !== 'semantic' || !edits || field === undefined || opening || pending() || !selectedCount()) return
-  const selection = viewport.lassoSelection()
+  const selection = selectionNow()
   const edit = new Edit()
   const changed = edit.assign(field, edits, selection, group)
   const name = className(edits.instances.get(group)!.label)
@@ -2330,7 +2473,7 @@ async function applyTreeEdit(operation: 'split' | 'unassign', quick = false) {
     warn('New instances and Unassign need an integer LAS Extra Bytes field.')
     return
   }
-  const selection = viewport.lassoSelection()
+  const selection = selectionNow()
   if (!selection.length) return
   setTool('view')
   pickRequest++
@@ -2485,11 +2628,12 @@ async function discardEdits() {
 
 /** Waits for a click on the destination instance of the lassoed points. */
 function startMove(quick = false) {
-  const selected = viewport.lassoSelection()
+  const selected = selectionNow()
   if (!activeEdits || !selected.length || mode !== 'instances') return
   setTool('view')
   pickRequest++
   moveSelection = selected
+  moveMerges = false
   quickMove = quick
   renderUi()
 }
@@ -2509,6 +2653,8 @@ function startMerge(quick = false) {
   setTool('view')
   pickRequest++
   moveSelection = points.subarray(0, count)
+  moveMerges = true
+  stepsOf.set(moveSelection, single({ kind: 'instance', field: activeField!, label: String(edits.instances.get(activeGroup)!.label), mode: 'replace', start: Date.now() }, moveSelection))
   quickMove = quick
   renderUi()
 }
@@ -2603,7 +2749,9 @@ function moveArea(direction: 'undo' | 'redo') {
   const next = direction === 'undo' ? change.before : change.after
   if (scope && !next) lastArea = { points: scope.points, camera: viewport.cameraView() }
   setScope(next)
-  showLassoCount(viewport.setSelection(direction === 'undo' ? change.selection.before : change.selection.after))
+  const selection = direction === 'undo' ? change.selection.before : change.selection.after
+  showLassoCount(viewport.setSelection(selection))
+  restoreSteps(selection)
   notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + change.message)
   renderUi()
 }
@@ -2620,6 +2768,7 @@ function showMove(moved: Moved) {
   } else {
     showLassoCount(viewport.clearLasso())
   }
+  restoreSteps(moved.view?.selection ?? NO_POINTS)
   renderUi()
 }
 
@@ -2722,6 +2871,7 @@ function clearLasso() {
   lasso.cancelDraft()
   segmenter?.forget()
   showLassoCount(viewport.clearLasso())
+  tracker.clear()
 }
 
 function clearSelection(label = '') {
@@ -2738,10 +2888,26 @@ function clearSelection(label = '') {
   renderUi()
 }
 
-function openFile(file: File) {
+/**
+ * Uploads the LAS, LAZ, or project file among `files`. A JSON file with it is its
+ * `*.labels.json`: which model made its labels, or that none did.
+ */
+function openFiles(files: readonly File[]) {
+  const json = (file: File) => /\.json$/i.test(file.name)
+  const cloudFile = files.find(file => !json(file))
+  const labels = files.find(json)
+  if (!cloudFile) {
+    warn('Open a LAS or LAZ file together with its labels file.')
+    return
+  }
+  void openFile(cloudFile, labels)
+}
+
+function openFile(file: File, labels?: File) {
   return loadCloud('Opening ' + file.name + '…', async () => {
     const form = new FormData()
     form.set('file', file)
+    if (labels) form.set('labels', labels)
     const response = await request('/api/plots', { method: 'POST', body: form })
     return response.json()
   })
@@ -2902,6 +3068,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     // A distance from one plot rarely suits another.
     setFarLimit(undefined)
     cloud = dataset
+    compactable = dataset.compactable
     // SNAP prepares the plot in the background, so the Segment tool's clicks are quick.
     void segmenter?.prepare()
     for (const saver of [autosaver, areaSaver, cameraSaver]) saver.reset()
@@ -2974,6 +3141,8 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     renderUi()
   }
   if (loaded) void refreshPlots().catch(report)
+  // Each edit stores who made it; ask once per page load until a code is set.
+  if (loaded && !annotatorAsked && !annotator()) void askAnnotator()
   if (loaded && instanceField.value) await updateInstanceField(true)
 }
 
@@ -3197,7 +3366,7 @@ async function selectPoint(x: number, y: number) {
       moveSelection = undefined
       quickMove = false
       activeGroup = group
-      recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), 'move', quick)
+      recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), moveMerges ? 'merge' : 'move', quick)
       return
     }
     if (activeGroup !== group) clearSelectionStep()

@@ -16,6 +16,7 @@ The server keeps every opened plot in a workspace under `POINT_CLOUD_DATA_DIR` (
   area.bin       the viewer's area, if it isolated part of the plot
   camera.json    where the viewer's camera was
   history.log    append-only edit log
+  labels.json    where the file's labels came from, if its import said so
   history.before-compact.log   the edit log before it was last compacted
   edits.v1.log   the edit log of earlier versions, kept after moving it into history.log
 ```
@@ -30,6 +31,22 @@ A saved area can be marked done for a field, such as when every instance in it i
 
 An area is sent as ranges: pairs of little-endian `u32`, the first point and the number of points, in increasing order. Ranges neither overlap nor touch and hold at least one point each, so every set of points has one encoding. Spatial cutouts are mostly long runs in record order, so this is smaller than a list of points. `area.bin` holds the ranges after the 8 bytes `PCTAREA1`. A damaged `area.bin` or `camera.json` is renamed to `*.damaged` when the plot opens, and the plot opens without it.
 
+### Where the labels came from
+
+Evaluating annotation errors needs to know what the annotators started from: labels a model predicted, or none. The tool can't tell from the file, so whoever writes a pre-labelled file puts `<file name>.labels.json` next to it, such as `plot_07.laz.labels.json`. Opening a library file, or the server's default file, copies it into the plot's folder as `labels.json`; an upload can send it as a `labels` part. The server checks it against the plot's fields and keeps the first one a plot gets: a later import of the same file doesn't replace it, so delete `labels.json` from the plot folder to change it. A file that doesn't fit fails the upload or the library open with `400` and the reason (the plot stays imported, so fixing the file and opening it again stores it); for the default file the server only logs the reason. Project files take no labels file, since they hold edited labels.
+
+```json
+{
+  "v": 1,
+  "fields": {
+    "classification": { "producer": "model", "model": "tree-segmenter", "checkpoint": { "file": "epoch_120.pth", "sha256": "<64 hex digits>" } },
+    "treeID": { "producer": "none" }
+  }
+}
+```
+
+`fields` names one or more fields of the file. `producer` is `model` (with the model's name, and optionally the checkpoint file and its SHA-256) or `none`, for a field that starts without labels. Unknown keys are refused, and the file may have at most 64 KB. See `src/labels.rs`.
+
 ### Library
 
 The library lists LAS/LAZ files in folders without importing them (see `src/library.rs`). The folders come from `<data>/library.json` (`<data>` is the folder that holds `plots`) and `POINT_CLOUD_LIBRARY`. The server reads only each file's header for the list and computes fingerprints on a background thread, cached in `<data>/library-index.json` by path, size and change time; `indexing` in the list is true until all are known. A library file matches a workspace when their fingerprints match. Requests name library files by the `key` from the list, never by path, so the server opens only files it found. A `manifest.json` in a library folder gives collection names, descriptions and class names, which `PlotDetails.classNames` passes on.
@@ -41,7 +58,7 @@ The plot ID is the first 16 hex characters of the SHA-256 fingerprint of the LAZ
 | `GET /api/plots` | [`PlotList`](../web/src/api-types/PlotList.ts): library files matched to their workspaces, then the other workspaces, most recently changed first. `?rescan=true` reads the library folders again |
 | `POST /api/library/open` | Body: [`OpenLibraryPlot`](../web/src/api-types/OpenLibraryPlot.ts) JSON with a library `key` from the list. Creates the file's workspace on first use. [`PlotDetails`](../web/src/api-types/PlotDetails.ts) |
 | `PUT /api/library/folders` | Body: [`LibraryFolders`](../web/src/api-types/LibraryFolders.ts) JSON with full folder paths. 204, or 400 for a missing or relative folder |
-| `POST /api/plots` | Upload one `file` part (`.las`, `.laz`, or `.pctproject`). [`PlotDetails`](../web/src/api-types/PlotDetails.ts) |
+| `POST /api/plots` | Upload one `file` part (`.las`, `.laz`, or `.pctproject`), and for a LAS or LAZ file optionally a `labels` part (see [Where the labels came from](#where-the-labels-came-from)). [`PlotDetails`](../web/src/api-types/PlotDetails.ts) |
 | `GET /api/plots/{id}` | [`PlotDetails`](../web/src/api-types/PlotDetails.ts), including the edit history |
 | `DELETE /api/plots/{id}` | 204. Deletes the workspace |
 | `PUT /api/plots/{id}/session` | Body: [`ProjectManifest`](../web/src/api-types/ProjectManifest.ts) JSON. 204. Last write wins |
@@ -72,6 +89,8 @@ The Segment tool's requests go to the server, which passes them to the SNAP serv
 | `POST /api/plots/{id}/segment/map` | Body: [`SegmentMapRequest`](../web/src/api-types/SegmentMapRequest.ts) JSON, the scan type. Starts preparing the plot unless the service is already, and answers the progress as [`SegmentMap`](../web/src/api-types/SegmentMap.ts): the state, tiles done, and why it failed. Asking again doesn't restart a failed plot; a click does. The viewer asks when a plot opens and then every second until it is ready. 502 when the service fails, 503 when it isn't running |
 | `POST /api/plots/{id}/segment` | Body: [`SegmentRequest`](../web/src/api-types/SegmentRequest.ts) JSON: every click on one object as point indices, and the scan type. `u32` indices of the object's points, with [`SegmentInfo`](../web/src/api-types/SegmentInfo.ts) JSON in the `x-segment-info` header. A click before the plot is prepared waits for its part. 400 for invalid clicks, clicks too far apart for one window, or when another plot or scan type took this one's place meanwhile; 502 when the service fails or the plot couldn't be prepared (the message says why), 503 when it isn't running |
 
+`SegmentInfo.model` names the checkpoint that computed the mask: its file name and SHA-256. The service computes the hash when it loads the checkpoint and caches it in `<checkpoint>.sha256.json`, by size and change time. The viewer records it with each Segment step of an edit's source.
+
 ## Per-point data
 
 All binary data is little-endian and in the record order of the original file. Responses are compressed with gzip or zstd when the browser accepts it.
@@ -100,7 +119,7 @@ Commits are usually made through a **transaction**: `step`s change labels right 
 
 - `op`: an [`EditOperation`](../web/src/api-types/EditOperation.ts) as JSON.
 - Every edit belongs to one field. An edit with `changes` changes one field; the others name it in `field`. Logs from before histories were kept per field leave `field` out; the server then finds it from the commit or step the edit names, or the only open transaction.
-- `points`: for an edit with `changes` only, the points of its assignments one after another, as `u32`. Each assignment takes the next `count` points, which must be strictly increasing.
+- `points`: for an edit with `changes` only, the points of its assignments one after another, as `u32`. Each assignment takes the next `count` points, which must be strictly increasing. With a `source` that has selection steps, the points of its steps follow (see [Edit sources](#edit-sources)).
 
 | `kind` | Other fields | Effect |
 |---|---|---|
@@ -125,9 +144,28 @@ Points that already have the destination label are left out. A step or commit th
 - `seq > last + 1`: `409` with `expectedSeq`.
 - An invalid edit: `400`. The viewer then reloads the plot.
 
+### Edit sources
+
+To evaluate a model of annotation errors against the errors annotators make, the log records how each edit was made. Every operation the viewer sends carries an [`EditSource`](../web/src/api-types/EditSource.ts) in `source`: the format version `v` (1), the viewer's clock `at`, a random `session` per page load, and the `annotator` code set in the viewer (asked for when a plot opens; the button in the top bar changes it). A `step`, or a `commit` with `changes`, adds:
+
+- `tool`: the kind of edit (`class`, `move`, `split`, `unassign`, `merge`, `revert`).
+- `selected`: how many points the selection it was made with held. The points it changed are among them; points the annotator missed are what ground truth shows, which the log can't.
+- `steps`: how that selection came about, oldest first, since it was last empty or replaced. Each [`SelectionStep`](../web/src/api-types/SelectionStep.ts) has its `kind`, `mode` (`replace`, `add`, `subtract`), `start` and `end` time, how many points it `added` to and `removed` from the selection, and for steps made in the view, the `view` it selected through ([`StepView`](../web/src/api-types/StepView.ts): camera, view-projection matrix, view size, field of view, near and far plane) and the `context` then. By kind:
+  - `snap`: a Segment object: its `clicks` (point and position, in order), the scan `domain`, the last mask's `score`, and the checkpoint `model` when the service reports it. Clicks are positive only.
+  - `lasso`: the polygon's `corners` in CSS pixels of the view.
+  - `brush`: each dab's centre and radius in CSS pixels, in order.
+  - `instance`: Merge selected every point of an instance (`field`, `label`) in the area.
+  - `commit`: Revert selected the points of commit `commit`.
+  - `other`: a change no tool explains, such as `reason: "restored"` when back, forward, or undo of the area put an earlier selection back and the points differ from when it was made.
+- `context`: what the lasso and the brush could select ([`SelectionContext`](../web/src/api-types/SelectionContext.ts)): how many points, the depth limit, points hidden with H or Shift+H, hidden classes, the instance in focus, and the area with its saved name and whether extend mode was on.
+
+After the points of the edit's assignments, the `points` part holds each step's added points, then its removed points, every run sorted ascending. Starting from nothing and taking each step as (selection − removed) ∪ added gives the selection the edit was made with. The server stores the source as the JSON that arrived, after checking it against `EditSource`, the step point counts, and the point count of the plot. A source that doesn't fit is dropped with its step points and the server logs why; the edit is never refused because of its source. Applying and replaying edits ignore sources, so logs from before them and with them read the same. `scripts/edit_log.py` reads the log for evaluations.
+
 `DELETE /api/plots/{id}/edits` empties the log and returns the plot to the original file. The `seq` starts at 1 again.
 
 `POST /api/plots/{id}/compact` rewrites the log with only what the current state needs: per field, its commits (with the undone ones undone again), their checkpoint names, and the open transaction's steps (with the ones moved back moved back again). Discarded transactions, commits dropped by a later commit, and moves back and forth leave no trace. Before it replaces the log, the server replays the new one and checks that it gives the same labels and histories, compared by label text; otherwise the log stays as it was and the response is `500`. The old log is kept as `history.before-compact.log`, replacing an earlier one. Response: [`CompactResult`](../web/src/api-types/CompactResult.ts), the log's size before and after in bytes. Commits, steps, and `seq` are numbered anew, and labels that only edits without a trace had created are gone, so group numbers can change too: viewers must reload the plot. Reverting a commit needs no operation of its own: the viewer sends the labels before it as a new commit.
+
+Compacting drops what evaluations need: discarded transactions and undone edits are annotation errors too. Once any operation in a plot's log has a `source`, the server refuses to compact it with `400`, and `PlotDetails.compactable` is false; the viewer turns the menu item off.
 
 ### Changes of a commit
 
@@ -153,7 +191,7 @@ Groups are numbered as in `…/groups`. Labels are never removed, so a group kee
 u32  header length H
 H    EditOperation as JSON, with the server's `time` for commits and steps
 u32  points length P (bytes)
-P    points as u32
+P    points as u32: the assignments' points, then the source's step points
 ```
 
 Opening a plot replays the log from the original file, including undo and redo, so the history and an open transaction survive a server restart. A record cut short by a crash is dropped when the plot opens. A complete record the server can't read stops the plot from opening instead, so a log is never cut at a record another version wrote.

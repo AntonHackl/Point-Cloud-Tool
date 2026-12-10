@@ -38,6 +38,7 @@
         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>
       </button>
       <span id="save-state" class="save-state" role="status" aria-live="polite"></span>
+      <button id="annotator-button" class="annotator-button" type="button" title="The annotator code stored with each edit, for evaluating annotation errors. Click to change it.">Annotator: none</button>
       <button id="palette-button" class="palette-button" type="button" title="Search all commands (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K">Commands <kbd aria-hidden="true">Ctrl K</kbd></button>
       <div class="menu">
         <button id="menu-button" class="icon-button" type="button" aria-label="File" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">⋯</button>
@@ -54,7 +55,7 @@
         </div>
       </div>
     </div>
-    <input id="file" type="file" accept=".las,.laz,.pctproject" hidden>
+    <input id="file" type="file" accept=".las,.laz,.pctproject,.json" multiple hidden>
   </header>
   <main class="workspace">
     <aside class="panel" aria-label="Editing panel">
