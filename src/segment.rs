@@ -3,6 +3,7 @@
 
 use std::path::{Path, PathBuf};
 use std::process::Stdio;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use axum::body::Bytes;
@@ -114,16 +115,42 @@ pub struct SegmentMap {
     pub tiles: Vec<SegmentMapTile>,
 }
 
+/// Whether the Segment tool can be used.
+#[derive(Clone, Copy, Debug, PartialEq, Serialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub enum SegmentServiceState {
+    /// No service answers, and none is on its way: `error` says why.
+    Off,
+    /// The server started the service, which loads the model before it answers.
+    Starting,
+    /// The service answers.
+    Ready,
+}
+
 /// The answer of `GET /api/segment/status`.
 #[derive(Serialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct SegmentStatus {
-    pub available: bool,
+    pub state: SegmentServiceState,
     /// The GPU the service runs on.
     pub device: Option<String>,
-    /// Why the service can't be used.
+    /// Why the service can't be used, when it is off.
     pub error: Option<String>,
+}
+
+/// What the server did about the service, which tells a service on its way from one that won't come.
+#[derive(Clone, Debug)]
+enum Launch {
+    /// The server is checking whether a service already runs, before it starts one.
+    Checking,
+    /// The server started the service.
+    Started,
+    /// Another service is used: POINT_CLOUD_SAM_URL, or one that already answered at the port.
+    External,
+    /// There is no service; the reason.
+    Off(String),
 }
 
 pub enum SegmentError {
@@ -135,7 +162,17 @@ pub enum SegmentError {
     Failed(String),
 }
 
-pub const NOT_RUNNING: &str = "The Segment tool is off: it needs the SNAP service, which runs on an NVIDIA GPU and isn't running. sam/README.md says how to set it up. Right after the server starts, it may still be loading.";
+pub const NOT_RUNNING: &str =
+    "The SNAP service doesn't answer. It may have stopped: see the server's window.";
+
+/// Why the Segment tool is off when `sam/` isn't set up.
+fn not_set_up() -> String {
+    if crate::RELEASE {
+        "Segment doesn't work on this computer: it needs the SNAP service, which needs an NVIDIA GPU. See README.txt next to the program.".into()
+    } else {
+        "Segment needs the SNAP service, which isn't set up here. It needs an NVIDIA GPU; sam/README.md says how to set it up.".into()
+    }
+}
 
 /// What the service needs to know about a plot.
 pub struct PlotPoints<'a> {
@@ -146,20 +183,29 @@ pub struct PlotPoints<'a> {
     pub point_count: usize,
 }
 
+/// The link to the SNAP service. Clones share what the server knows about starting it.
+#[derive(Clone)]
 pub struct Snap {
     client: reqwest::Client,
     base: String,
+    launch: Arc<Mutex<Launch>>,
 }
 
 impl Snap {
     /// POINT_CLOUD_SAM_URL, else 127.0.0.1 at POINT_CLOUD_SAM_PORT, else POINT_CLOUD_PORT + 100,
     /// the same default as the service.
+    /// Until `start_service` has run, the service counts as starting.
     pub fn from_env(server_port: u16) -> Self {
         let base = std::env::var("POINT_CLOUD_SAM_URL")
             .unwrap_or_else(|_| format!("http://127.0.0.1:{}", service_port(server_port)));
-        Self::new(&base)
+        let snap = Self::new(&base);
+        if std::env::var_os("POINT_CLOUD_SAM_URL").is_none() {
+            snap.set_launch(Launch::Checking);
+        }
+        snap
     }
 
+    /// A link to a service that someone else runs.
     pub fn new(base: &str) -> Self {
         let client = reqwest::Client::builder()
             .connect_timeout(Duration::from_secs(2))
@@ -170,9 +216,20 @@ impl Snap {
         Self {
             client,
             base: base.trim_end_matches('/').to_owned(),
+            launch: Arc::new(Mutex::new(Launch::External)),
         }
     }
 
+    fn set_launch(&self, launch: Launch) {
+        *self.launch.lock().expect("launch lock") = launch;
+    }
+
+    fn launch(&self) -> Launch {
+        self.launch.lock().expect("launch lock").clone()
+    }
+
+    /// Ready when the service answers; otherwise starting while the server's own service loads,
+    /// and off when none is on its way.
     pub async fn status(&self) -> SegmentStatus {
         #[derive(Deserialize)]
         struct Reply {
@@ -184,21 +241,28 @@ impl Snap {
             .timeout(Duration::from_secs(3))
             .send()
             .await;
-        match reply {
+        let silent = match reply {
             Ok(response) if response.status().is_success() => {
-                match read_json::<Reply>(response).await {
+                return match read_json::<Reply>(response).await {
                     Ok(reply) => SegmentStatus {
-                        available: true,
+                        state: SegmentServiceState::Ready,
                         device: Some(reply.device),
                         error: None,
                     },
-                    Err(error) => unavailable(format!("The SNAP service answered oddly: {error}")),
-                }
+                    Err(error) => off(format!("The SNAP service answered oddly: {error}")),
+                };
             }
-            Ok(response) => {
-                unavailable(format!("The SNAP service answered {}.", response.status()))
-            }
-            Err(_) => unavailable(NOT_RUNNING.into()),
+            Ok(response) => format!("The SNAP service answered {}.", response.status()),
+            Err(_) => format!("The SNAP service at {} doesn't answer.", self.base),
+        };
+        match self.launch() {
+            Launch::Checking | Launch::Started => SegmentStatus {
+                state: SegmentServiceState::Starting,
+                device: None,
+                error: None,
+            },
+            Launch::External => off(silent),
+            Launch::Off(reason) => off(reason),
         }
     }
 
@@ -304,23 +368,29 @@ fn service_port(server_port: u16) -> u16 {
 }
 
 /// Starts the SNAP service (`sam/service.py`) next to the server, so the Segment tool works
-/// without starting it by hand. Nothing happens when POINT_CLOUD_SAM is `off`, when
-/// POINT_CLOUD_SAM_URL names another service, when one already answers at its port, or when
-/// `sam/` isn't set up. The service stops with the server: it watches the server's process and
-/// exits when it ends, however it ends, even when it is killed.
-pub async fn start_service(server_port: u16, executable: &Path) {
-    if std::env::var("POINT_CLOUD_SAM").is_ok_and(|value| value.eq_ignore_ascii_case("off"))
-        || std::env::var_os("POINT_CLOUD_SAM_URL").is_some()
-    {
+/// without starting it by hand, and tells `snap` what came of it. Nothing starts when
+/// POINT_CLOUD_SAM is `off`, when POINT_CLOUD_SAM_URL names another service, when one already
+/// answers at its port, or when `sam/` isn't set up. The service stops with the server: it
+/// watches the server's process and exits when it ends, however it ends, even when it is killed.
+pub async fn start_service(snap: &Snap, server_port: u16, executable: &Path) {
+    if std::env::var_os("POINT_CLOUD_SAM_URL").is_some() {
+        return;
+    }
+    if std::env::var("POINT_CLOUD_SAM").is_ok_and(|value| value.eq_ignore_ascii_case("off")) {
+        snap.set_launch(Launch::Off(
+            "Segment is off, because POINT_CLOUD_SAM is set to off.".into(),
+        ));
         return;
     }
     let port = service_port(server_port);
-    if Snap::from_env(server_port).status().await.available {
+    if snap.status().await.state == SegmentServiceState::Ready {
         println!("SNAP: using the service already running at port {port}");
+        snap.set_launch(Launch::External);
         return;
     }
     let Some((directory, python)) = service_dir(executable) else {
         println!("SNAP: not set up, so the Segment tool is off (see sam/README.md)");
+        snap.set_launch(Launch::Off(not_set_up()));
         return;
     };
     let spawned = tokio::process::Command::new(&python)
@@ -341,10 +411,14 @@ pub async fn start_service(server_port: u16, executable: &Path) {
         Ok(child) => child,
         Err(error) => {
             eprintln!("SNAP: could not start {}: {error}", python.display());
+            snap.set_launch(Launch::Off(format!(
+                "The SNAP service could not start: {error}"
+            )));
             return;
         }
     };
     println!("SNAP: starting the service at port {port}");
+    snap.set_launch(Launch::Started);
     if let Some(output) = child.stdout.take() {
         tokio::spawn(forward(output));
     }
@@ -352,11 +426,15 @@ pub async fn start_service(server_port: u16, executable: &Path) {
         tokio::spawn(forward(output));
     }
     // The task owns the process, so it is also killed when the server exits normally.
+    let snap = snap.clone();
     tokio::spawn(async move {
         match child.wait().await {
             Ok(status) => eprintln!("SNAP: the service stopped ({status})"),
             Err(error) => eprintln!("SNAP: lost the service: {error}"),
         }
+        snap.set_launch(Launch::Off(
+            "The SNAP service stopped; the server's window shows why. Restart the tool to try again.".into(),
+        ));
     });
 }
 
@@ -395,9 +473,9 @@ async fn read_json<T: serde::de::DeserializeOwned>(
     serde_json::from_slice(&bytes).map_err(|error| error.to_string())
 }
 
-fn unavailable(error: String) -> SegmentStatus {
+fn off(error: String) -> SegmentStatus {
     SegmentStatus {
-        available: false,
+        state: SegmentServiceState::Off,
         device: None,
         error: Some(error),
     }
@@ -451,7 +529,7 @@ mod tests {
         extract::{Path, State},
         http::StatusCode,
         response::IntoResponse,
-        routing::{post, put},
+        routing::{get, post, put},
     };
     use std::sync::{Arc, Mutex};
 
@@ -464,6 +542,10 @@ mod tests {
 
     async fn fake_service(fake: Arc<Mutex<Fake>>) -> String {
         let app = Router::new()
+            .route(
+                "/status",
+                get(|| async { ([("content-type", "application/json")], r#"{"device": "Fake GPU"}"#) }),
+            )
             .route(
                 "/clouds/{id}",
                 put(
@@ -607,7 +689,32 @@ mod tests {
             missing.segment(&plot, &request(vec![0])).await,
             Err(SegmentError::Unavailable)
         ));
-        assert!(!missing.status().await.available);
+        let status = missing.status().await;
+        assert_eq!(status.state, SegmentServiceState::Off);
+        assert!(status.error.unwrap().contains("doesn't answer"));
+    }
+
+    #[tokio::test]
+    async fn tells_a_service_on_its_way_from_one_that_is_off() {
+        // Nothing listens on port 9 of localhost.
+        let snap = Snap::new("http://127.0.0.1:9");
+        for launch in [Launch::Checking, Launch::Started] {
+            snap.set_launch(launch);
+            let status = snap.status().await;
+            assert_eq!((status.state, status.error), (SegmentServiceState::Starting, None));
+        }
+        // Clones share what the server knows, as the server's handlers and the starter do.
+        snap.clone().set_launch(Launch::Off("Not set up.".into()));
+        let status = snap.status().await;
+        assert_eq!(status.state, SegmentServiceState::Off);
+        assert_eq!(status.error.as_deref(), Some("Not set up."));
+
+        // A service that answers is ready, whatever the server did about it.
+        let fake = Snap::new(&fake_service(Arc::default()).await);
+        fake.set_launch(Launch::Off("Not set up.".into()));
+        let status = fake.status().await;
+        assert_eq!(status.state, SegmentServiceState::Ready);
+        assert_eq!(status.device.as_deref(), Some("Fake GPU"));
     }
 
     #[test]

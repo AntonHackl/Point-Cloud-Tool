@@ -150,7 +150,7 @@ struct OpenLibraryPlot {
 /// Set when building the Windows release (`.github/workflows/release.yml`), which is started
 /// with a double-click: the server then opens the viewer in the browser, and its window stays
 /// open after an error so that it can be read.
-const RELEASE: bool = option_env!("POINT_CLOUD_RELEASE").is_some();
+pub const RELEASE: bool = option_env!("POINT_CLOUD_RELEASE").is_some();
 
 /// The port without `POINT_CLOUD_PORT`, and how many after it are tried when it is taken.
 const DEFAULT_PORT: u16 = 3000;
@@ -340,6 +340,8 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
 
+    // The Segment tool's status needs to know what came of starting SNAP, below.
+    let snap = Snap::from_env(port);
     let api = Router::new()
         .route(
             "/api/plots",
@@ -408,7 +410,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
             library,
             default_plot,
             loaded: Mutex::new(loaded),
-            snap: Snap::from_env(port),
+            snap: snap.clone(),
         }));
     let app = match frontend_dir(&std::env::current_exe()?) {
         Some(directory) => api.fallback_service(ServeDir::new(directory)),
@@ -428,7 +430,7 @@ async fn run() -> Result<(), Box<dyn std::error::Error>> {
         open_browser(&url);
     }
     let executable = std::env::current_exe()?;
-    tokio::spawn(async move { segment::start_service(port, &executable).await });
+    tokio::spawn(async move { segment::start_service(&snap, port, &executable).await });
     axum::serve(listener, app).await?;
     Ok(())
 }

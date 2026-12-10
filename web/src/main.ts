@@ -27,8 +27,7 @@ import { InstanceEdits } from './instance-edits'
 import { Brush, radiusAt, sliderPosition } from './brush'
 import { Lasso } from './lasso'
 import { operationFor, type SelectionOp } from './polygon'
-import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, Segmenter, type SegmentDomain } from './segment'
-import type { SegmentStatus } from './api-types/SegmentStatus'
+import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, requestStatus, Segmenter, type SegmentDomain } from './segment'
 import { createStore } from './store'
 import { Toasts } from './toasts'
 import { compareTreeIds, loadReview, type ReviewProgress, type ReviewTree } from './tree-review'
@@ -337,6 +336,7 @@ try {
     change: ({ tool, op, radius }) => selection.set({ brush: tool, erasing: op === 'subtract', brushRadius: radius }),
   })
   segmenter = new Segmenter({
+    status: requestStatus,
     segment: (clicks, domain) => {
       if (!cloud) return Promise.reject(Error('No plot is open.'))
       return requestSegment(cloud.id, clicks, domain)
@@ -372,7 +372,9 @@ try {
     return option
   }))
   segmentDomain.addEventListener('change', () => segmenter?.setDomain(segmentDomain.value as SegmentDomain))
-  segmentButton.addEventListener('click', () => setTool(segmentTool() ? 'view' : 'segment'))
+  segmentButton.addEventListener('click', () => void toggleSegment())
+  // Whether SNAP runs decides how the Segment button looks; a plot opened meanwhile is prepared once it does.
+  void segmenter.checkService()
   selection.subscribe(() => renderUi())
   lassoButton.addEventListener('click', () => setTool(lassoTool() ? 'view' : 'lasso'))
   brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
@@ -1062,6 +1064,12 @@ function renderUi() {
   brushButton.setAttribute('aria-pressed', String(brushTool()))
   segmentButton.setAttribute('aria-pressed', String(segmentTool()))
   const segmentState = segmenter?.state.get()
+  // Without SNAP the button looks disabled, but a click still says why.
+  const service = segmentState?.service
+  segmentButton.setAttribute('aria-disabled', String(service !== 'ready'))
+  segmentButton.title = service === 'ready' || service === undefined
+    ? 'Click an object to select it, computed by SNAP; more clicks add missed parts (S)'
+    : service === 'starting' ? 'Segment: SNAP is starting, ready in a few seconds (S)' : (segmentState?.serviceError ?? 'Segment is off') + ' (S)'
   segmentDomain.parentElement!.hidden = !segmentTool()
   if (segmentState && segmentDomain.value !== segmentState.domain) segmentDomain.value = segmentState.domain
   brushSize.hidden = !brushTool()
@@ -2676,17 +2684,28 @@ function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment') {
   segmenter?.setTool(tool === 'segment')
   // The Segment tool clicks like the view: the left button still rotates.
   viewport.setLassoTool(tool === 'lasso' || tool === 'brush')
-  if (tool === 'segment') void checkSegmentService()
 }
 
-/** Warns when the Segment tool turns on but the SNAP service can't be reached. */
-async function checkSegmentService() {
-  try {
-    const status = await (await request('/api/segment/status')).json() as SegmentStatus
-    if (!status.available && segmentTool()) warn(status.error ?? 'The SNAP service is not available.')
-  } catch (error) {
-    report(error)
+/**
+ * Turns the Segment tool on or off. It only turns on while SNAP is ready; otherwise this says
+ * why and asks the server again, so a service that came up meanwhile turns on with the next try.
+ */
+async function toggleSegment() {
+  if (!segmenter) return
+  if (segmentTool()) return setTool('view')
+  const { service, serviceError } = segmenter.state.get()
+  if (service === 'ready') return setTool('segment')
+  // Off is known already: say so right away, since asking can take seconds while nothing answers.
+  if (service === 'off') {
+    warn(serviceError ?? 'Segment is off.')
+    void segmenter.checkService()
+    return
   }
+  const status = await segmenter.checkService()
+  if (status?.state === 'ready') setTool('segment')
+  else if (status?.state === 'off') warn(status.error ?? 'Segment is off.')
+  else if (status?.state === 'starting') notify('Segment: SNAP is starting, ready in a few seconds.')
+  else warn('The local server does not answer.')
 }
 
 /** A click in the Segment tool: a point on the object, picked a little generously. */
@@ -3499,7 +3518,7 @@ function registerCommands() {
     { id: 'history', keys: [], label: 'History: show / hide', enabled: () => !!cloud, run: () => toggleHistory() },
     { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
-    { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => setTool(segmentTool() ? 'view' : 'segment') },
+    { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => void toggleSegment() },
     { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },

@@ -1,8 +1,10 @@
 /**
  * The Segment tool: clicks on an object become a selection, computed by SNAP on the server.
  *
- * When a plot opens, the SNAP service prepares it in the background (`prepare`), and the tool
- * follows the progress. Each click adds a point on the current object, and the object's whole mask
+ * The viewer asks the server whether the SNAP service is off, starting or ready
+ * (`checkService`), and again every few seconds while it starts. When a plot opens and the
+ * service is ready, it prepares the plot in the background (`prepare`), and the tool follows the
+ * progress. Each click adds a point on the current object, and the object's whole mask
  * is computed again from all its clicks. The first click's modifiers decide how the object changes the selection,
  * as for the lasso: replace, Shift adds, Ctrl removes. Enter (or an edit) finishes the object, so
  * the next click starts a new one; Escape takes the object back.
@@ -11,17 +13,18 @@ import { RequestError } from './api'
 import type { SegmentDomain } from './api-types/SegmentDomain'
 import type { SegmentInfo } from './api-types/SegmentInfo'
 import type { SegmentMap } from './api-types/SegmentMap'
+import type { SegmentServiceState } from './api-types/SegmentServiceState'
+import type { SegmentStatus } from './api-types/SegmentStatus'
 import type { SegmentWindow } from './api-types/SegmentWindow'
 import type { SelectionOp } from './polygon'
 import { createStore } from './store'
 
-export type { SegmentDomain, SegmentInfo, SegmentMap, SegmentWindow }
+export type { SegmentDomain, SegmentInfo, SegmentMap, SegmentServiceState, SegmentStatus, SegmentWindow }
 
 /** How often the progress of preparing a plot is asked for. */
 const POLL_MS = 1000
-/** While the SNAP service can't be reached, for example while it still loads after the server started, how often and how many times to ask again. */
-const RETRY_MS = 2000
-const RETRIES = 15
+/** While the SNAP service starts, how often its status is asked for. */
+const STATUS_MS = 2000
 
 export const DOMAINS: { value: SegmentDomain; label: string; title: string }[] = [
   { value: 'Outdoor', label: 'Outdoor', title: 'Street, terrain and forest scans from the ground or a drone (5 cm grid)' },
@@ -47,9 +50,15 @@ export type SegmentState = {
   window: SegmentWindow | undefined
   /** How far the service has prepared the plot; undefined when it can't be reached. */
   map: SegmentMap | undefined
+  /** Whether the service can be used; undefined until the server has said. */
+  service: SegmentServiceState | undefined
+  /** Why the service can't be used, when it is off. */
+  serviceError: string | undefined
 }
 
 export type SegmentHandlers = {
+  /** Asks the server whether the SNAP service is off, starting or ready. */
+  status(): Promise<SegmentStatus>
   /** Asks the server for the object's points. */
   segment(clicks: readonly number[], domain: SegmentDomain): Promise<SegmentResult>
   /** Asks the server to prepare the plot for the scan type, and for the progress. */
@@ -78,7 +87,7 @@ function storedDomain(): SegmentDomain {
 export class Segmenter {
   readonly state = createStore<SegmentState>({
     tool: false, clicks: [], op: 'replace', busy: false, info: undefined, domain: storedDomain(), window: undefined,
-    map: undefined,
+    map: undefined, service: undefined, serviceError: undefined,
   })
   /** Whether the current object's result is in the selection. */
   private applied = false
@@ -87,8 +96,9 @@ export class Segmenter {
   /** Counts progress requests, so only the latest one goes on. */
   private mapSerial = 0
   private mapTimer: ReturnType<typeof setTimeout> | undefined
-  /** Failed progress requests in a row. */
-  private mapFailures = 0
+  /** Counts status requests, so only the latest one goes on. */
+  private statusSerial = 0
+  private statusTimer: ReturnType<typeof setTimeout> | undefined
 
   constructor(private readonly handlers: SegmentHandlers) {}
 
@@ -113,24 +123,44 @@ export class Segmenter {
     if (this.active) void this.request()
   }
 
-  /** Has the plot prepared for the current scan type, then follows the progress until it is done. */
+  /**
+   * Asks whether the service is off, starting or ready, and again every few seconds while it
+   * starts. Prepares the plot once it becomes ready. Undefined when the local server doesn't answer.
+   */
+  async checkService(): Promise<SegmentStatus | undefined> {
+    const serial = ++this.statusSerial
+    clearTimeout(this.statusTimer)
+    let status: SegmentStatus
+    try {
+      status = await this.handlers.status()
+    } catch {
+      return undefined
+    }
+    if (serial !== this.statusSerial) return status
+    const was = this.state.get().service
+    this.state.set({ service: status.state, serviceError: status.error ?? undefined })
+    if (status.state === 'starting') this.statusTimer = setTimeout(() => void this.checkService(), STATUS_MS)
+    if (status.state === 'ready' && was !== 'ready') void this.prepare()
+    return status
+  }
+
+  /** Has the plot prepared for the current scan type, then follows the progress until it is done. Only while the service is ready. */
   async prepare() {
     const serial = ++this.mapSerial
     clearTimeout(this.mapTimer)
+    if (this.state.get().service !== 'ready') return
     const previous = this.state.get().map
     try {
       const map = await this.handlers.prepare(this.state.get().domain)
       if (serial !== this.mapSerial) return
-      this.mapFailures = 0
       this.state.set({ map })
       if (map.state === 'failed' && previous?.state !== 'failed') this.handlers.error(map.error ?? 'SNAP could not prepare the plot.')
       if (map.state === 'planning' || map.state === 'building') this.mapTimer = setTimeout(() => void this.prepare(), POLL_MS)
     } catch {
-      // The service isn't running, or is still loading: ask again for a while. The tool says so
-      // when it is turned on, and a click tries again.
+      // The service may have stopped or be starting again: ask how it is. A click tries again.
       if (serial !== this.mapSerial) return
       this.state.set({ map: undefined })
-      if (++this.mapFailures <= RETRIES) this.mapTimer = setTimeout(() => void this.prepare(), RETRY_MS)
+      void this.checkService()
     }
   }
 
@@ -175,7 +205,6 @@ export class Segmenter {
     this.applied = false
     this.finish()
     this.mapSerial++
-    this.mapFailures = 0
     clearTimeout(this.mapTimer)
     this.state.set({ window: undefined, map: undefined })
   }
@@ -195,6 +224,8 @@ export class Segmenter {
     } catch (error) {
       if (serial !== this.serial) return
       this.handlers.error(error instanceof Error ? error.message : 'Segmenting failed.')
+      // The service stopped: the button shows it, and the next try says why.
+      if (error instanceof RequestError && error.status === 503) void this.checkService()
       // Without the failed click, the clicks match the selection again.
       const remaining = clicks.slice(0, -1)
       if (!remaining.length) this.cancel()
@@ -217,6 +248,13 @@ export async function requestSegment(id: string, clicks: readonly number[], doma
   const info = JSON.parse(response.headers.get('x-segment-info') ?? 'null') as SegmentInfo | null
   if (!info) throw Error('The server sent no segment info.')
   return { points: new Uint32Array(await response.arrayBuffer()), info }
+}
+
+/** Asks the server whether the SNAP service is off, starting or ready. */
+export async function requestStatus(): Promise<SegmentStatus> {
+  const response = await fetch('/api/segment/status')
+  if (!response.ok) throw new RequestError('The local server could not say whether SNAP runs.', response.status)
+  return await response.json() as SegmentStatus
 }
 
 /** Asks the server to prepare plot `id` for the Segment tool, and for the progress. */

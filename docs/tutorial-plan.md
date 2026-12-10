@@ -1,26 +1,29 @@
 # Tutorial plan
 
-A plan for teaching the tool to a first-time user, such as a thesis supervisor, in about 15 minutes. It is meant to come after the fixes listed under [Before this](#before-this). Nothing here is built yet.
+A plan for teaching the tool to a first-time user, such as a thesis supervisor, in about 15 minutes. He gets the Windows release zip (see "Releases" in the README) and gives feedback on Mattermost. Nothing in this plan is built yet.
 
 ## Goal
 
-The user learns the tool by fixing real mistakes in a small scene, with a checklist in the viewer that ticks itself off. Reading comes last: a cheat sheet for keys, and the README for reference.
+The user learns the tool by fixing real mistakes in a small scene, with a checklist in the viewer that ticks itself off. Reading comes last: the **?** overlay for keys, and the README for reference.
+
+The framing is the tool's real use: "A model labelled this plot. Fix its mistakes."
 
 ## The pieces
 
-1. **A tutorial plot** assembled from real scanned objects, with mistakes planted on purpose (below).
-2. **A checklist panel in the viewer** with about eight steps. Each step checks the viewer's own state, for example "these points now have the stem class", and ticks itself off. The command registry (`web/src/commands.ts`) and the hint bar already know every action and its key, so the panel mainly has to notice when each step is done.
-3. **A "?" overlay** listing the keys, generated from the command registry so it never goes out of date. Today "?" does nothing and searching "help" in Ctrl+K finds nothing.
-4. **A 2-minute narrated screen recording** of the core loop, watched once before starting.
-5. **A last step on a real plot** from the thesis domain, with one prompt: "find and fix one mistake you can see".
-6. **4–5 feedback questions** at the end, such as: what confused you, what would you use instead today, what's missing, would you trust labels made with this.
+1. **A tutorial plot** assembled from real scanned objects, with mistakes planted on purpose (below). It ships in the zip's `samples` folder.
+2. **A "Start the tutorial" button** on the empty start screen, which the release shows on its first start. It opens the tutorial plot with the checklist. A Ctrl+K command does the same later.
+3. **A checklist at the top of the left panel**, about ten steps. The current step is expanded with its instruction and keys; finished steps fold away. Fix steps tick themselves off when the labels are right; simple steps, such as "rotate the view", tick on the matching event. Every step can be skipped. Restarting uses Discard all edits.
+4. **A "?" overlay** listing the keys, generated from the command registry (`web/src/commands.ts`) so it never goes out of date. Today "?" does nothing and searching "help" in Ctrl+K finds nothing.
+5. **Feedback questions at the end**, for the user to answer on Mattermost: what confused you, what would you use instead today, what's missing, would you trust labels made with this. No form in the viewer.
+6. **A last step on a real plot** from the thesis domain, with one prompt: "find and fix one mistake you can see".
+7. Optional: **a 2-minute screen recording** of the core loop, mainly to show Segment to someone without SNAP.
 
-## Why not a forest plot, and why not invented shapes
+## Why a mixed scene
 
-- In a dense forest plot almost every tree touches several others. A newcomer can't tell where one crown ends, so he can't tell whether he fixed a mistake or made a new one. Tutorial mistakes have to be obvious at a glance.
-- SNAP works poorly on trees, so a forest-only plot can't show the Segment tool.
-- A plot of 3 million points is slower to load and orbit than a tutorial needs.
-- Invented geometry, such as cylinder trunks with blob crowns, looks like a toy, and SNAP was trained on real scans, so Segment could behave oddly on it.
+- **Not a forest plot alone.** In a dense forest almost every tree touches several others. A newcomer can't tell where one crown ends, so he can't tell whether he fixed a mistake or made a new one. Tutorial mistakes have to be obvious at a glance.
+- **SNAP is poor at trees** and fair at general vegetation. The Segment step needs objects it handles well, such as cars.
+- **Not invented shapes.** Cylinder trunks with blob crowns look like a toy, and SNAP was trained on real scans, so Segment could behave oddly on them.
+- **Not a full plot.** A plot of 3 million points is slower to load and orbit than a tutorial needs.
 
 ## The scene
 
@@ -29,14 +32,16 @@ A strip of about 30 × 20 m where a street meets a wood, assembled from real obj
 | Part | Source | Licence |
 |---|---|---|
 | Ground patch | Wytham Woods or LAUTx crop | CC BY 4.0 |
-| 5–6 trees, two with touching crowns | Wytham Woods (leaf-off, clear stems) or LAUTx | CC BY 4.0 |
-| 2 cars, a pole, a bench | Semantic3D (Bildstein) | CC BY-NC-SA 3.0 |
+| 5–6 trees, only one pair with touching crowns | Wytham Woods (leaf-off, clear stems) or LAUTx | CC BY 4.0 |
+| 2 cars, a pole, a bench, a hedge | Semantic3D (Bildstein) | CC BY-NC-SA 3.0 |
 
+- Because of Semantic3D, the scene as a whole is **CC BY-NC-SA**. That's fine for non-commercial use; the manifest and the zip's README.txt say so and credit every source. The tool's code isn't affected.
 - Paris-Lille-3D is out: its licence (CC BY-NC-ND) forbids changed copies. S3DIS and H3D need registration, so they're out too.
 - Thin everything to one common grid, so the densities match. The result is about 300–500k points, which loads instantly.
-- Write one LAZ with `classification` (own class list: ground, stem, crown, low vegetation, car, pole, bench, …) and an integer `instance_id` Extra Bytes field that **declares its no-data value**, so unassigned points show as unassigned and stay out of review.
-- Add a `manifest.json` with the class names, the licences and the attributions the sources require.
-- Keep the correct labels in a sidecar file, so the checklist can verify the user's fixes.
+- The LAZ holds only xyz, `classification` and `instance_id`, so the field menus show nothing else.
+- Own class list: ground, stem, crown, low vegetation, car, pole, bench, noise.
+- `instance_id` is an Extra Bytes field that declares 0 as its no-data value, so unassigned points show as unassigned and stay out of review and the neighbour lists.
+- SNAP's Outdoor domain expects a car-mounted sensor at the origin, so place the scene around the origin at street level.
 
 ## Planted mistakes
 
@@ -44,30 +49,56 @@ Each mistake teaches one tool:
 
 | Mistake | What the user learns |
 |---|---|
-| A tree's stem is labelled as ground | Lasso, class key, commit |
-| Two trees share one instance | Isolate (Shift+H), lasso half, **N** for a new instance |
-| A tree's top belongs to its neighbour | The Neighbours list and keys **1**–**5** |
-| Half a car is labelled as vegetation | Segment: one click on the car, then the class key |
-| A stray cluster floats above the scene | Brush or Cut (R) |
-
-Undo and redo, the History drawer, Context (G) and Review (Space through three trees) fit in between these.
+| Half a car labelled as vegetation | **Segment**: one click on the car, then the class key |
+| A tree's stem labelled as ground | Lasso, class key, commit; then undo, redo and History |
+| The two touching trees share one instance | Isolate (Shift+H), Context (G), lasso half, **N** for a new instance |
+| Part of a crown belongs to the neighbouring tree | The Neighbours list and keys **1**–**5** |
+| The bench is split into two instances | Merge into… (**M**) |
+| A noise cluster floats above the scene | Brush, noise class |
+| One more mistake, not in the checklist | Only Review (**Space** through all instances) finds it, which shows why review matters |
 
 ## Checklist steps
 
 1. Look around: rotate, pan, zoom, **F** to frame.
 2. Click a tree and see its instance and neighbours.
-3. Fix the stem: lasso, class key, commit.
-4. Undo the commit, redo it, open History.
-5. Split the merged trees: isolate, hold **G** for context, lasso, **N**.
-6. Give the tree top back to its owner with a neighbour key.
-7. Fix the car with Segment (only when SNAP is running; otherwise skip with a note).
-8. Remove the stray cluster.
-9. Review three trees with **Space**.
-10. Save the project or export LAZ.
+3. Fix the car with Segment.
+4. Fix the stem: lasso, class key, commit.
+5. Undo the commit, redo it, open History.
+6. Split the touching trees: isolate, hold **G** for context, lasso, **N**.
+7. Give the crown part back to its tree with a neighbour key.
+8. Merge the two halves of the bench.
+9. Label the noise cluster with the brush.
+10. Review every instance with **Space**, and find the last mistake.
+11. Export LAZ, then send the answers to the feedback questions.
+
+## Segment without SNAP
+
+SNAP needs an NVIDIA GPU, and the supervisor may or may not have one.
+
+- The viewer asks the server once whether SNAP is there. The server knows whether it started the service, so it can say "off", "starting" (about 10 s after the server starts) or "ready".
+- **Off:** the Segment button looks disabled but still reacts. A click or **S** says "Segment doesn't work on this computer: it needs the SNAP service, which needs an NVIDIA GPU. README.txt says how to add it." The tool stays off, and the viewer stops asking SNAP to prepare the plot, which today fills the console with failed requests for 30 seconds.
+- **Starting:** the button says so and turns on when SNAP is ready.
+- The checks compare labels, not tools. Without SNAP, step 3 says "Segment isn't available on this computer: use Lasso" and ticks off all the same.
+
+### Adding SNAP to the release
+
+The server already looks for a `sam/` folder next to the exe and starts SNAP from its `.venv`. So the zip ships:
+
+- The `sam/` code, which is small.
+- A **"Set up Segment.bat"** that checks for an NVIDIA GPU first and says plainly if there is none, installs uv if it's missing, runs `uv sync` (about 3 GB with CUDA PyTorch), and downloads the SNAP-C checkpoint (199 MB).
+
+After that, the next start runs Segment. SNAP has only been tested on an RTX 5070 Laptop GPU; older NVIDIA cards should work with spconv's CUDA 12.6 build, but try it on a second machine before relying on it.
 
 ## Checking a fix
 
-The checklist compares labels with the correct labels from the sidecar file. For example, a fix counts as done when at least 90 % of the stem's points are labelled stem and fewer than a few percent of the points around it changed. When a fix falls short, the checklist can highlight what's missed, for example with the diff view (**D**).
+The build script orders the points so that each planted mistake's points form one continuous range of point indices; the viewer keeps the original point order. A small `tutorial.json` next to the LAZ then needs only the ranges and a rule per mistake, for example:
+
+- The stem: at least 90 % of its range is labelled stem, and less than 5 % of the ground around it changed.
+- The touching trees: each tree's range is at least 90 % one instance, and the two instances differ.
+- The crown part: its range mostly has the same instance as the rest of its tree.
+- The bench: at least 90 % of both halves share one instance.
+
+When a fix falls short, the checklist can point at what's missed, for example with the diff view (**D**).
 
 ## Build script
 
@@ -75,27 +106,35 @@ A Python script with laspy, kept with the tutorial data:
 
 1. Load the source plots and cut out the objects by their instance labels.
 2. Move them into place, thin them to the common grid, and merge them.
-3. Set the correct labels, write the sidecar file, then apply the planted mistakes.
-4. Write `tutorial.laz` and `manifest.json`.
+3. Set the correct labels, then apply the planted mistakes, ordering the points by mistake.
+4. Write `tutorial.laz`, `tutorial.json` and `manifest.json` (class names, licence, credits).
 
-Then check by hand that SNAP selects the cars cleanly in the assembled scene, and that the touching crowns really appear as neighbours.
+Then check by hand that SNAP selects the cars cleanly in the assembled scene, and that the touching crowns really appear as neighbours. The scene goes into `samples.zip` on the `sample-data` release, which the release workflow puts into the zip.
+
+## Order of work
+
+1. Segment's off and starting states. Small, and useful right away.
+2. The scene build script and the check by hand.
+3. The checklist, its checks, the start-screen button and the **?** overlay.
+4. "Set up Segment.bat" and `sam/` in the zip, tried on a second NVIDIA machine.
+5. Field menus and the version (items 5 and 9 below).
+6. A timed dry run with someone who has never seen the tool; fix what confuses them, then tag v0.1.0.
 
 ## Before this
 
-From the review of December 2026. These should be fixed before the tutorial is built:
+From the review of December 2026:
 
-1. *Done: a GitHub release zip, see "Releases" in the README. Still open: which sample plots it ships.* **A way to run it without building it.** A zip with the exe, `web/dist`, sample plots and a `start.bat` that sets `POINT_CLOUD_LIBRARY` and opens the browser. The server already finds `web/dist` next to the exe. SNAP stays NVIDIA-only for now: either hosted on a GPU machine and reached through `POINT_CLOUD_SAM_URL`, or left out of the zip, with the Segment button hidden or explained.
-2. *Done: a manifest in the FOR-instance folder (not in the repository).* **Class names for the FOR-instance plots.** That folder has no `manifest.json`, so crowns show as "Low vegetation" and the ground as "Never classified". The codes look like 0 ground, 1 low vegetation, 2 stem, 3 live branches, 4 woody branches; check against the dataset's documentation.
-3. *Done: the manifest's `unassigned` key. FOR-instance uses -1; Wytham, LAUTx and FOR-instanceV2 use 0.* **An "unassigned" instance value.** Instance -1 is treated as a tree: it comes first in review, appears as a neighbour of every tree, and gets a number key. Let the manifest declare the value (see `src/cloud.rs`, where the unassigned value is chosen), show it as "Unassigned", and leave it out of review. Check whether instance 0 is one too.
-4. *Done.* **The toolbar overlap.** Below about 1150 px of window width the view toolbar covers Lasso, Brush and Segment (`.tools` max-width in `web/src/style.css`). At 1280 px the review counter squeezes the undo, redo and history icons.
-5. Field menus show only likely label fields by default; the Colors menu isn't cut off.
+1. *Done:* a way to run it without building it: the GitHub release zip.
+2. *Done:* class names for the FOR-instance plots, in a manifest in that data folder (not in the repository).
+3. *Done:* an "unassigned" instance value, through the manifest's `unassigned` key. FOR-instance uses -1; Wytham, LAUTx and FOR-instanceV2 use 0.
+4. *Done:* the toolbar overlap at narrow windows.
+5. Field menus show only likely label fields by default; the Colors menu isn't cut off. Needed for the last step on a real plot.
 6. The edit bar appears only once a label changes, not after a plain lasso.
 7. The left panel and the bottom bar show the same selection.
 8. A short quick start at the top of the README; dev notes, the benchmark and `Tool ideas.txt` out of the way.
-9. The version shown in the viewer, and a feedback link.
+9. The version shown in the viewer, so feedback can name the build it's about.
 
 ## Open questions
 
-- What OS and GPU does the supervisor have?
+- Does the supervisor's computer have an NVIDIA GPU?
 - Does the last step use a forest plot, or whatever the thesis focuses on?
-- Do the source licences need attribution shown in the viewer, or is the manifest enough?
