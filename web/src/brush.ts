@@ -113,6 +113,14 @@ export type BrushState = {
   radius: number
 }
 
+/** Where a stroke went, for the source of its selection step. */
+export type BrushStroke = {
+  /** Each dab's centre and radius, in CSS pixels of the view. */
+  dabs: [number, number, number][]
+  /** When the stroke began (`Date.now()`). */
+  started: number
+}
+
 export type BrushHandlers = {
   /** Whether a stroke may start now, for example not while a move waits for its target. */
   canStart(): boolean
@@ -121,7 +129,7 @@ export type BrushHandlers = {
   /** Part of the stroke was painted. */
   paint(mask: ScreenMask, op: BrushOp): void
   /** The stroke ended; the mask covers all of it. */
-  end(mask: ScreenMask, op: BrushOp): void
+  end(mask: ScreenMask, op: BrushOp, stroke: BrushStroke): void
   change(state: BrushState): void
 }
 
@@ -154,7 +162,9 @@ export class Brush {
   /** Until when the size shows next to the cursor. */
   private sizeShownUntil = 0
   private sizeTimer: number | undefined
-  private painting?: { pointer: number; op: BrushOp; last: Point2; left: number; top: number; right: number; bottom: number }
+  private painting?: {
+    pointer: number; op: BrushOp; last: Point2; left: number; top: number; right: number; bottom: number; stroke: BrushStroke
+  }
 
   constructor(private readonly container: HTMLElement, private readonly handlers: BrushHandlers) {
     this.overlay.className = 'lasso-overlay'
@@ -262,7 +272,10 @@ export class Brush {
     this.op = event.ctrlKey || event.metaKey ? 'subtract' : 'add'
     context.clearRect(0, 0, this.stroke.width, this.stroke.height)
     const point = this.position(event)
-    this.painting = { pointer: event.pointerId, op: this.op, last: point, left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity }
+    this.painting = {
+      pointer: event.pointerId, op: this.op, last: point, left: Infinity, top: Infinity, right: -Infinity, bottom: -Infinity,
+      stroke: { dabs: [], started: Date.now() },
+    }
     this.container.setPointerCapture(event.pointerId)
     this.handlers.begin()
     this.dab(point)
@@ -300,6 +313,8 @@ export class Brush {
     if (!painting || !context) return
     const { last } = painting
     const r = this.radius
+    const tenth = (value: number) => Math.round(value * 10) / 10
+    painting.stroke.dabs.push([tenth(point.x), tenth(point.y), tenth(r)])
     context.fillStyle = context.strokeStyle = '#fff'
     context.lineWidth = 2 * r
     context.lineCap = 'round'
@@ -336,7 +351,7 @@ export class Brush {
     this.painting = undefined
     if (this.container.hasPointerCapture(painting.pointer)) this.container.releasePointerCapture(painting.pointer)
     if (painting.right > painting.left && painting.bottom > painting.top) {
-      this.handlers.end(this.mask(painting.left, painting.top, painting.right, painting.bottom), painting.op)
+      this.handlers.end(this.mask(painting.left, painting.top, painting.right, painting.bottom), painting.op, painting.stroke)
     }
     this.update()
   }

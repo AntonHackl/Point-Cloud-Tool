@@ -3,14 +3,17 @@
 The service's background preparation runs against a stand-in for the model on the CPU.
 """
 
+import hashlib
+import tempfile
 import threading
 import time
 import unittest
+from pathlib import Path
 
 import numpy as np
 import torch
 
-from service import GPU_FULL, Service
+from service import GPU_FULL, Service, checkpoint_identity
 from snap_runtime import FeatureMap, Frame, grid_cells, split_cores
 
 
@@ -161,6 +164,13 @@ class ServiceTest(unittest.TestCase):
         # A second click on the object reuses the window.
         _, info = self.service.segment("plot", [click, click + 1], "Outdoor")
         self.assertIsNone(info["waitSeconds"])
+        self.assertNotIn("model", info)
+
+    def test_reports_the_checkpoint_with_each_mask(self):
+        self.service.model = {"file": "SNAP_C.pth", "sha256": "ab" * 32}
+        self.wait("ready")
+        _, info = self.service.segment("plot", [0], "Outdoor")
+        self.assertEqual(info["model"], self.service.model)
 
     def test_a_click_goes_first_and_waits_only_for_its_tiles(self):
         self.snap.go.clear()  # hold the background work
@@ -225,3 +235,16 @@ class ServiceTest(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class CheckpointIdentityTest(unittest.TestCase):
+    def test_hashes_once_and_again_after_a_change(self):
+        with tempfile.TemporaryDirectory() as directory:
+            checkpoint = Path(directory) / "model.pth"
+            checkpoint.write_bytes(b"weights")
+            identity = checkpoint_identity(checkpoint)
+            self.assertEqual(identity, {"file": "model.pth", "sha256": hashlib.sha256(b"weights").hexdigest()})
+            self.assertTrue((Path(directory) / "model.pth.sha256.json").exists())
+            self.assertEqual(checkpoint_identity(checkpoint), identity)
+            checkpoint.write_bytes(b"other weights")
+            self.assertEqual(checkpoint_identity(checkpoint)["sha256"], hashlib.sha256(b"other weights").hexdigest())

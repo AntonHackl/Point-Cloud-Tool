@@ -2,11 +2,13 @@ mod area;
 mod cloud;
 mod edits;
 mod export;
+mod labels;
 mod legacy;
 mod library;
 mod project;
 mod review;
 mod segment;
+mod source;
 mod workspace;
 
 use std::path::{Path as FilePath, PathBuf};
@@ -186,7 +188,18 @@ fn import_default(workspaces: &Workspaces) -> Option<String> {
         Import::Project => workspaces.import(&path, name, kind),
     };
     match imported {
-        Ok((id, _)) => Some(id),
+        Ok((id, _)) => {
+            if kind == Import::Cloud && !workspaces.has_labels(&id) {
+                let stored = sidecar_labels(&path).and_then(|bytes| match bytes {
+                    Some(bytes) => workspaces.open(&id)?.import_labels(&bytes).map(drop),
+                    None => Ok(()),
+                });
+                if let Err(error) = stored {
+                    eprintln!("Could not keep the labels file of {}: {error}", path.display());
+                }
+            }
+            Some(id)
+        }
         Err(error) => {
             eprintln!(
                 "Could not import the default plot {}: {error}",
@@ -195,6 +208,32 @@ fn import_default(workspaces: &Workspaces) -> Option<String> {
             None
         }
     }
+}
+
+/// The `labels.json` written next to a LAS/LAZ file, if there is one.
+fn sidecar_labels(path: &FilePath) -> Result<Option<Vec<u8>>, String> {
+    let mut sidecar = path.as_os_str().to_owned();
+    sidecar.push(labels::SIDECAR_SUFFIX);
+    let sidecar = PathBuf::from(sidecar);
+    match std::fs::metadata(&sidecar) {
+        Ok(meta) if meta.len() > labels::MAX_BYTES as u64 => Err(format!(
+            "{} is larger than {} KB.",
+            sidecar.display(),
+            labels::MAX_BYTES / 1024
+        )),
+        Ok(_) => std::fs::read(&sidecar).map(Some).map_err(|error| error.to_string()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+/// Keeps a plot's labels file, if the import brought one.
+async fn keep_labels(plot: &Arc<Plot>, labels: Option<Vec<u8>>) -> Result<(), ApiError> {
+    let Some(bytes) = labels else {
+        return Ok(());
+    };
+    let plot = Arc::clone(plot);
+    blocking(move || plot.import_labels(&bytes).map(drop).map_err(ApiError::invalid)).await
 }
 
 #[tokio::main]
@@ -500,12 +539,17 @@ async fn open_library_plot(
     Json(body): Json<OpenLibraryPlot>,
 ) -> Result<Response, ApiError> {
     let state = Arc::clone(&app);
-    let id = blocking(move || {
+    let (id, labels) = blocking(move || {
         let file = state
             .library
             .resolve(&body.key)
             .map_err(ApiError::invalid)?;
         let id = workspace::plot_id(file.fingerprint.as_deref().unwrap_or_default());
+        let labels = if state.workspaces.has_labels(&id) {
+            None
+        } else {
+            sidecar_labels(&file.path).map_err(ApiError::invalid)?
+        };
         if !state.workspaces.exists(&id) {
             let name = file
                 .path
@@ -516,10 +560,11 @@ async fn open_library_plot(
                 .import(&file.path, name, Import::Cloud)
                 .map_err(ApiError::invalid)?;
         }
-        Ok(id)
+        Ok((id, labels))
     })
     .await?;
     let plot = plot(&app, &id).await?;
+    keep_labels(&plot, labels).await?;
     Ok(no_store(Json(details(&app, &plot, false))))
 }
 
@@ -566,6 +611,25 @@ async fn import_plot(
     }
     output.flush().await.map_err(ApiError::internal)?;
     drop(output);
+    // The multipart stream hands out one part at a time.
+    drop(file);
+    // An optional `labels` part: where the file's labels came from (see `labels.rs`).
+    let mut labels = None;
+    if let Some(part) = form
+        .next_field()
+        .await
+        .map_err(|error| ApiError::invalid(error.body_text()))?
+    {
+        if part.name() != Some("labels") {
+            return Err(ApiError::invalid("Unknown part in the import request."));
+        }
+        if kind == Import::Project {
+            return Err(ApiError::invalid(
+                "A project file holds edited labels, so it takes no labels file.",
+            ));
+        }
+        labels = Some(read_part(part, labels::MAX_BYTES).await?);
+    }
 
     let state = Arc::clone(&app);
     let (id, resumed) = blocking(move || {
@@ -576,6 +640,7 @@ async fn import_plot(
     })
     .await?;
     let plot = plot(&app, &id).await?;
+    keep_labels(&plot, labels).await?;
     Ok(no_store(Json(details(&app, &plot, resumed))))
 }
 
@@ -723,6 +788,12 @@ async fn read_part(mut part: Field<'_>, max_bytes: usize) -> Result<Vec<u8>, Api
     Ok(data)
 }
 
+/// The largest operation JSON: a source with many steps, lasso corners and brush dabs.
+const MAX_OP_BYTES: usize = 8 * 1024 * 1024;
+/// The points part holds at most this many points per point of the plot: the
+/// assignments' points, then the points the selection steps added and removed.
+const MAX_POINT_COPIES: usize = 16;
+
 /// Accepts one edit: an `op` part with the operation JSON and, for assignments,
 /// a `points` part with sorted little-endian `u32` point indices.
 async fn edit(
@@ -740,20 +811,25 @@ async fn edit(
     {
         match part.name() {
             Some("op") => {
-                let data = read_part(part, 65_536).await?;
+                let data = read_part(part, MAX_OP_BYTES).await?;
                 op = Some(
                     serde_json::from_slice::<EditOperation>(&data)
                         .map_err(|error| ApiError::invalid(format!("Invalid edit: {error}")))?,
                 );
             }
             Some("points") => {
-                let data = read_part(part, plot.cloud.meta.point_count.saturating_mul(4)).await?;
+                // The assignments' points, then those of the selection steps.
+                let limit = plot.cloud.meta.point_count.saturating_mul(4 * MAX_POINT_COPIES);
+                let data = read_part(part, limit).await?;
                 points = edits::decode_points(&data)?;
             }
             _ => return Err(ApiError::invalid("Unknown part in the edit request.")),
         }
     }
-    let op = op.ok_or_else(|| ApiError::invalid("The edit is missing."))?;
+    let mut op = op.ok_or_else(|| ApiError::invalid("The edit is missing."))?;
+    if let Some(problem) = source::fit_source(&mut op, &mut points, plot.cloud.meta.point_count) {
+        eprintln!("Storing edit {} of plot {} without its source: {problem}", op.seq, plot.id);
+    }
     let seq = blocking(move || plot.edit(&op, &points).map_err(ApiError::from)).await?;
     Ok(Json(EditAccepted { seq }))
 }
@@ -777,7 +853,11 @@ async fn compact_log(
     Path(id): Path<String>,
 ) -> Result<Response, ApiError> {
     let plot = plot(&app, &id).await?;
-    let result = blocking(move || plot.compact().map_err(ApiError::internal)).await?;
+    let result = blocking(move || {
+        plot.compactable().map_err(ApiError::invalid)?;
+        plot.compact().map_err(ApiError::internal)
+    })
+    .await?;
     Ok(no_store(Json(result)))
 }
 

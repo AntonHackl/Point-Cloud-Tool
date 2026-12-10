@@ -37,4 +37,9 @@ areas: Array<SavedArea>,
 /**
  * Class names from the library's manifest, by field name and label.
  */
-classNames: { [key in string]?: { [key in string]?: string } }, };
+classNames: { [key in string]?: { [key in string]?: string } }, 
+/**
+ * Whether the edit log may be compacted: not once an edit recorded its source,
+ * which evaluating annotation errors needs whole.
+ */
+compactable: boolean, };

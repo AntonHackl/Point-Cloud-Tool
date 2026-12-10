@@ -11,6 +11,7 @@
 //!                  each one's points in the format of area.bin
 //!   history.log    append-only edit operations
 //!   history.before-compact.log   the history log before it was last compacted
+//!   labels.json    where the original labels came from, if the import brought it
 //!   edits.v1.log   the edit log of earlier versions, kept after moving it into history.log
 //! ```
 //!
@@ -37,6 +38,7 @@ use crate::{
     edits::{
         self, EditError, EditKind, EditOperation, EditState, HistoryInfo, LOG_MAGIC, LabelEntry,
     },
+    labels,
     legacy::{self, LegacyOperation},
     project::ProjectManifest,
 };
@@ -111,6 +113,9 @@ pub struct PlotDetails {
     pub areas: Vec<SavedArea>,
     /// Class names from the library's manifest, by field name and label.
     pub class_names: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// Whether the edit log may be compacted: not once an edit recorded its source,
+    /// which evaluating annotation errors needs whole.
+    pub compactable: bool,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -150,6 +155,7 @@ pub struct Workspaces {
 }
 
 /// The kind of file an import holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Import {
     Cloud,
     Project,
@@ -456,6 +462,12 @@ impl Workspaces {
         self.directory(id).is_ok()
     }
 
+    /// Whether a plot has a labels file (see `labels.rs`).
+    pub fn has_labels(&self, id: &str) -> bool {
+        self.directory(id)
+            .is_ok_and(|directory| directory.join(labels::FILE).exists())
+    }
+
     pub fn open(&self, id: &str) -> Result<Plot, String> {
         Plot::open(id.to_owned(), self.directory(id)?)
     }
@@ -574,7 +586,22 @@ impl Plot {
             camera: state.camera,
             areas: state.saved.clone(),
             class_names: Default::default(),
+            compactable: state.edits.compactable().is_ok(),
         }
+    }
+
+    /// Keeps where the plot's original labels came from, as `labels.json`, when the
+    /// plot has none yet. Returns whether it was stored.
+    pub fn import_labels(&self, bytes: &[u8]) -> Result<bool, String> {
+        let path = self.directory.join(labels::FILE);
+        if path.exists() {
+            return Ok(false);
+        }
+        labels::validate(bytes, &self.cloud.meta.fields)?;
+        let mut temp = tempfile::NamedTempFile::new_in(&self.directory).map_err(|error| error.to_string())?;
+        temp.write_all(bytes).map_err(|error| error.to_string())?;
+        temp.persist(&path).map_err(|error| error.to_string())?;
+        Ok(true)
     }
 
     /// The area's ranges, if the viewer works on part of the plot.
@@ -900,8 +927,14 @@ impl Plot {
     /// `EditState::compacted`), after checking that replaying the new log gives the same
     /// labels and histories. The old log is kept as `history.before-compact.log`.
     /// Commits and steps get new IDs, so viewers must reload the plot.
+    /// Whether the edit log may be compacted, and why not.
+    pub fn compactable(&self) -> Result<(), String> {
+        self.state().edits.compactable()
+    }
+
     pub fn compact(&self) -> Result<CompactResult, String> {
         let mut state = self.state();
+        state.edits.compactable()?;
         let records = state.edits.compacted();
         let replayed = EditState::replay(&self.cloud, &records)
             .map_err(|(seq, error)| format!("The compacted log fails at edit {seq}: {error:?}"))?;
@@ -1157,6 +1190,7 @@ mod tests {
             commit: None,
             step: None,
             time: None,
+            source: None,
         }
     }
 
@@ -1170,6 +1204,7 @@ mod tests {
             commit: Some(commit),
             step: None,
             time: None,
+            source: None,
         }
     }
 
@@ -1349,6 +1384,7 @@ mod tests {
             commit: None,
             step,
             time: None,
+            source: None,
         }
     }
 
@@ -1985,5 +2021,59 @@ mod tests {
         assert!(plot.details(false).camera.is_none());
         assert!(directory.join("area.bin.damaged").exists());
         assert!(directory.join("camera.json.damaged").exists());
+    }
+
+    /// A source with one lasso step that added `added` points.
+    fn lasso_source(added: u32) -> serde_json::Value {
+        serde_json::json!({
+            "v": 1, "at": 1765370000000_u64, "session": "test", "annotator": "P07", "tool": "class",
+            "selected": added,
+            "steps": [{ "kind": "lasso", "corners": [[0, 0], [10, 0], [0, 10]], "mode": "replace",
+                        "start": 1, "end": 2, "added": added, "removed": 0 }],
+        })
+    }
+
+    #[test]
+    fn stores_sources_with_their_step_points_and_replays_without_them() {
+        let (_directory, workspaces, id, field) = workspace(&[1, 1, 2, 2, 3]);
+        let plot = workspaces.open(&id).unwrap();
+        assert!(plot.details(false).compactable);
+        // Points 0 and 1 change; the lasso selected 0 to 2, and point 2 already had the label.
+        let mut edit = commit(1, field, &[("5", 2)]);
+        edit.source = Some(lasso_source(3));
+        plot.edit(&edit, &[0, 1, 0, 1, 2]).unwrap();
+        let mut undo = history(2, EditKind::Undo, 1);
+        undo.field = Some(field);
+        undo.source = Some(serde_json::json!({ "v": 1, "at": 1765370001000_u64, "session": "test", "annotator": "P07" }));
+        plot.edit(&undo, &[]).unwrap();
+        assert!(!plot.details(false).compactable);
+        assert!(plot.compact().is_err());
+        let labels = groups_as_labels(&plot, field);
+        drop(plot);
+
+        let plot = workspaces.open(&id).unwrap();
+        assert_eq!(groups_as_labels(&plot, field), labels);
+        assert!(!plot.details(false).compactable);
+        let bytes = std::fs::read(plot.directory.join(LOG)).unwrap();
+        let (records, _) = edits::read_records::<EditOperation>(&bytes, LOG_MAGIC.len()).unwrap();
+        assert_eq!(records[0].0.source, Some(lasso_source(3)));
+        assert_eq!(records[0].1, vec![0, 1, 0, 1, 2]);
+        assert_eq!(records[1].0.source.as_ref().unwrap()["annotator"], "P07");
+    }
+
+    #[test]
+    fn keeps_the_labels_file_once_and_refuses_one_that_doesnt_fit() {
+        let (_directory, workspaces, id, _) = workspace(&[1, 2]);
+        let plot = workspaces.open(&id).unwrap();
+        assert!(!workspaces.has_labels(&id));
+        let wrong = br#"{"v": 1, "fields": {"species": {"producer": "none"}}}"#;
+        assert!(plot.import_labels(wrong).is_err());
+        assert!(!workspaces.has_labels(&id));
+        let first = br#"{"v": 1, "fields": {"instance_id": {"producer": "model", "model": "Seg"}}}"#;
+        assert_eq!(plot.import_labels(first), Ok(true));
+        let second = br#"{"v": 1, "fields": {"tree_id": {"producer": "none"}}}"#;
+        assert_eq!(plot.import_labels(second), Ok(false));
+        assert!(workspaces.has_labels(&id));
+        assert_eq!(std::fs::read(plot.directory.join(labels::FILE)).unwrap(), first);
     }
 }
