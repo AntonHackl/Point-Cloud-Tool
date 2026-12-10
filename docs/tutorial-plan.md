@@ -1,6 +1,6 @@
 # Tutorial plan
 
-A plan for teaching the tool to a first-time user, such as a thesis supervisor, in about 15 minutes. He gets the Windows release zip (see "Releases" in the README) and gives feedback on Mattermost. Nothing in this plan is built yet.
+A plan for teaching the tool to a first-time user, such as a thesis supervisor, in about 15 minutes. He gets the Windows release zip (see "Releases" in the README) and gives feedback on Mattermost. Built so far: Segment's off and starting states, and the scene (`tutorial/`, see its README).
 
 ## Goal
 
@@ -27,21 +27,21 @@ The framing is the tool's real use: "A model labelled this plot. Fix its mistake
 
 ## The scene
 
-A strip of about 30 × 20 m where a street meets a wood, assembled from real objects:
+A strip of about 36 × 29 m where a street meets a wood, assembled from real objects by `tutorial/build_scene.py`:
 
 | Part | Source | Licence |
 |---|---|---|
-| Ground patch | Wytham Woods or LAUTx crop | CC BY 4.0 |
-| 5–6 trees, only one pair with touching crowns | Wytham Woods (leaf-off, clear stems) or LAUTx | CC BY 4.0 |
-| 2 cars, a pole, a bench, a hedge | Semantic3D (Bildstein) | CC BY-NC-SA 3.0 |
+| Forest floor | Wytham Woods | CC BY 4.0 |
+| 5 trees, only one pair with touching crowns | Wytham Woods (leaf-off, clear stems) | CC BY 4.0 |
+| Street, 2 cars, a sign pole, 2 bushes, 2 people as noise | Semantic3D (Bildstein) | CC BY-NC-SA 3.0 |
 
 - Because of Semantic3D, the scene as a whole is **CC BY-NC-SA**. That's fine for non-commercial use; the manifest and the zip's README.txt say so and credit every source. The tool's code isn't affected.
 - Paris-Lille-3D is out: its licence (CC BY-NC-ND) forbids changed copies. S3DIS and H3D need registration, so they're out too.
-- Thin everything to one common grid, so the densities match. The result is about 300–500k points, which loads instantly.
+- Everything is on one 10 cm grid, so the densities match: about 425k points, which loads instantly.
 - The LAZ holds only xyz, `classification` and `instance_id`, so the field menus show nothing else.
-- Own class list: ground, stem, crown, low vegetation, car, pole, bench, noise.
+- Own class list: ground, low vegetation, tree, car, pole, noise. A leaf-off Wytham tree can't be split into stem and crown reliably, so there is one tree class. One noise cluster is labelled right, so the noise class exists in the plot and has a key.
 - `instance_id` is an Extra Bytes field that declares 0 as its no-data value, so unassigned points show as unassigned and stay out of review and the neighbour lists.
-- SNAP's Outdoor domain expects a car-mounted sensor at the origin, so place the scene around the origin at street level.
+- The cars are one-sided shells, as a single TLS station sees them. Segment still selects each whole with one click (98–99 % of the car, nothing else).
 
 ## Planted mistakes
 
@@ -53,9 +53,9 @@ Each mistake teaches one tool:
 | A tree's stem labelled as ground | Lasso, class key, commit; then undo, redo and History |
 | The two touching trees share one instance | Isolate (Shift+H), Context (G), lasso half, **N** for a new instance |
 | Part of a crown belongs to the neighbouring tree | The Neighbours list and keys **1**–**5** |
-| The bench is split into two instances | Merge into… (**M**) |
+| The second car is split into two instances | Merge into… (**M**) |
 | A noise cluster floats above the scene | Brush, noise class |
-| One more mistake, not in the checklist | Only Review (**Space** through all instances) finds it, which shows why review matters |
+| A bush shares the small tree's instance; not in the checklist | Only Review (**Space** through all instances) finds it, which shows why review matters |
 
 ## Checklist steps
 
@@ -66,7 +66,7 @@ Each mistake teaches one tool:
 5. Undo the commit, redo it, open History.
 6. Split the touching trees: isolate, hold **G** for context, lasso, **N**.
 7. Give the crown part back to its tree with a neighbour key.
-8. Merge the two halves of the bench.
+8. Merge the two halves of the second car.
 9. Label the noise cluster with the brush.
 10. Review every instance with **Space**, and find the last mistake.
 11. Export LAZ, then send the answers to the feedback questions.
@@ -93,28 +93,21 @@ After that, the next start runs Segment. SNAP has only been tested on an RTX 507
 
 The build script orders the points so that each planted mistake's points form one continuous range of point indices; the viewer keeps the original point order. A small `tutorial.json` next to the LAZ then needs only the ranges and a rule per mistake, for example:
 
-- The stem: at least 90 % of its range is labelled stem, and less than 5 % of the ground around it changed.
+- The stem: at least 90 % of its range is labelled tree, and less than 3 % of the forest floor's ground changed.
 - The touching trees: each tree's range is at least 90 % one instance, and the two instances differ.
 - The crown part: its range mostly has the same instance as the rest of its tree.
-- The bench: at least 90 % of both halves share one instance.
+- The second car: at least 90 % of both halves share one instance.
 
 When a fix falls short, the checklist can point at what's missed, for example with the diff view (**D**).
 
 ## Build script
 
-A Python script with laspy, kept with the tutorial data:
-
-1. Load the source plots and cut out the objects by their instance labels.
-2. Move them into place, thin them to the common grid, and merge them.
-3. Set the correct labels, then apply the planted mistakes, ordering the points by mistake.
-4. Write `tutorial.laz`, `tutorial.json` and `manifest.json` (class names, licence, credits).
-
-Then check by hand that SNAP selects the cars cleanly in the assembled scene, and that the touching crowns really appear as neighbours. The scene goes into `samples.zip` on the `sample-data` release, which the release workflow puts into the zip.
+`tutorial/build_scene.py` (its README lists the sources and the planted mistakes) cuts the objects out of the source scans, moves them into place, sets the right labels, plants the mistakes with each part in its own range of point indices, and writes `tutorial.laz`, `tutorial.json` and `manifest.json`. Checked by hand: one Segment click selects each car whole, and the touching crowns come within 5 cm of each other, so they are neighbours. The scene goes into `samples.zip` on the `sample-data` release, which the release workflow puts into the zip.
 
 ## Order of work
 
-1. Segment's off and starting states. Small, and useful right away.
-2. The scene build script and the check by hand.
+1. *Done:* Segment's off and starting states.
+2. *Done:* the scene build script and the check by hand.
 3. The checklist, its checks, the start-screen button and the **?** overlay.
 4. "Set up Segment.bat" and `sam/` in the zip, tried on a second NVIDIA machine.
 5. Field menus and the version (items 5 and 9 below).
