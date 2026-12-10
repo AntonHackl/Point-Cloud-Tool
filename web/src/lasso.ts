@@ -45,7 +45,8 @@ export type LassoState = {
 export type LassoHandlers = {
   /** Whether a polygon may start now, for example not while a move waits for its target. */
   canStart(): boolean
-  finish(path: readonly LassoPoint[], op: SelectionOp): void
+  /** A polygon closed; `started` is when its first corner was placed (`Date.now()`). */
+  finish(path: readonly LassoPoint[], op: SelectionOp, started: number): void
   change(state: LassoState): void
 }
 
@@ -66,6 +67,8 @@ export class Lasso {
   private readonly canvas = document.createElement('canvas')
   private readonly context = this.canvas.getContext('2d')
   private points: LassoPoint[] = []
+  /** When the polygon's first corner was placed. */
+  private started = 0
   private cursor?: LassoPoint
   private tool = false
   private op: SelectionOp = 'replace'
@@ -116,8 +119,9 @@ export class Lasso {
     if (this.points.length < 3) return
     const path = this.points
     const op = this.op
+    const started = this.started
     this.clear()
-    this.handlers.finish(path, op)
+    this.handlers.finish(path, op, started)
     this.update()
   }
 
@@ -205,6 +209,7 @@ export class Lasso {
     }
     // The second click of a double click on a polygon too small to close adds no corner.
     if (repeated) return
+    if (!this.points.length) this.started = Date.now()
     this.points.push(point)
     this.cursor = point
     this.update()

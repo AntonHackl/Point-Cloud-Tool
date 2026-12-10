@@ -41,4 +41,9 @@ classNames: { [key in string]?: { [key in string]?: string } },
 /**
  * The tutorial of a library file (`<name>.tutorial.json` next to it), or null.
  */
-tutorial: unknown, };
+tutorial: unknown, 
+/**
+ * Whether the edit log may be compacted: not once an edit recorded its source,
+ * which evaluating annotation errors needs whole.
+ */
+compactable: boolean, };

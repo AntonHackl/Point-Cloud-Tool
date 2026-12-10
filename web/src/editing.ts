@@ -1,3 +1,5 @@
+import type { EditSource } from './api-types/EditSource'
+import type { EditTool } from './api-types/EditTool'
 import type { HistoryInfo } from './api-types/HistoryInfo'
 import type { EditRequest } from './edit-sync'
 import { decodeCommit, fieldsOf, History, squash, type Commit, type Edit, type FieldChange } from './history'
@@ -5,11 +7,14 @@ import type { InstanceEdits } from './instance-edits'
 import { forEachPoint } from './point-history'
 import { tick } from './area-history'
 
-/** The kind of edit a step made, for the transaction's summary. */
-export type EditTool = 'class' | 'move' | 'split' | 'unassign' | 'merge' | 'revert'
+/** The kind of edit a step made, for the transaction's summary and the edit's source. */
+export type { EditTool }
 
 /** The selected points, sorted. */
 export type View = { selection: Uint32Array }
+
+/** How an edit's selection came about, and the points of its steps (see `selection-source.ts`). */
+export type EditOrigin = { source: EditSource; points: Uint32Array }
 
 /**
  * One step of the open transaction. An edit step changed labels and is stored on the
@@ -140,10 +145,19 @@ export class Editing {
   /**
    * Adds an edit as a step of the open transaction, opening one if needed. The
    * edit has already changed the labels. `previous` is the view before it, `view`
-   * the one after it.
+   * the one after it. `origin` says how its selection came about; its points follow
+   * the edit's own.
    */
-  edit(edit: Edit, message: string, tool: EditTool, previous: View, view: View = PLAIN) {
-    const id = this.send(edit.request(message))
+  edit(edit: Edit, message: string, tool: EditTool, previous: View, view: View = PLAIN, origin?: EditOrigin) {
+    const request = edit.request(message)
+    if (origin) {
+      const points = new Uint32Array(request.points!.length + origin.points.length)
+      points.set(request.points!)
+      points.set(origin.points, request.points!.length)
+      request.points = points
+      request.source = origin.source
+    }
+    const id = this.send(request)
     this.add({ kind: 'edit', id, message, tool, points: edit.count, changes: edit.changes, view }, previous)
     this.open!.server = true
   }

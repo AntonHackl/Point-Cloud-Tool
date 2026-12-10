@@ -126,6 +126,7 @@ pub fn migrate(
             commit: None,
             step: None,
             time: None,
+            source: None,
         };
         let replay = state
             .check(cloud, &op, &points)

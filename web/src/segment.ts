@@ -56,6 +56,15 @@ export type SegmentState = {
   serviceError: string | undefined
 }
 
+/** A finished object: its clicks, and what computed its last result. */
+export type SegmentObject = {
+  clicks: readonly number[]
+  domain: SegmentDomain
+  info: SegmentInfo | undefined
+  /** When its first click came (`Date.now()`). */
+  started: number
+}
+
 export type SegmentHandlers = {
   /** Asks the server whether the SNAP service is off, starting or ready. */
   status(): Promise<SegmentStatus>
@@ -68,7 +77,7 @@ export type SegmentHandlers = {
   /** Takes the object's result back out of the selection. */
   remove(): void
   /** The object is finished with its result in the selection, for example to record it for undo. */
-  done(op: SelectionOp): void
+  done(op: SelectionOp, object: SegmentObject): void
   error(message: string): void
 }
 
@@ -99,6 +108,8 @@ export class Segmenter {
   /** Counts status requests, so only the latest one goes on. */
   private statusSerial = 0
   private statusTimer: ReturnType<typeof setTimeout> | undefined
+  /** When the current object's first click came. */
+  private started = 0
 
   constructor(private readonly handlers: SegmentHandlers) {}
 
@@ -168,6 +179,7 @@ export class Segmenter {
   click(point: number, op: SelectionOp) {
     const { clicks } = this.state.get()
     if (clicks.includes(point)) return
+    if (!clicks.length) this.started = Date.now()
     this.state.set(clicks.length ? { clicks: [...clicks, point] } : { clicks: [point], op, info: undefined })
     return this.request()
   }
@@ -183,7 +195,8 @@ export class Segmenter {
   /** Keeps the object in the selection; the next click starts a new one. */
   finish() {
     this.serial++
-    if (this.applied) this.handlers.done(this.state.get().op)
+    const { op, clicks, domain, info } = this.state.get()
+    if (this.applied) this.handlers.done(op, { clicks, domain, info, started: this.started })
     this.applied = false
     this.state.set({ clicks: [], busy: false, info: undefined })
   }

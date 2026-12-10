@@ -17,10 +17,12 @@ use serde::{Deserialize, Serialize, de::DeserializeOwned};
 use ts_rs::TS;
 
 use crate::cloud::{Cloud, FieldEdits, LabelInfo, LabelRules};
+use crate::source::{self, EditSource};
 
 /// One edit as the viewer sends it. The points of a commit's assignments follow
 /// one another in a separate binary part: little-endian `u32` point indices,
-/// strictly increasing within each assignment.
+/// strictly increasing within each assignment. With a `source`, the points of its
+/// selection steps follow them (see `EditSource`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase", deny_unknown_fields)]
 #[ts(export)]
@@ -58,6 +60,12 @@ pub struct EditOperation {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "number")]
     pub time: Option<u64>,
+    /// Where the operation came from, as the viewer saw it. Kept as the JSON that
+    /// arrived, after `source::fit_source` checked it; applying edits ignores it.
+    /// Logs from before it was recorded leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, as = "Option<EditSource>")]
+    pub source: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, TS)]
@@ -468,6 +476,8 @@ pub struct EditState {
     pub seq: u64,
     pub fields: HashMap<usize, FieldState>,
     histories: BTreeMap<usize, History>,
+    /// Whether an applied operation carried a source.
+    sources: bool,
 }
 
 impl History {
@@ -521,8 +531,20 @@ impl EditState {
         if op.seq != self.seq + 1 {
             return Err(EditError::OutOfOrder(self.seq + 1));
         }
-        self.validate(cloud, op, points)?;
+        self.validate(cloud, op, own_points(op, points))?;
         Ok(true)
+    }
+
+    /// Whether the log may be compacted: not once an operation in it carries a source.
+    /// Compacting drops undone and discarded edits and merges steps, which is what the
+    /// evaluation of annotation errors needs.
+    pub fn compactable(&self) -> Result<(), String> {
+        if self.sources {
+            return Err("This plot's edit log records how each edit was made, for evaluating annotation errors. \
+                Compacting would drop undone and discarded edits, so it is turned off for this plot."
+                .into());
+        }
+        Ok(())
     }
 
     fn validate(
@@ -694,6 +716,7 @@ impl EditState {
         op: &EditOperation,
         points: &[u32],
     ) -> Result<(), EditError> {
+        let points = own_points(op, points);
         self.validate(cloud, op, points)?;
         let field = self.field_of(op)?;
         let made = |changes| Commit {
@@ -778,6 +801,7 @@ impl EditState {
             }
         }
         self.seq = op.seq;
+        self.sources |= op.source.is_some();
         Ok(())
     }
 
@@ -971,6 +995,7 @@ impl EditState {
             commit: None,
             step: None,
             time: None,
+            source: None,
         };
         for (&field, history) in &self.histories {
             if history.commits.is_empty() && history.transaction.is_none() {
@@ -1142,6 +1167,15 @@ impl EditState {
         fields.sort_by_key(|edits| edits.id);
         fields
     }
+}
+
+/// The points of an operation's own assignments. An operation with a source carries
+/// the points of its selection steps after them, which applying it ignores.
+fn own_points<'a>(op: &EditOperation, points: &'a [u32]) -> &'a [u32] {
+    if op.source.is_none() {
+        return points;
+    }
+    &points[..source::assignment_points(op).min(points.len())]
 }
 
 /// The first bytes of the history log, so it can't be mistaken for an older log.

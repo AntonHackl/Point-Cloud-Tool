@@ -25,6 +25,7 @@ without the rest; the next click takes the window again once more of it is done.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -49,6 +50,30 @@ CHECKPOINT = Path(os.environ.get("LOCALAPPDATA", Path.home())) / "point-cloud-to
 MAX_CELLS = 700_000
 #: The largest click window side in metres, even when more would fit.
 MAX_SIDE = 100.0
+
+
+def checkpoint_identity(checkpoint: Path) -> dict:
+    """The checkpoint's file name and SHA-256, so each mask records which model computed it.
+    Hashing a large checkpoint takes seconds, so the result is kept next to it as
+    `<name>.sha256.json` and reused while the file keeps its size and modification time."""
+    stat = checkpoint.stat()
+    cache = checkpoint.with_name(checkpoint.name + ".sha256.json")
+    try:
+        cached = json.loads(cache.read_text())
+        if cached["size"] == stat.st_size and cached["mtime_ns"] == stat.st_mtime_ns:
+            return {"file": checkpoint.name, "sha256": cached["sha256"]}
+    except (OSError, ValueError, KeyError, TypeError):
+        pass
+    digest = hashlib.sha256()
+    with checkpoint.open("rb") as file:
+        while chunk := file.read(1 << 20):
+            digest.update(chunk)
+    sha256 = digest.hexdigest()
+    try:
+        cache.write_text(json.dumps({"size": stat.st_size, "mtime_ns": stat.st_mtime_ns, "sha256": sha256}))
+    except OSError:
+        pass  # Hashed again next time.
+    return {"file": checkpoint.name, "sha256": sha256}
 
 
 def default_port() -> int:
@@ -129,8 +154,10 @@ class Window:
 
 
 class Service:
-    def __init__(self, snap: Snap, max_cells: int = MAX_CELLS):
+    def __init__(self, snap: Snap, max_cells: int = MAX_CELLS, model: dict | None = None):
         self.snap = snap
+        #: The checkpoint's file name and SHA-256 (`checkpoint_identity`), reported with each mask.
+        self.model = model
         self.device = torch.cuda.get_device_name() if torch.cuda.is_available() else "CPU"
         self.max_cells = max_cells
         #: The plot: its id and positions.
@@ -150,7 +177,7 @@ class Service:
     @classmethod
     def load(cls, checkpoint: Path, max_cells: int = MAX_CELLS) -> Service:
         started = time.perf_counter()
-        service = cls(Snap(checkpoint), max_cells)
+        service = cls(Snap(checkpoint), max_cells, checkpoint_identity(checkpoint))
         print(f"SNAP loaded on {service.device} in {time.perf_counter() - started:.1f} s", flush=True)
         return service
 
@@ -337,6 +364,8 @@ class Service:
             "score": round(score, 3), "points": len(points), "clicks": len(clicks), "window": window.info(),
             "waitSeconds": None if waited is None else round(waited, 2), "segmentSeconds": round(seconds, 3),
         }
+        if self.model:
+            info["model"] = self.model
         return points, info
 
     def open_window(self, build: Build, index: np.ndarray, side: float, xyz: np.ndarray,
