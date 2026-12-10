@@ -7,11 +7,12 @@ mistakes planted on purpose for the tutorial's checklist (see docs/tutorial-plan
 
     uv run tutorial/build_scene.py --wytham wytham_vox0.1.laz --semantic3d DIR --out samples
 
-writes samples/manifest.json, samples/tutorial/tutorial.laz and samples/tutorial/tutorial.json.
+writes samples/manifest.json, samples/tutorial/tutorial.laz and samples/tutorial/tutorial.tutorial.json,
+which the server sends with the plot.
 tutorial/README.md says where to download the sources.
 
 Every part of the scene, such as a tree or the half of a car labelled wrong, is one continuous
-range of point indices, and tutorial.json lists the ranges with the checks for each mistake.
+range of point indices, and the .tutorial.json lists the ranges with the checks for each mistake.
 """
 from __future__ import annotations
 
@@ -432,9 +433,10 @@ def write(parts: list[Part], out: Path, rng: np.random.Generator) -> None:
         "noise": [{"part": "noise", "class": NOISE, "atLeast": 0.9}],
         "review": [{"part": "bush 2", "oneInstance": 0.9}, {"differentInstances": ["bush 2", "tree E"]}],
     }
-    tutorial = {"version": 1, "plot": "tutorial.laz", "points": int(len(xyz)), "parts": ranges, "checks": checks}
+    tutorial = {"version": 1, "points": int(len(xyz)), "fields": {"class": "classification", "instance": "instance_id"},
+                "parts": ranges, "checks": checks}
     text = re.sub(r"\[\s+(\d+),\s+(\d+)\s+\]", r"[\1, \2]", json.dumps(tutorial, indent=2))
-    (folder / "tutorial.json").write_text(text + "\n")
+    (folder / "tutorial.tutorial.json").write_text(text + "\n")
     manifest = {"tutorial": {
         "name": "Tutorial",
         "domain": "a street meets a wood: TLS scans of Wytham Woods and Bildstein, 10 cm grid",

@@ -6,6 +6,7 @@
 //! <data>/library.json         {"folders": ["C:\\data\\plots", …]}
 //! <data>/library-index.json   fingerprints by path, size and change time
 //! <folder>/manifest.json      optional: collection names, class names, unassigned labels
+//! <file>.tutorial.json        optional, next to a LAS/LAZ file: the tutorial's steps and checks
 //! ```
 //!
 //! `POINT_CLOUD_LIBRARY` adds folders (separated like `PATH`) that the viewer
@@ -90,6 +91,13 @@ pub struct Entry {
     unassigned: BTreeMap<String, i64>,
     size: u64,
     modified: u64,
+}
+
+impl Entry {
+    /// Whether `<name>.tutorial.json` lies next to the file, so the viewer can offer the tutorial.
+    pub fn has_tutorial(&self) -> bool {
+        tutorial_path(&self.path).is_file()
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -191,6 +199,12 @@ fn read_header(path: &Path) -> Result<(u64, bool, bool), String> {
         header.point_format().has_color,
         instances,
     ))
+}
+
+/// `<folder>/tutorial.laz` → `<folder>/tutorial.tutorial.json`.
+fn tutorial_path(file: &Path) -> PathBuf {
+    let stem = file.file_stem().unwrap_or_default().to_string_lossy();
+    file.with_file_name(format!("{stem}.tutorial.json"))
 }
 
 fn read_manifest(folder: &Path) -> HashMap<String, Collection> {
@@ -540,6 +554,25 @@ impl Library {
             .unwrap_or_default()
     }
 
+    /// The tutorial of a library file with this content: `<name>.tutorial.json` next to it, as
+    /// `tutorial/build_scene.py` writes it. The viewer reads the steps' checks from it.
+    pub fn tutorial(&self, fingerprint: &str) -> Option<serde_json::Value> {
+        let path = self
+            .state()
+            .entries
+            .iter()
+            .find(|entry| entry.fingerprint.as_deref() == Some(fingerprint))
+            .map(|entry| tutorial_path(&entry.path))?;
+        let bytes = std::fs::read(&path).ok()?;
+        match serde_json::from_slice(&bytes) {
+            Ok(value @ serde_json::Value::Object(_)) => Some(value),
+            _ => {
+                eprintln!("Ignoring {}: not a JSON object", path.display());
+                None
+            }
+        }
+    }
+
     /// The unassigned label of each field the manifest names, for the plot with this ID.
     pub fn unassigned(&self, plot_id: &str) -> BTreeMap<String, i64> {
         self.state()
@@ -652,6 +685,13 @@ mod tests {
         let id = crate::workspace::plot_id(&print);
         assert_eq!(library.unassigned(&id)["instance_id"], -1);
         assert!(library.unassigned("unknown").is_empty());
+        assert!(library.tutorial(&print).is_none());
+        assert!(!library.entries()[0].has_tutorial());
+        std::fs::write(root.join("lautx/p2.tutorial.json"), r#"{"parts": {}}"#).unwrap();
+        assert!(library.entries()[0].has_tutorial() && !library.entries()[1].has_tutorial());
+        assert_eq!(library.tutorial(&print).unwrap()["parts"], serde_json::json!({}));
+        std::fs::write(root.join("lautx/p2.tutorial.json"), "[]").unwrap();
+        assert!(library.tutorial(&print).is_none());
 
         // A new scan reuses the saved index instead of hashing again.
         let reopened = Library::new(data);

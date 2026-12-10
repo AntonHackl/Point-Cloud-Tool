@@ -158,6 +158,19 @@ kbd {
 .class-visibility button { flex: 1; padding: .25rem .5rem; font-size: .82rem; }
 .tools #focus-mode[aria-pressed="true"] { background: #21403e; border-color: var(--accent); color: var(--accent); }
 #review-trees { max-height: 40vh; overflow: auto; }
+.tutorial { padding: 8px; border: 1px solid #3a5a58; border-radius: 8px; background: #17282d; }
+.tutorial h2 .muted { margin-left: .3rem; font-weight: 400; }
+.tutorial-buttons { display: flex; gap: 4px; }
+.tutorial-buttons button { padding: .15rem .45rem; font-size: .78rem; }
+.tutorial.collapsed .tutorial-steps { display: none; }
+.tutorial-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+.tutorial-step { color: var(--muted); font-size: .88rem; }
+.tutorial-step.done { color: var(--accent); }
+.tutorial-step.current { display: grid; gap: 6px; padding: 6px 0; color: inherit; }
+.tutorial-step.current .tutorial-title { font-weight: 650; }
+.tutorial-step p { margin: 0; line-height: 1.45; }
+.tutorial-step p.tutorial-missing { color: var(--accent); }
+.tutorial-step button { justify-self: start; padding: .15rem .5rem; font-size: .78rem; }
 .review-card { display: grid; gap: 7px; padding: 8px; border: 1px solid #3a5a58; border-radius: 8px; background: #17282d; margin-bottom: 8px; }
 .review-current { font-weight: 650; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
@@ -171,7 +184,12 @@ kbd {
 #viewport[data-lasso="replace"] canvas, #viewport[data-lasso="add"] canvas, #viewport[data-lasso="subtract"] canvas { cursor: crosshair; }
 #viewport[data-brush="add"] canvas, #viewport[data-brush="subtract"] canvas { cursor: none; }
 #viewport .viewport-crosshair { inset: auto; z-index: 1; pointer-events: none; image-rendering: pixelated; }
-.empty { position: absolute; z-index: 1; inset: 0; display: grid; place-items: center; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
+.empty { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1.5rem; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
+.start-tutorial { display: grid; justify-items: center; gap: 0.75rem; max-width: 26rem; pointer-events: auto; }
+.start-tutorial[hidden] { display: none; }
+.start-tutorial h2 { margin: 0; color: var(--text); font-size: 1.25rem; }
+.start-tutorial p { margin: 0; }
+.start-tutorial button { padding: 0.5rem 1.25rem; font-size: 1rem; }
 .tools, .view-tools, .notices, .bottom, .hint, .frame-rate { position: absolute; z-index: 2; }
 .tools, .view-tools, .view-group {
   display: flex;
@@ -398,6 +416,13 @@ dialog p { margin-bottom: .75rem; }
 .dialog-actions { display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin-top: 1rem; }
 .dialog-actions > div { display: flex; gap: .5rem; flex-wrap: wrap; }
 .confirm-dialog { max-width: 26rem; }
+.shortcuts { width: 46rem; max-width: calc(100vw - 2rem); }
+/* One grid for both groups, so their key columns line up. */
+.shortcuts-body { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .9rem; align-items: baseline; max-height: 62vh; overflow: auto; }
+.shortcuts-body section, .shortcuts-body dl { display: contents; }
+.shortcuts h3 { grid-column: 1 / -1; margin: .75rem 0 .1rem; font-size: .9rem; color: var(--muted); }
+.shortcuts dt { text-align: right; }
+.shortcuts dd { margin: 0; }
 .confirm-dialog .dialog-actions { justify-content: flex-end; }
 button.danger { color: var(--error); background: var(--error-bg); border-color: #7a3d3d; font-weight: 650; }
 .class-editor { width: 40rem; }

@@ -1,0 +1,439 @@
+/**
+ * The tutorial: a checklist in the left panel that teaches the tool on the tutorial plot
+ * (`tutorial/build_scene.py`). The plot's `<name>.tutorial.json` gives each part of the
+ * scene as a range of point indices and the checks of each step; the checks compare the
+ * current labels, so a step ticks itself off however the user fixed it. Steps without
+ * checks tick off on the matching actions, such as undo and redo.
+ */
+
+/** A rule on the current labels of one or two parts of the scene. */
+export type TutorialCheck =
+  /** At least `atLeast` of the part's points have the class. */
+  | { part: string; class: number; atLeast: number }
+  /** At least this share of the part's points belong to one instance. */
+  | { part: string; oneInstance: number }
+  /** At least `atLeast` of the first part's points belong to the instance most of the second part has. */
+  | { sameInstance: [string, string]; atLeast: number }
+  /** Most of each part belongs to an instance, and not the same one. */
+  | { differentInstances: [string, string] }
+
+export type TutorialData = {
+  parts: Record<string, [number, number]>
+  checks: Record<string, TutorialCheck[]>
+  /** The class and instance fields the checks read. */
+  fields: { class: string; instance: string }
+}
+
+/** The labels the checks read: the class label of a point as text, and its instance group (0 for none). */
+export type TutorialLabels = {
+  classOf: (point: number) => string | undefined
+  instanceOf: (point: number) => number
+}
+
+/** What the user did, for the steps that tick off on actions. */
+export type TutorialEvent = 'view-moved' | 'framed' | 'instance-selected' | 'undo' | 'redo' | 'history' | 'exported'
+
+export type TutorialStep = {
+  id: string
+  title: string
+  /** The instruction; `**text**` shows as a key, `*text*` (a button or tab) in bold. */
+  text: string
+  /** Shown instead of `text` when Segment doesn't work on this computer. */
+  withoutSegment?: string
+  /** Done when every check of this name in the tutorial's data passes. */
+  check?: string
+  /** Done once all of these happened. */
+  events?: TutorialEvent[]
+}
+
+/** How the checklist names an event that a step still waits for. */
+const EVENT_NAMES: Record<TutorialEvent, string> = {
+  'view-moved': 'move the view',
+  framed: 'press **F**',
+  'instance-selected': 'click a tree',
+  undo: 'undo with **Ctrl+Z**',
+  redo: 'redo with **Ctrl+Y**',
+  history: 'open the *History*',
+  exported: '*Export LAZ*',
+}
+
+/**
+ * What a step's events still lack, as text such as "redo with **Ctrl+Y**", once some of them
+ * happened. Undefined while none did, so the instruction alone says what to do.
+ */
+export function missingEvents(step: TutorialStep, happened: ReadonlySet<TutorialEvent>) {
+  const missing = (step.events ?? []).filter(event => !happened.has(event))
+  if (!missing.length || missing.length === step.events!.length) return undefined
+  return missing.map(event => EVENT_NAMES[event]).join(', ')
+}
+
+export const STEPS: TutorialStep[] = [
+  {
+    id: 'look', title: 'Look around',
+    text: 'Drag to rotate, right-drag to pan, and scroll to zoom. Press **F** to see the whole plot again.',
+    events: ['view-moved', 'framed'],
+  },
+  {
+    id: 'segment-car', title: 'Fix the car with Segment',
+    text: 'In *Semantic* mode, half of the left car on the street is low vegetation. Press **S** and click the car: Segment selects all of it. Then press **4** for car.',
+    withoutSegment: 'In *Semantic* mode, half of the left car on the street is low vegetation. Segment doesn\'t work on this computer, so press **X** and lasso the car: click its corners and double-click to finish. Then press **4** for car.',
+    check: 'segment-car',
+  },
+  {
+    id: 'stem', title: 'Fix the stem',
+    text: 'The stem of the front tree on the right is labelled ground. Press **X**, lasso the stem, and press **3** for tree. Then commit the edit with **Ctrl+Enter**.',
+    check: 'stem',
+  },
+  {
+    id: 'history', title: 'Undo and redo',
+    text: 'Press **Ctrl+Z** to undo your last commit and **Ctrl+Y** to redo it. Then open the *History* with the clock button at the top: it lists every commit, and a click on one goes back to it.',
+    events: ['undo', 'redo', 'history'],
+  },
+  {
+    id: 'noise', title: 'Label the noise',
+    text: 'Points float above the street. Press **B** and paint over them with the brush, then press **6** for noise and commit with **Ctrl+Enter**.',
+    check: 'noise',
+  },
+  {
+    id: 'select', title: 'Select a tree',
+    text: 'Now the instances, one per tree or object: switch to *Instances* at the top and click a tree. The panel shows its instance and its Neighbours: the instances within 1 m of it.',
+    events: ['instance-selected'],
+  },
+  {
+    id: 'merge', title: 'Merge the right car',
+    text: 'The right car on the street is split into two instances. Click one half, press **M**, then click the other half.',
+    check: 'merge',
+  },
+  {
+    id: 'crown-part', title: 'Give the branches back',
+    text: 'Some branches of the back tree on the right carry the instance of the tree in front of it. Lasso them, then press the number of their own tree in the Neighbours list (**1**–**5**).',
+    check: 'crown-part',
+  },
+  {
+    id: 'split-trees', title: 'Split the touching trees',
+    text: 'The hardest one: the two trees on the left share one instance. Click them and press **Shift+H** to isolate them. Lasso one tree from the side (hold **G** to see the rest of the plot), then press **N** to give it a new instance.',
+    check: 'split-trees',
+  },
+  {
+    id: 'review', title: 'Review every instance',
+    text: 'Press **Space** to go through all instances one by one. One of them has a mistake no step mentions: find it and fix it.',
+    check: 'review',
+  },
+  {
+    id: 'finish', title: 'Export and give feedback',
+    text: '*⋯* → *Export LAZ* saves your work as a file. Then please send your answers to whoever gave you this tool: What confused you? What would you use instead today? What is missing? Would you trust labels made with this tool?',
+    events: ['exported'],
+  },
+]
+
+/** The tutorial data, or undefined when it isn't usable for a plot of `pointCount` points. */
+export function parseTutorial(value: unknown, pointCount: number): TutorialData | undefined {
+  if (!isObject(value) || !isObject(value.parts) || !isObject(value.checks)) return
+  const parts: TutorialData['parts'] = {}
+  for (const [name, range] of Object.entries(value.parts)) {
+    if (!Array.isArray(range) || range.length !== 2) return
+    const [start, end] = range
+    if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > pointCount) return
+    parts[name] = [start, end]
+  }
+  const known = (name: unknown) => typeof name === 'string' && name in parts
+  const share = (value: unknown) => typeof value === 'number' && value >= 0 && value <= 1
+  const checks: TutorialData['checks'] = {}
+  for (const [name, list] of Object.entries(value.checks)) {
+    if (!Array.isArray(list)) return
+    for (const check of list) {
+      if (!isObject(check)) return
+      const valid = 'class' in check ? known(check.part) && Number.isInteger(check.class) && share(check.atLeast)
+        : 'oneInstance' in check ? known(check.part) && share(check.oneInstance)
+          : 'sameInstance' in check ? isPair(check.sameInstance, known) && share(check.atLeast)
+            : 'differentInstances' in check && isPair(check.differentInstances, known)
+      if (!valid) return
+    }
+    checks[name] = list as TutorialCheck[]
+  }
+  const fields = isObject(value.fields) ? value.fields : {}
+  return {
+    parts,
+    checks,
+    fields: {
+      class: typeof fields.class === 'string' ? fields.class : 'classification',
+      instance: typeof fields.instance === 'string' ? fields.instance : 'instance_id',
+    },
+  }
+}
+
+function isObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value)
+}
+
+function isPair(value: unknown, known: (name: unknown) => boolean) {
+  return Array.isArray(value) && value.length === 2 && value.every(known)
+}
+
+/** The instance most of a range's points belong to (0 if most are unassigned), and its share. */
+function mainInstance([start, end]: [number, number], labels: TutorialLabels) {
+  const counts = new Map<number, number>()
+  for (let point = start; point < end; point++) {
+    const group = labels.instanceOf(point)
+    counts.set(group, (counts.get(group) ?? 0) + 1)
+  }
+  let main = 0
+  let most = 0
+  for (const [group, count] of counts) {
+    if (count > most) {
+      main = group
+      most = count
+    }
+  }
+  return { group: main, share: most / (end - start) }
+}
+
+export function checkPasses(check: TutorialCheck, data: TutorialData, labels: TutorialLabels) {
+  if ('class' in check) {
+    const [start, end] = data.parts[check.part]
+    const label = String(check.class)
+    let matching = 0
+    for (let point = start; point < end; point++) if (labels.classOf(point) === label) matching++
+    return matching / (end - start) >= check.atLeast
+  }
+  if ('oneInstance' in check) {
+    const main = mainInstance(data.parts[check.part], labels)
+    return main.group !== 0 && main.share >= check.oneInstance
+  }
+  if ('sameInstance' in check) {
+    const [part, of] = check.sameInstance
+    const target = mainInstance(data.parts[of], labels).group
+    if (!target) return false
+    const [start, end] = data.parts[part]
+    let matching = 0
+    for (let point = start; point < end; point++) if (labels.instanceOf(point) === target) matching++
+    return matching / (end - start) >= check.atLeast
+  }
+  const [a, b] = check.differentInstances.map(part => mainInstance(data.parts[part], labels).group)
+  return a !== 0 && b !== 0 && a !== b
+}
+
+/** True when the step's checks exist and all pass. */
+export function stepChecksPass(step: TutorialStep, data: TutorialData, labels: TutorialLabels) {
+  const checks = step.check ? data.checks[step.check] : undefined
+  return !!checks?.length && checks.every(check => checkPasses(check, data, labels))
+}
+
+/** Progress through the steps, kept in the browser per plot. Done steps stay done. */
+export type TutorialProgress = { done: Set<string>; skipped: Set<string>; events: Set<TutorialEvent>; hidden: boolean }
+
+const STORAGE = 'point-cloud-tutorial:v1:'
+
+export function loadProgress(fingerprint: string): TutorialProgress {
+  const progress: TutorialProgress = { done: new Set(), skipped: new Set(), events: new Set(), hidden: false }
+  try {
+    const saved = JSON.parse(localStorage.getItem(STORAGE + fingerprint) ?? 'null')
+    if (!isObject(saved)) return progress
+    const strings = (value: unknown) => Array.isArray(value) ? value.filter(item => typeof item === 'string') : []
+    progress.done = new Set(strings(saved.done))
+    progress.skipped = new Set(strings(saved.skipped))
+    progress.events = new Set(strings(saved.events) as TutorialEvent[])
+    progress.hidden = saved.hidden === true
+  } catch {
+    // Storage can be blocked or hold something else; the tutorial starts from the top.
+  }
+  return progress
+}
+
+function saveProgress(fingerprint: string, progress: TutorialProgress) {
+  try {
+    localStorage.setItem(STORAGE + fingerprint, JSON.stringify({
+      done: [...progress.done], skipped: [...progress.skipped], events: [...progress.events], hidden: progress.hidden,
+    }))
+  } catch {
+    // Storage can be blocked; progress then lasts until the page reloads.
+  }
+}
+
+/** The first step neither done nor skipped. */
+export function currentStep(progress: TutorialProgress) {
+  return STEPS.find(step => !progress.done.has(step.id) && !progress.skipped.has(step.id))
+}
+
+/** Appends `text` with `**key**` shown as keys and `*name*` of buttons and tabs in bold. */
+export function appendText(parent: HTMLElement, text: string) {
+  for (const piece of text.split(/(\*\*[^*]+\*\*|\*[^*]+\*)/)) {
+    if (!piece) continue
+    const key = piece.startsWith('**')
+    if (key || piece.startsWith('*')) {
+      const element = document.createElement(key ? 'kbd' : 'strong')
+      element.textContent = piece.replace(/^\*+|\*+$/g, '')
+      parent.append(element)
+    } else {
+      parent.append(piece)
+    }
+  }
+}
+
+export type TutorialPanelOptions = {
+  section: HTMLElement
+  /** Whether the Segment tool works on this computer. */
+  segmentWorks: () => boolean
+  /** Discards all edits of the plot, after asking; true if it did. */
+  restart: () => Promise<boolean>
+  /** Shown when a step ticks off. */
+  notify: (message: string) => void
+}
+
+/** The checklist at the top of the left panel, for the open tutorial plot. */
+export class TutorialPanel {
+  private data: TutorialData | undefined
+  private fingerprint = ''
+  private progress: TutorialProgress = loadProgress('')
+  private labels: TutorialLabels | undefined
+  private segmentWorked: boolean | undefined
+  private readonly list: HTMLOListElement
+  private readonly count: HTMLElement
+  private readonly hideButton: HTMLButtonElement
+
+  constructor(private readonly options: TutorialPanelOptions) {
+    const { section } = options
+    this.list = section.querySelector('ol')!
+    this.count = section.querySelector('.tutorial-count')!
+    this.hideButton = section.querySelector<HTMLButtonElement>('[data-tutorial="hide"]')!
+    this.hideButton.addEventListener('click', () => this.setHidden(!this.progress.hidden))
+    section.querySelector('[data-tutorial="restart"]')!.addEventListener('click', () => { void this.restart() })
+    this.list.addEventListener('click', event => {
+      const skip = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-skip]')
+      if (skip) this.skip(skip.dataset.skip!)
+    })
+  }
+
+  /** The open plot's tutorial, or undefined for a plot without one. */
+  open(data: TutorialData | undefined, fingerprint: string) {
+    this.data = data
+    this.fingerprint = fingerprint
+    this.labels = undefined
+    this.progress = loadProgress(fingerprint)
+    this.render()
+  }
+
+  get active() {
+    return !!this.data
+  }
+
+  /** Gives the checks the labels to read, and checks the steps again. */
+  setLabels(labels: TutorialLabels) {
+    this.labels = labels
+    this.update()
+  }
+
+  /** Checks the steps again after labels changed. */
+  update() {
+    const data = this.data
+    const labels = this.labels
+    if (!data || !labels) return
+    const passed = STEPS.filter(step => !this.progress.done.has(step.id) && stepChecksPass(step, data, labels))
+    this.finish(passed)
+  }
+
+  event(event: TutorialEvent) {
+    if (!this.data || this.progress.events.has(event)) return
+    this.progress.events.add(event)
+    const passed = STEPS.filter(step => step.events && !this.progress.done.has(step.id)
+      && step.events.every(needed => this.progress.events.has(needed)))
+    if (passed.length) {
+      this.finish(passed)
+    } else {
+      saveProgress(this.fingerprint, this.progress)
+      // The current step may now say what it still waits for.
+      this.render()
+    }
+  }
+
+  /** Re-renders when Segment starts or stops working, so the step says what to use. */
+  setSegmentWorks(works: boolean) {
+    if (works === this.segmentWorked) return
+    this.segmentWorked = works
+    if (this.data) this.render()
+  }
+
+  show() {
+    this.setHidden(false)
+  }
+
+  private finish(steps: TutorialStep[]) {
+    if (!steps.length) return
+    const wasCurrent = currentStep(this.progress)
+    for (const step of steps) this.progress.done.add(step.id)
+    saveProgress(this.fingerprint, this.progress)
+    this.render()
+    if (wasCurrent && steps.includes(wasCurrent)) {
+      const next = currentStep(this.progress)
+      this.options.notify('✓ ' + wasCurrent.title + (next ? '. Next: ' + next.title + '.' : '. That was the last step, thank you!'))
+    }
+  }
+
+  private skip(id: string) {
+    this.progress.skipped.add(id)
+    saveProgress(this.fingerprint, this.progress)
+    this.render()
+  }
+
+  private setHidden(hidden: boolean) {
+    this.progress.hidden = hidden
+    saveProgress(this.fingerprint, this.progress)
+    this.render()
+  }
+
+  private async restart() {
+    if (!await this.options.restart()) return
+    this.progress = { done: new Set(), skipped: new Set(), events: new Set(), hidden: false }
+    saveProgress(this.fingerprint, this.progress)
+    this.render()
+  }
+
+  private render() {
+    const { section } = this.options
+    section.hidden = !this.data
+    if (!this.data) return
+    const progress = this.progress
+    const done = STEPS.filter(step => progress.done.has(step.id)).length
+    this.count.textContent = done + ' / ' + STEPS.length
+    section.classList.toggle('collapsed', progress.hidden)
+    this.hideButton.textContent = progress.hidden ? 'Show' : 'Hide'
+    this.hideButton.setAttribute('aria-expanded', String(!progress.hidden))
+    const current = currentStep(progress)
+    const items = document.createDocumentFragment()
+    for (const [index, step] of STEPS.entries()) {
+      const item = document.createElement('li')
+      const state = progress.done.has(step.id) ? 'done' : progress.skipped.has(step.id) ? 'skipped' : step === current ? 'current' : 'todo'
+      item.className = 'tutorial-step ' + state
+      if (state === 'current') item.setAttribute('aria-current', 'step')
+      const title = document.createElement('span')
+      title.className = 'tutorial-title'
+      title.textContent = (state === 'done' ? '✓ ' : (index + 1) + '. ') + step.title + (state === 'skipped' ? ' (skipped)' : '')
+      item.append(title)
+      if (state === 'current') {
+        const text = document.createElement('p')
+        appendText(text, step.withoutSegment && this.segmentWorked === false ? step.withoutSegment : step.text)
+        const skip = document.createElement('button')
+        skip.type = 'button'
+        skip.dataset.skip = step.id
+        skip.textContent = 'Skip this step'
+        item.append(text)
+        const missing = missingEvents(step, progress.events)
+        if (missing) {
+          const still = document.createElement('p')
+          still.className = 'tutorial-missing'
+          appendText(still, 'Still to do: ' + missing + '.')
+          item.append(still)
+        }
+        item.append(skip)
+      }
+      items.append(item)
+    }
+    if (!current) {
+      const item = document.createElement('li')
+      item.className = 'tutorial-step current'
+      item.textContent = 'All done. Thank you for trying the tool!'
+      items.append(item)
+    }
+    this.list.replaceChildren(items)
+  }
+}

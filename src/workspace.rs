@@ -111,6 +111,9 @@ pub struct PlotDetails {
     pub areas: Vec<SavedArea>,
     /// Class names from the library's manifest, by field name and label.
     pub class_names: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// The tutorial of a library file (`<name>.tutorial.json` next to it), or null.
+    #[ts(type = "unknown")]
+    pub tutorial: Option<serde_json::Value>,
 }
 
 #[derive(Debug, Clone, Serialize, TS)]
@@ -590,6 +593,7 @@ impl Plot {
             camera: state.camera,
             areas: state.saved.clone(),
             class_names: Default::default(),
+            tutorial: None,
         }
     }
 

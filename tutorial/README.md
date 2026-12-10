@@ -24,7 +24,7 @@ It takes about 20 s once the Bildstein scan is unpacked; `--cache` keeps the unp
 
 - `samples/manifest.json`: the class names, the unassigned instance value, the licence and the credits.
 - `samples/tutorial/tutorial.laz`: about 425k points with `classification` and an `instance_id` Extra Bytes field that declares 0 as no data.
-- `samples/tutorial/tutorial.json`: each part of the scene as a range of point indices, and the checks for each planted mistake.
+- `samples/tutorial/tutorial.tutorial.json`: each part of the scene as a range of point indices, and the checks for each planted mistake. The server sends a `<name>.tutorial.json` next to a library file with the plot, and the viewer shows the tutorial's checklist for it (`web/src/tutorial.ts`).
 
 The `samples` folder goes into `samples.zip` on the `sample-data` release, which the release workflow puts next to the exe.
 

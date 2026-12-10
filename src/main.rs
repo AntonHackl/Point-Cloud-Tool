@@ -116,6 +116,8 @@ struct PlotEntry {
     workspace: Option<WorkspaceStatus>,
     /// Another library file with the same content. Both share one workspace.
     same_as: Option<String>,
+    /// A library file with a `<name>.tutorial.json` next to it: the start screen offers it.
+    tutorial: bool,
 }
 
 #[derive(Serialize, TS)]
@@ -506,6 +508,7 @@ fn index_in_background(library: &Arc<Library>) {
 fn details(app: &App, plot: &Plot, resumed: bool) -> PlotDetails {
     let mut details = plot.details(resumed);
     details.class_names = app.library.class_names(&details.fingerprint);
+    details.tutorial = app.library.tutorial(&details.fingerprint);
     details
 }
 
@@ -570,6 +573,7 @@ async fn list_plots(
                 instances: Some(file.instances),
                 workspace,
                 same_as,
+                tutorial: file.has_tutorial(),
             }
         })
         .collect();
@@ -589,6 +593,7 @@ async fn list_plots(
                 instances: None,
                 workspace: Some(status(plot)),
                 same_as: None,
+                tutorial: false,
             }),
     );
     Ok(no_store(Json(PlotList {

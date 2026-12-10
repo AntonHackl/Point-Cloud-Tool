@@ -37,4 +37,8 @@ areas: Array<SavedArea>,
 /**
  * Class names from the library's manifest, by field name and label.
  */
-classNames: { [key in string]?: { [key in string]?: string } }, };
+classNames: { [key in string]?: { [key in string]?: string } }, 
+/**
+ * The tutorial of a library file (`<name>.tutorial.json` next to it), or null.
+ */
+tutorial: unknown, };

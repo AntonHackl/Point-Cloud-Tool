@@ -59,15 +59,17 @@ Each mistake teaches one tool:
 
 ## Checklist steps
 
+Semantic mode first, then Instances mode, each from easy to hard, so the hardest step (splitting) comes near the end.
+
 1. Look around: rotate, pan, zoom, **F** to frame.
-2. Click a tree and see its instance and neighbours.
-3. Fix the car with Segment.
-4. Fix the stem: lasso, class key, commit.
-5. Undo the commit, redo it, open History.
-6. Split the touching trees: isolate, hold **G** for context, lasso, **N**.
-7. Give the crown part back to its tree with a neighbour key.
-8. Merge the two halves of the second car.
-9. Label the noise cluster with the brush.
+2. Fix the car with Segment.
+3. Fix the stem: lasso, class key, commit.
+4. Undo the commit, redo it, open History.
+5. Label the noise cluster with the brush, and commit.
+6. Switch to Instances, click a tree and see its instance and neighbours.
+7. Merge the two halves of the second car.
+8. Give the crown part back to its tree with a neighbour key.
+9. Split the touching trees: isolate, hold **G** for context, lasso, **N**.
 10. Review every instance with **Space**, and find the last mistake.
 11. Export LAZ, then send the answers to the feedback questions.
 
@@ -78,7 +80,7 @@ SNAP needs an NVIDIA GPU, and the supervisor may or may not have one.
 - The viewer asks the server once whether SNAP is there. The server knows whether it started the service, so it can say "off", "starting" (about 10 s after the server starts) or "ready".
 - **Off:** the Segment button looks disabled but still reacts. A click or **S** says "Segment doesn't work on this computer: it needs the SNAP service, which needs an NVIDIA GPU. README.txt says how to add it." The tool stays off, and the viewer stops asking SNAP to prepare the plot, which today fills the console with failed requests for 30 seconds.
 - **Starting:** the button says so and turns on when SNAP is ready.
-- The checks compare labels, not tools. Without SNAP, step 3 says "Segment isn't available on this computer: use Lasso" and ticks off all the same.
+- The checks compare labels, not tools. Without SNAP, step 2 says "Segment isn't available on this computer: use Lasso" and ticks off all the same.
 
 ### Adding SNAP to the release
 
@@ -91,7 +93,7 @@ After that, the next start runs Segment. SNAP has only been tested on an RTX 507
 
 ## Checking a fix
 
-The build script orders the points so that each planted mistake's points form one continuous range of point indices; the viewer keeps the original point order. A small `tutorial.json` next to the LAZ then needs only the ranges and a rule per mistake, for example:
+The build script orders the points so that each planted mistake's points form one continuous range of point indices; the viewer keeps the original point order. A small `tutorial.tutorial.json` next to the LAZ, which the server sends with the plot, then needs only the ranges and a rule per mistake, for example:
 
 - The stem: at least 90 % of its range is labelled tree, and less than 3 % of the forest floor's ground changed.
 - The touching trees: each tree's range is at least 90 % one instance, and the two instances differ.
@@ -102,13 +104,13 @@ When a fix falls short, the checklist can point at what's missed, for example wi
 
 ## Build script
 
-`tutorial/build_scene.py` (its README lists the sources and the planted mistakes) cuts the objects out of the source scans, moves them into place, sets the right labels, plants the mistakes with each part in its own range of point indices, and writes `tutorial.laz`, `tutorial.json` and `manifest.json`. Checked by hand: one Segment click selects each car whole, and the touching crowns come within 5 cm of each other, so they are neighbours. The scene goes into `samples.zip` on the `sample-data` release, which the release workflow puts into the zip.
+`tutorial/build_scene.py` (its README lists the sources and the planted mistakes) cuts the objects out of the source scans, moves them into place, sets the right labels, plants the mistakes with each part in its own range of point indices, and writes `tutorial.laz`, `tutorial.tutorial.json` and `manifest.json`. Checked by hand: one Segment click selects each car whole, and the touching crowns come within 5 cm of each other, so they are neighbours. The scene goes into `samples.zip` on the `sample-data` release, which the release workflow puts into the zip.
 
 ## Order of work
 
 1. *Done:* Segment's off and starting states.
 2. *Done:* the scene build script and the check by hand.
-3. The checklist, its checks, the start-screen button and the **?** overlay.
+3. *Done:* the checklist, its checks, the start-screen button and the **?** overlay.
 4. "Set up Segment.bat" and `sam/` in the zip, tried on a second NVIDIA machine.
 5. Field menus and the version (items 5 and 9 below).
 6. A timed dry run with someone who has never seen the tool; fix what confuses them, then tag v0.1.0.

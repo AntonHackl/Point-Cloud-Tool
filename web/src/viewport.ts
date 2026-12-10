@@ -77,6 +77,8 @@ const vertex = /* glsl */ `
     uniform bool useLabels;
     uniform sampler2D labelColors;
     uniform uint selectedGroup;
+    // A lasso, brush or Segment selection exists and is shown: it is tinted, the rest dimmed.
+    uniform bool selectionShown;
     uniform float flash;
     uniform float contextStrength;
     out vec3 pointColor;
@@ -111,11 +113,17 @@ const vertex = /* glsl */ `
       } else {
         pointColor = useColors ? color : vec3(0.55, 0.59, 0.62);
       }
+      bool inSelection = selectionShown && lassoSelected > 0.5 && lassoSelected < 1.5;
       // Context is faded on its own; dimming it for the selected instance too would make it black.
-      if (selectedGroup != 0u && visibility > 200.0 && !showMarked) {
-        // Label colors already tell instances apart, so the selected one keeps its color.
-        vec3 selected = useLabels ? pointColor : vec3(1.0, 0.83, 0.37);
-        pointColor = group == selectedGroup ? selected : pointColor * 0.40;
+      if (visibility > 200.0 && !showMarked) {
+        if (selectionShown) {
+          // The selection stands out by brightness, so its points can keep their colors.
+          if (!inSelection) pointColor *= 0.45;
+        } else if (selectedGroup != 0u) {
+          // Label colors already tell instances apart, so the selected one keeps its color.
+          vec3 selected = useLabels ? pointColor : vec3(1.0, 0.83, 0.37);
+          pointColor = group == selectedGroup ? selected : pointColor * 0.40;
+        }
       }
       if (marking) {
         // Highlighted points: their color, lifted toward a warm white, even in context.
@@ -130,7 +138,8 @@ const vertex = /* glsl */ `
         pointColor = vec3(dot(pointColor, vec3(0.299, 0.587, 0.114)) * 0.3 + 0.03);
       }
       if (lassoSelected > 1.5) pointColor = mix(pointColor, vec3(1.0), flash);
-      else if (lassoSelected > 0.5) pointColor = vec3(1.0, 0.42, 0.72);
+      // Tinted, not replaced: the labels and the shape inside the selection stay readable.
+      else if (inSelection) pointColor = mix(mix(pointColor, vec3(1.0, 0.42, 0.72), 0.22), vec3(1.0), 0.12);
     #endif
   }
 `
@@ -252,6 +261,10 @@ export class Viewport {
   /** Counts visibility changes, for the stroke cache. */
   private visibilityRevision = 0
   private lassoCount = 0
+  /** A brush stroke in progress painted points, which count only once the stroke ends. */
+  private strokePainted = false
+  /** While true, the selection is drawn like the other points, to see the colors under it. */
+  private peeking = false
   private flashRevision = 0
   private motionTimer: number | undefined
   private orbitRevision = 0
@@ -435,6 +448,7 @@ export class Viewport {
         useLabels: { value: false },
         labelColors: { value: null as DataTexture | null },
         selectedGroup: { value: 0 },
+        selectionShown: { value: false },
         flash: { value: 0 },
         contextStrength: { value: 0.32 },
         showMarked: { value: false },
@@ -920,6 +934,7 @@ export class Viewport {
       selected[id] = value
       changed = true
     })
+    if (value === 1 && changed) this.strokePainted = true
     if (!changed) return
     attribute.needsUpdate = true
     this.draw()
@@ -929,11 +944,19 @@ export class Viewport {
   endStroke(mask: ScreenMask, op: BrushOp) {
     const stroke = this.stroke
     this.stroke = undefined
+    this.strokePainted = false
     if (!stroke) return this.lassoCount
     // Erasing from nothing leaves nothing; a first polygon would start the selection over instead.
     if (op === 'subtract' && !this.lassoPolygons.length && !this.selectionBase) return this.filterLasso()
     this.lassoPolygons.push({ raster: mask, matrix: stroke.matrix, width: stroke.width, height: stroke.height, op })
     return this.filterLasso()
+  }
+
+  /** Draws the selection like the other points while `peek` is true, to see the colors under it. */
+  setPeek(peek: boolean) {
+    if (this.peeking === peek) return
+    this.peeking = peek
+    this.draw()
   }
 
   clearLasso() {
@@ -1107,6 +1130,7 @@ export class Viewport {
         const screenHeight = this.drawingSize.y / this.renderer.getPixelRatio()
         this.pivotMarker.scale.setScalar(52 * viewHeight / screenHeight)
       }
+      this.display.uniforms.selectionShown.value = (this.lassoCount > 0 || this.strokePainted) && !this.peeking
       const camera = this.syncViewCamera()
       if (this.effects) this.effects.render(this.renderer, this.scene, camera)
       else this.renderer.render(this.scene, camera)

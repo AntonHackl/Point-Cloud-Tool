@@ -21,6 +21,7 @@ import { Edit, revertPlan, type Commit, type FieldChange } from './history'
 import { Editing, OutOfSync, type EditTool, type Moved, type View } from './editing'
 import { boxOf, CONTEXT, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
 import { openPalette, type PaletteItem } from './palette'
+import { openShortcuts, shortcutRows } from './shortcuts'
 import { formatPoints, openFolderEditor, openPlotBrowser } from './plot-browser'
 import type { PlotEntry } from './api-types/PlotEntry'
 import { InstanceEdits } from './instance-edits'
@@ -31,6 +32,7 @@ import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, reque
 import { createStore } from './store'
 import { Toasts } from './toasts'
 import { compareTreeIds, loadReview, type ReviewProgress, type ReviewTree } from './tree-review'
+import { parseTutorial, TutorialPanel } from './tutorial'
 import type {
   Cloud, EditMode, Field, FreeLabels, LabelEntry, LabelTable, PlotList, ProjectManifest,
 } from './types'
@@ -104,6 +106,12 @@ const actionBar = element('action-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
+const tutorial = new TutorialPanel({
+  section: element('tutorial'),
+  segmentWorks: () => segmenter?.state.get().service !== 'off',
+  restart: discardEdits,
+  notify,
+})
 const transactionBar = element<HTMLFormElement>('transaction-bar')
 const commitMessage = element<HTMLInputElement>('commit-message')
 const historyButton = element<HTMLButtonElement>('history-button')
@@ -231,6 +239,8 @@ const areaHistory = new AreaHistory()
  */
 let contextShown = false
 let contextHeld = false
+/** V is held: the selection is drawn like the other points, to see the colors under it. */
+let peeking = false
 /** When G went down, to tell a tap from a hold. */
 let contextPressed = 0
 /** Highlight the points the open edit changes. */
@@ -425,7 +435,13 @@ try {
   window.addEventListener('keyup', event => {
     if (event.key.toLowerCase() === 'g' && contextHeld) releaseContext(performance.now() - contextPressed < TAP_MS)
   })
-  window.addEventListener('blur', () => { if (contextHeld) releaseContext(false) })
+  window.addEventListener('keyup', event => {
+    if (event.key.toLowerCase() === 'v' && peeking) setPeek(false)
+  })
+  window.addEventListener('blur', () => {
+    if (contextHeld) releaseContext(false)
+    if (peeking) setPeek(false)
+  })
   element('show-changes').addEventListener('click', toggleShowChanges)
   historyList.addEventListener('pointerover', event => {
     const item = historyItemAt(event.target as HTMLElement)
@@ -455,6 +471,9 @@ try {
   exportButton.addEventListener('click', () => { void downloadCloud('laz') })
   saveProjectButton.addEventListener('click', () => { void downloadCloud('project') })
   discardButton.addEventListener('click', () => { void discardEdits() })
+  // The tutorial's first step: moving the view by hand.
+  viewportContainer.addEventListener('wheel', () => tutorial.event('view-moved'), { passive: true })
+  viewportContainer.addEventListener('pointermove', event => { if (event.buttons) tutorial.event('view-moved') })
   compactButton.addEventListener('click', () => { void compactLog() })
   open.addEventListener('click', () => input.click())
   for (const next of ['semantic', 'instances'] as const) {
@@ -535,6 +554,7 @@ try {
   })
   plotButton.addEventListener('click', showPlotBrowser)
   element('open-plot').addEventListener('click', showPlotBrowser)
+  element('start-tutorial-button').addEventListener('click', () => { void startTutorial() })
   element('library-folders').addEventListener('click', () => void editLibraryFolders())
   // Dropping LAS/LAZ or project files on the window uploads the first one, like Open file….
   window.addEventListener('dragover', event => {
@@ -666,6 +686,12 @@ function pressContext() {
   contextHeld = true
   contextPressed = performance.now()
   applyContext()
+}
+
+/** V: while held, the selection shows the plain colors under it. */
+function setPeek(peek: boolean) {
+  peeking = peek
+  viewport.setPeek(peek)
 }
 
 /** G came up: a tap keeps the flip, a hold undoes it. */
@@ -1062,6 +1088,7 @@ function renderUi() {
   const segmentState = segmenter?.state.get()
   // Without SNAP the button looks disabled, but a click still says why.
   const service = segmentState?.service
+  tutorial.setSegmentWorks(service !== 'off')
   segmentButton.setAttribute('aria-disabled', String(service !== 'ready'))
   segmentButton.title = service === 'ready' || service === undefined
     ? 'Click an object to select it, computed by SNAP; more clicks add missed parts (S)'
@@ -1198,9 +1225,10 @@ function renderHint() {
   } else {
     title = 'View'
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'], ['S', 'segment'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot'], ...(currentOrigin() && !currentOrigin()!.changed ? [['Shift+A', 'done, next area']] : [])] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot'], ...(currentOrigin() && !currentOrigin()!.changed ? [['Shift+A', 'done, next area']] : [])] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'], ['?', 'keys'])
     if (!markReviewedButton.disabled) parts.push(['Space', reviewRows.some(row => row.group === activeGroup) ? 'done, next' : 'start review'])
   }
+  if (selectedCount() > 0 && !moveSelection && !drafting()) parts.push(['Hold V', 'colors under the selection'])
   if (extending && !moveSelection) {
     title = 'Extend · ' + title
     parts.unshift(['Lasso / brush faded points', 'add them to the area'], ['E / Esc', 'stop extending'])
@@ -1524,6 +1552,7 @@ function cycleFocus() {
 
 /** F: frames the selection, else the instance in focus or the selected class or instance. */
 function frameView() {
+  tutorial.event('framed')
   const box = viewport.selectionBox() ?? scopeBox()
   if (box) return viewport.frameBox(box.min, box.max)
   const focused = focusTarget && instanceBoxes ? boxOf(instanceBoxes, focusTarget) : undefined
@@ -2170,6 +2199,8 @@ async function commitTransaction() {
     commitMessage.value = ''
     pickRequest++
     clearLasso()
+    // The edit is done, so the tool goes too: the next click looks at the result.
+    setTool('view')
     toasts.clear('edit')
     if (result.commit) confirmEdit('Committed: ' + result.commit.message)
     renderUi()
@@ -2475,6 +2506,7 @@ async function downloadCloud(kind: 'project' | 'laz') {
     download.click()
     setTimeout(() => URL.revokeObjectURL(download.href), 30_000)
     if (cloud === dataset) notify('Downloaded ' + download.download + '.')
+    if (!project) tutorial.event('exported')
   } catch (error) {
     if (cloud === dataset) warn(error instanceof Error ? error.message : 'Could not download the file.')
   } finally {
@@ -2485,16 +2517,18 @@ async function downloadCloud(kind: 'project' | 'laz') {
 
 async function discardEdits() {
   const dataset = cloud
-  if (!dataset || opening) return
+  if (!dataset || opening) return false
   const sure = await askConfirm('Discard all edits to ' + dataset.name
     + '? The points go back to their labels in the original file. Review progress and class lists stay.', 'Discard all edits', true)
-  if (!sure || cloud !== dataset) return
+  if (!sure || cloud !== dataset) return false
   try {
     await editQueue.flush()
     await request(cloudUrl(dataset) + '/edits', { method: 'DELETE' })
     await openPlot(dataset.id, 'All edits were discarded.', false)
+    return true
   } catch (error) {
     report(error)
+    return false
   }
 }
 
@@ -2562,6 +2596,7 @@ function afterChanges(changes: readonly FieldChange[]) {
     if (mode === 'instances' && instanceBoxes) computeInstanceBoxes()
   }
   editRevision++
+  tutorial.update()
   if (focusMode !== 'normal' || hiddenSet()?.size) updateVisibility()
   if (edits && activeGroup) showInstance(edits, activeGroup)
   else renderReview()
@@ -2591,6 +2626,7 @@ async function changeHistory(direction: 'undo' | 'redo', quiet = false, editsOnl
     toasts.clear('edit')
     showMove(moved)
     if (!inside && !quiet) notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + moved.message)
+    if (!inside) tutorial.event(direction)
   } catch (error) {
     editingFailed(dataset, error, direction + ' the edit')
   }
@@ -2655,7 +2691,10 @@ function showInstance(edits: InstanceEdits, group: number) {
     }
   }
   if (mode === 'instances' && instanceFocus() && group !== focusTarget) setFocus(focusMode, group)
-  if (mode === 'instances') updateNeighbours()
+  if (mode === 'instances') {
+    updateNeighbours()
+    tutorial.event('instance-selected')
+  }
   if (reviewProgress) {
     if (reviewProgress.current !== instance.label) sessionChanged()
     reviewProgress.current = instance.label
@@ -2804,7 +2843,8 @@ async function openStartPlot() {
     const ids = new Set(list.entries.flatMap(entry => entry.workspace ? [entry.workspace.id] : []))
     const id = remembered && ids.has(remembered) ? remembered : list.defaultPlot
     if (id) await openPlot(id)
-    else showPlotBrowser()
+    // On a first start the start screen offers the tutorial, so leave it in view.
+    else if (!tutorialEntry()) showPlotBrowser()
   } catch (error) {
     report(error)
   }
@@ -2814,7 +2854,21 @@ async function refreshPlots(rescan = false): Promise<PlotList> {
   const list: PlotList = await (await request('/api/plots' + (rescan ? '?rescan=true' : ''))).json()
   plotList = list
   showPlotName()
+  element('start-tutorial').hidden = !tutorialEntry()
   return list
+}
+
+/** The library file with a tutorial next to it, which the start screen and Ctrl+K offer. */
+function tutorialEntry() {
+  return plotList?.entries.find(entry => entry.tutorial)
+}
+
+/** Opens the tutorial plot, where it left off, and shows its checklist. */
+async function startTutorial() {
+  const entry = tutorialEntry()
+  if (!entry) return
+  await openEntry(entry)
+  if (tutorial.active) tutorial.show()
 }
 
 /** The plot entry of the plot in the view. */
@@ -3000,7 +3054,30 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     renderUi()
   }
   if (loaded) void refreshPlots().catch(report)
+  if (loaded && cloud) void loadTutorial(cloud)
   if (loaded && instanceField.value) await updateInstanceField(true)
+}
+
+/** Opens the checklist for a tutorial plot and loads the labels its checks read. */
+async function loadTutorial(dataset: Cloud) {
+  const data = parseTutorial(dataset.tutorial, dataset.pointCount)
+  tutorial.open(data, dataset.fingerprint)
+  if (!data) return
+  // The drawer stays open across sessions; one already open counts as opened.
+  if (!historyDrawer.hidden) tutorial.event('history')
+  const classField = dataset.fields.find(field => field.name === data.fields.class)
+  const instanceFieldInfo = dataset.fields.find(field => field.name === data.fields.instance)
+  if (!classField || !instanceFieldInfo) return
+  try {
+    const [classes, instances] = await Promise.all([loadField(dataset, classField.id), loadField(dataset, instanceFieldInfo.id)])
+    if (cloud !== dataset) return
+    tutorial.setLabels({
+      classOf: point => classes.edits.instances.get(classes.edits.groups[point])?.label,
+      instanceOf: point => instances.edits.groups[point],
+    })
+  } catch (error) {
+    if (cloud === dataset) warn('Could not load the labels for the tutorial: ' + (error instanceof Error ? error.message : error))
+  }
 }
 
 /** Isolates the area the server kept for the plot being opened, if it fits. */
@@ -3302,6 +3379,7 @@ function toggleHistory(show = historyDrawer.hidden) {
   viewportContainer.classList.toggle('history-open', show)
   historyButton.setAttribute('aria-pressed', String(show))
   historyShown = ''
+  if (show) tutorial.event('history')
   try {
     localStorage.setItem(HISTORY_OPEN, String(show))
   } catch {
@@ -3392,6 +3470,15 @@ async function jumpHistory(list: 'step' | 'commit', position: number) {
 }
 
 /** Ctrl+K: every command that can run now, plus classes, instances, colorings, fields, and plots. */
+function showShortcuts() {
+  if (document.querySelector('dialog[open]')) return
+  closeMenu()
+  openShortcuts({
+    rows: shortcutRows(commands.all()),
+    startTutorial: tutorialEntry() ? () => { void startTutorial() } : undefined,
+  })
+}
+
 function showPalette() {
   if (!cloud || opening) return
   closeMenu()
@@ -3485,15 +3572,16 @@ function registerCommands() {
     {
       id: 'back',
       keys: ['Escape'],
+      help: { text: 'Step back: cancel the polygon, leave the tool, clear the selection, show hidden points, …' },
       enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || extending || cutting || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
-    { id: 'palette', keys: ['Mod+k'], whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
+    { id: 'palette', keys: ['Mod+k'], help: { text: 'Search all commands' }, whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
     { id: 'segment-next', keys: ['Enter'], label: 'Segment: next object', enabled: segmenting, run: () => segmenter!.finish() },
     { id: 'segment-undo', keys: ['Backspace'], label: 'Segment: undo the last click', enabled: segmenting, run: () => void segmenter!.undoClick() },
     { id: 'finish-polygon', keys: ['Enter'], label: 'Finish the polygon', enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
-    { id: 'remove-corner', keys: ['Backspace'], enabled: drafting, run: () => lasso.removeLastCorner() },
+    { id: 'remove-corner', keys: ['Backspace'], help: { text: 'Lasso: remove the last corner' }, enabled: drafting, run: () => lasso.removeLastCorner() },
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
@@ -3518,6 +3606,7 @@ function registerCommands() {
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || !!activeGroup) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
+    { id: 'peek', keys: ['v'], label: 'Peek: hold to see the colors under the selection', enabled: () => selectedCount() > 0 && !peeking, run: () => setPeek(true) },
     { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },
     { id: 'extend', keys: ['e'], label: 'Extend the isolated area on / off', enabled: () => (!!scope || extending) && !drafting(), run: toggleExtend },
     { id: 'toggle-area', keys: ['a'], label: 'Switch between the area and the whole plot', enabled: () => (!!scope || !!lastArea) && !drafting() && !pending(), run: toggleArea },
@@ -3571,6 +3660,10 @@ function registerCommands() {
     ...Array.from({ length: NEIGHBOUR_KEYS }, (_, index) => [false, true].map(quick => ({
       id: 'neighbour-' + (index + 1) + (quick ? '-commit' : ''),
       keys: [(quick ? 'Shift+' : '') + (index + 1)],
+      help: index ? false as const : {
+        keys: (quick ? 'Shift+' : '') + '1 – ' + NEIGHBOUR_KEYS,
+        text: 'Instances: move the selection to that neighbour' + (quick ? ', and commit' : ''),
+      },
       enabled: () => instances() && selectedCount() > 0 && !drafting() && !moveSelection && !!neighbours[index],
       run: () => moveSelectionTo(neighbours[index].group, quick),
     }))).flat(),
@@ -3592,11 +3685,17 @@ function registerCommands() {
     { id: 'library-folders', keys: [], label: 'Library folders…', enabled: () => !opening, run: () => void editLibraryFolders() },
     { id: 'save-project', keys: [], label: 'Save project', enabled: () => !saveProjectButton.disabled, run: () => void downloadCloud('project') },
     { id: 'export-laz', keys: [], label: 'Export LAZ', enabled: () => !exportButton.disabled, run: () => void downloadCloud('laz') },
+    { id: 'shortcuts', keys: ['?'], label: 'Help: keys and mouse', run: showShortcuts },
+    { id: 'start-tutorial', keys: [], label: 'Help: start the tutorial', enabled: () => !!tutorialEntry() && !opening, run: () => { void startTutorial() } },
     { id: 'discard-edits', keys: [], label: 'Discard all edits…', enabled: () => !discardButton.disabled, run: () => void discardEdits() },
     { id: 'compact-log', keys: [], label: 'Compact the edit log…', enabled: () => !compactButton.disabled, run: () => void compactLog() },
     ...['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].flatMap(key => [false, true].map(quick => ({
       id: 'class-' + key + (quick ? '-commit' : ''),
       keys: [(quick ? 'Shift+' : '') + key],
+      help: key !== '1' ? false as const : {
+        keys: (quick ? 'Shift+' : '') + '1 – 9, 0',
+        text: 'Semantic: give the selection the class with that key' + (quick ? ', and commit' : ''),
+      },
       enabled: () => canEdit() && classForKey(key) !== undefined && (!quick || selectedCount() > 0),
       run: () => chooseClass(classForKey(key)!, quick),
     }))),
