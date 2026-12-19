@@ -7,7 +7,7 @@ export type ActionNeighbour = { group: number; label: string; color: Rgb; key?: 
  * metres of a point of it; `about` when counted on a sample. `key` names the neighbour key
  * that moves there too.
  */
-export type ActionTouch = ActionNeighbour & { touching: number; of: number; reach: number; about?: boolean }
+export type ActionTouch = ActionNeighbour & { touching: number; of: number; reach: number; about?: boolean; suggested?: boolean }
 /** The selected points of one class or instance. */
 export type MakeupEntry = { group: number; name: string; color: Rgb; count: number; unassigned?: boolean }
 /**
@@ -234,6 +234,8 @@ function touchButton(entry: ActionTouch, focused: boolean) {
   detail.className = 'touch-count'
   detail.textContent = '· ' + amount + (entry.touching === 1 && !entry.about ? ' touches it' : ' touch it')
   element.replaceChildren(swatch(entry.color), entry.label, detail)
+  // T, the suggested fix, moves the selection here.
+  if (entry.suggested) element.append(key('T'))
   return element
 }
 
