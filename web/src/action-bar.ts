@@ -216,8 +216,8 @@ function touchButton(entry: ActionTouch, focused: boolean) {
   const amount = (entry.about ? 'about ' : '') + counts.format(entry.touching)
   const element = button('', 'neighbour', undefined, {
     title: 'Instance ' + entry.label + (focused ? ', the one in focus,' : '') + ' touches the selection: ' + amount + ' of the '
-      + counts.format(entry.of) + ' selected points lie within ' + entry.reach + ' m of its points. Click to move them there'
-      + (entry.key ? ' (or press ' + entry.key + ')' : '') + '; Shift+click also commits.',
+      + counts.format(entry.of) + ' selected points lie within ' + entry.reach + ' m of its points. Click to move all '
+      + counts.format(entry.of) + ' selected points to it' + (entry.key ? ' (or press ' + entry.key + ')' : '') + '; Shift+click also commits.',
   })
   element.dataset.group = String(entry.group)
   element.dataset.touch = 'true'
