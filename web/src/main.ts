@@ -3209,6 +3209,16 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
     if (gap !== undefined && viewport.positions) {
       taken = connectedPart(viewport.positions, edits.groups, point, gap, candidate => viewport.canSelect(candidate))
       if (!taken.length) return void notify('This point can’t be selected.')
+      // Say how much of the label the part is: in a dense class, "connected" can be nearly all of it.
+      let selectable = 0
+      for (let index = 0; index < edits.groups.length; index++) {
+        if (edits.groups[index] === group && viewport.canSelect(index)) selectable++
+      }
+      const share = selectable ? taken.length / selectable : 1
+      const whose = mode === 'semantic' ? className(label) : 'instance ' + label
+      toasts.show('Connected part: ' + counts.format(taken.length) + ' of ' + counts.format(selectable) + ' points of ' + whose
+        + (share >= 0.95 && taken.length < selectable ? ' (nearly all; a smaller gap takes less)' : share < 1 ? ' (' + Math.max(1, Math.round(share * 100)) + ' %)' : ' (all of it)'),
+        { kind: 'wand-part' })
     } else {
       const points = new Uint32Array(edits.count(group))
       let count = 0
