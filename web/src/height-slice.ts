@@ -1,15 +1,21 @@
 /**
- * The height slice: a band of heights, in metres above the plot's lowest point, outside
- * which points are neither drawn nor selected. Up is +z.
+ * The height slice: a band of heights, in metres above the ground under each point or
+ * above the plot's lowest point, outside which points are neither drawn nor selected. Up is +z.
  */
 
 /** What one slider step changes, in metres. */
 export const HEIGHT_STEP = 0.1
 
-/** From and to, in metres above the plot's lowest point; `from` < `to`. */
+/** From and to, in metres above the slice's base; `from` < `to`. */
 export type HeightSlice = { from: number; to: number }
 
-/** The z of the plot's lowest and highest point, in the coordinates of the positions. */
+/** What heights are measured from: the ground under each point, or the plot's lowest point. */
+export type HeightBase = 'ground' | 'lowest'
+
+/**
+ * The lowest and highest height: the z of the plot's lowest and highest point, in the
+ * coordinates of the positions, or from 0 to the highest point above the ground.
+ */
 export type HeightRange = { lowest: number; highest: number }
 
 /** The lowest and highest z among positions given as x, y, z triples. */
@@ -22,6 +28,20 @@ export function heightRangeOf(xyz: ArrayLike<number>): HeightRange {
     if (z > highest) highest = z
   }
   return lowest <= highest ? { lowest, highest } : { lowest: 0, highest: 0 }
+}
+
+/** The range of heights above the ground: from 0 to the highest point above it. */
+export function groundRangeOf(heights: ArrayLike<number>): HeightRange {
+  let highest = 0
+  for (let i = 0; i < heights.length; i++) if (heights[i] > highest) highest = heights[i]
+  return { lowest: 0, highest }
+}
+
+/** Heights above the ground in whole centimetres, as the viewport compares them: from 0 to 655 m. */
+export function centimetres(heights: ArrayLike<number>) {
+  const result = new Uint16Array(heights.length)
+  for (let i = 0; i < heights.length; i++) result[i] = Math.max(0, Math.min(65535, Math.round(heights[i] * 100)))
+  return result
 }
 
 /** How many steps the sliders have: enough for the top step to reach the highest point. */

@@ -246,6 +246,7 @@ kbd {
 .view-tools [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0d2a22; }
 .height-panel { min-width: 19rem; }
 .height-panel .shading-option { grid-template-columns: 3rem 1fr 3.6rem; }
+.height-panel .height-base { grid-template-columns: 3rem 1fr; }
 .height-note { margin: 0; max-width: 18rem; color: var(--muted); font-size: .8rem; }
 .height-foot { display: flex; align-items: center; gap: .6rem; font-size: .85rem; font-variant-numeric: tabular-nums; }
 .height-foot span { color: #e6eef2; }

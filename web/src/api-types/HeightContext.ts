@@ -2,6 +2,12 @@
 
 /**
  * The height slice, in metres above the plot's lowest point (the lowest z among its
- * points). Up is +z. An end at the bottom or top of the plot keeps everything beyond it.
+ * points), or with `ground`, above the ground under each point. Up is +z. An end at the
+ * bottom or top of the plot keeps everything beyond it.
  */
-export type HeightContext = { min: number, max: number, };
+export type HeightContext = { min: number, max: number, 
+/**
+ * Whether the heights were measured from the ground, as the viewer estimates it from
+ * the lowest points. Slices written before the choice existed have none.
+ */
+ground?: boolean, };

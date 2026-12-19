@@ -268,13 +268,19 @@ pub struct SelectionContext {
 }
 
 /// The height slice, in metres above the plot's lowest point (the lowest z among its
-/// points). Up is +z. An end at the bottom or top of the plot keeps everything beyond it.
+/// points), or with `ground`, above the ground under each point. Up is +z. An end at the
+/// bottom or top of the plot keeps everything beyond it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
 #[serde(rename_all = "camelCase")]
 #[ts(export)]
 pub struct HeightContext {
     pub min: f64,
     pub max: f64,
+    /// Whether the heights were measured from the ground, as the viewer estimates it from
+    /// the lowest points. Slices written before the choice existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ground: Option<bool>,
 }
 
 /// Points hidden with H or Shift+H.
@@ -517,8 +523,13 @@ mod tests {
 
         let sliced = serde_json::json!({ "selectable": 10, "height": { "min": 1.0, "max": 6.5 } });
         let context: SelectionContext = serde_json::from_value(sliced.clone()).unwrap();
-        assert_eq!(context.height, Some(HeightContext { min: 1.0, max: 6.5 }));
+        assert_eq!(context.height, Some(HeightContext { min: 1.0, max: 6.5, ground: None }));
         assert_eq!(serde_json::to_value(&context).unwrap(), sliced);
+
+        let above_ground = serde_json::json!({ "selectable": 10, "height": { "min": 0.5, "max": 3.0, "ground": true } });
+        let context: SelectionContext = serde_json::from_value(above_ground.clone()).unwrap();
+        assert_eq!(context.height.as_ref().and_then(|height| height.ground), Some(true));
+        assert_eq!(serde_json::to_value(&context).unwrap(), above_ground);
 
         // An edit whose steps were made with a slice keeps its source.
         let mut step = step(2, 0);

@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  formatSlice, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, inLimits, shownSlice, sliceLimits, topHeight,
+  centimetres, formatSlice, groundRangeOf, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, inLimits, shownSlice, sliceLimits, topHeight,
   withFrom, withTo,
 } from './height-slice'
 
@@ -15,6 +15,15 @@ describe('the plot heights', () => {
   it('has a range even without points', () => {
     expect(heightRangeOf(new Float32Array())).toEqual({ lowest: 0, highest: 0 })
     expect(heightSteps({ lowest: 0, highest: 0 })).toBe(1)
+  })
+
+  it('measures from the ground from 0 to the highest point above it', () => {
+    expect(groundRangeOf(Float32Array.of(0, 2.5, 31.27, 0.4))).toEqual({ lowest: 0, highest: Math.fround(31.27) })
+    expect(groundRangeOf(new Float32Array())).toEqual({ lowest: 0, highest: 0 })
+  })
+
+  it('keeps heights above the ground in whole centimetres, as the viewport compares them', () => {
+    expect([...centimetres(Float32Array.of(0, 1.234, 1.996, -0.2, 900))]).toEqual([0, 123, 200, 0, 65535])
   })
 })
 
