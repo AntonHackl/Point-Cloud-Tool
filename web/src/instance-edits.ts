@@ -5,8 +5,34 @@ type Instance = { label: string; color?: number[] }
 /** What one edit did to one field's groups, and which groups it touched. */
 export type LabelChange = PointChange & { affected: ReadonlySet<number> }
 
+/** Colors of the labels 0 to 19, as the server gives them (`LABEL_PALETTE` in `src/cloud.rs`). */
+const LABEL_PALETTE = [
+  [78, 121, 167],
+  [242, 142, 43],
+  [89, 161, 79],
+  [225, 87, 89],
+  [237, 201, 72],
+  [176, 122, 161],
+  [118, 183, 178],
+  [156, 117, 95],
+  [160, 203, 232],
+  [140, 209, 125],
+  [255, 190, 125],
+  [182, 153, 45],
+  [73, 152, 148],
+  [212, 166, 200],
+  [120, 110, 230],
+  [190, 80, 40],
+  [40, 190, 120],
+  [210, 180, 140],
+  [0, 150, 200],
+  [160, 60, 160],
+]
+
 /** The color the server uses for a label with this integer value. */
 export function instanceColor(label: string) {
+  const small = /^\d+$/.test(label) ? LABEL_PALETTE[Number(label)] : undefined
+  if (small) return [...small]
   let hash = BigInt.asUintN(64, BigInt(label) + 0x9e3779b97f4a7c15n)
   hash = BigInt.asUintN(64, (hash ^ hash >> 30n) * 0xbf58476d1ce4e5b9n)
   hash = BigInt.asUintN(64, (hash ^ hash >> 27n) * 0x94d049bb133111ebn)

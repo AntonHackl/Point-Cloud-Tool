@@ -42,6 +42,7 @@ import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
 import { connectedPart } from './connected'
+import { distinctColors } from './colors'
 import { findOrphans, findOrphansPerInstance, findPartsPerInstance, findStems, findStrayParts, STRAY_GAP, type OrphanResult } from './stray-parts'
 import type { GroupStems } from './stems'
 import { CROWN_CUBE, type GroupCrown } from './crowns'
@@ -2199,6 +2200,7 @@ function updateInstanceStems() {
       instanceStems.result = new Map(result.stems.map(entry => [entry.group, entry]))
       instanceStems.crowns = new Map(result.crowns.map(entry => [entry.group, entry]))
       instanceStems.found = key
+      if (activeEdits === edits) separateColors(edits, result.touching)
       renderReview()
       renderStemCheck()
       renderCrownCheck()
@@ -2222,6 +2224,24 @@ function markChecking(row: HTMLElement, text: HTMLElement, buttons: readonly HTM
   if (!checking) return
   text.textContent += ' · checking again after the edit…'
   for (const button of buttons) button.disabled = true
+}
+
+/**
+ * Gives a new color to each instance that looks like an instance it touches (colors.ts), so the
+ * border between them shows: most instances keep the color of their label, and those that change
+ * keep the new one while the plot is open.
+ */
+function separateColors(edits: InstanceEdits, touching: Uint32Array) {
+  const colors = new Map<number, readonly number[]>()
+  for (const [group, instance] of edits.instances) if (instance.color) colors.set(group, instance.color)
+  const changed = distinctColors(colors, touching)
+  if (!changed.size) return
+  for (const [group, color] of changed) edits.instances.get(group)!.color = color
+  refreshLabelColors()
+  // The swatches in Neighbours and in the selection's make-up show the new colors too.
+  makeupCache = undefined
+  renderNeighbours()
+  renderUi()
 }
 
 /** The instances with a crown piece in another tree's space (crowns.ts), from the same search as the stems. */

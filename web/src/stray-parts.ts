@@ -190,7 +190,7 @@ export async function findOrphansPerInstance(
  * UI thread. `heights` (above the ground) come back with the result, to pass to the next
  * search of the same plot.
  */
-type StemsResult = { stems: GroupStems[]; crowns: GroupCrown[]; heights: Float32Array }
+type StemsResult = { stems: GroupStems[]; crowns: GroupCrown[]; touching: Uint32Array; heights: Float32Array }
 
 export async function findStems(
   positions: Float32Array, heights: Float32Array | undefined, groups: Uint32Array, unassigned: Uint8Array, signal: AbortSignal,
