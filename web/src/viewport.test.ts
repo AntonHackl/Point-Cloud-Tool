@@ -26,6 +26,7 @@ function makeViewport(positions = new Float32Array([-0.7, 0, -1, -0.3, 0, -1, 0.
   geometry.setAttribute('group', new BufferAttribute(Uint32Array.from({ length: count }, (_, point) => point), 1))
   geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(VISIBLE), 1))
   geometry.setAttribute('lassoSelected', new BufferAttribute(new Uint8Array(count), 1))
+  geometry.setAttribute('aboveGround', new BufferAttribute(new Uint16Array(count), 1))
   const viewport: Viewport = Object.create(Viewport.prototype)
   // Run selection and projection without creating a WebGL renderer.
   const camera = new PerspectiveCamera(90, 1)
@@ -34,7 +35,13 @@ function makeViewport(positions = new Float32Array([-0.7, 0, -1, -0.3, 0, -1, 0.
     lassoMask: {}, lassoPolygons: [], lassoCount: 0,
     visibilityRevision: 0, selectionRevision: 0, contextSelectable: false,
     camera, viewCamera: camera.clone(), viewRotation: new Quaternion(),
-    display: { uniforms: { contextStrength: { value: 0 }, reviewedProtection: { value: null }, protectedGroupCount: { value: 0 } } },
+    display: {
+      uniforms: {
+        contextStrength: { value: 0 }, reviewedProtection: { value: null }, protectedGroupCount: { value: 0 },
+        sliceMin: { value: 0 }, sliceMax: { value: 0 }, sliceGround: { value: false },
+      },
+    },
+    picking: { uniforms: { sliceMin: { value: 0 }, sliceMax: { value: 0 }, sliceGround: { value: false } } },
     protectionFocus: 0, draw: () => {},
   })
   return viewport
@@ -73,7 +80,9 @@ it('matches a full replay after painting and erasing across visibility changes',
   check(viewport.setVisibility(Uint8Array.of(HIDDEN, VISIBLE, CONTEXT, VISIBLE, HIDDEN)), [3])
   check(stroke(viewport, 2, 10, 'add'), [1, 3])
   check(viewport.applyLasso(rectangle(6, 8), 'subtract'), [1])
-  check(viewport.setVisibility(), [0, 1, 2, 4])
+  // Showing everything gives back point 0, selected before it was hidden, but the stroke
+  // drawn while 2 was context and 4 hidden doesn't take them now.
+  check(viewport.setVisibility(), [0, 1])
   check(viewport.applyLasso(rectangle(4, 8), 'replace'), [2, 3])
   check(stroke(viewport, 6, 10, 'subtract'), [2])
 })
@@ -107,6 +116,57 @@ it('keeps each stroke and polygon at its original depth limit when replaying', (
   expect([...viewport.lassoSelection()]).toEqual([1])
 })
 
+it('selects only points inside the height slice, and gives them back when it widens', () => {
+  // Screen x = 1.5, 3.5, 5.5 and 7.5, at heights z = -1.1, -2, -3 and -4.
+  const viewport = makeViewport(new Float32Array([-0.6, 0, -1.1, -0.6, 0, -2, 0.3, 0, -3, 2, 0, -4]))
+  expect(viewport.applyLasso(rectangle(0, 10), 'add')).toBe(4)
+  expect(viewport.setHeightLimits({ min: -3.5, max: -1.5 })).toBe(2)
+  expect([...viewport.lassoSelection()]).toEqual([1, 2])
+  expect(viewport.selectableCount()).toBe(2)
+  expect([0, 1, 2, 3].map(point => viewport.canSelect(point))).toEqual([false, true, true, false])
+  // Strokes, polygons and point sets all keep to it.
+  expect(stroke(viewport, 0, 4, 'add')).toBe(2)
+  expect(viewport.setSelection(Uint32Array.of(0, 1, 2, 3))).toBe(2)
+  expect(viewport.applyLasso(rectangle(0, 10), 'replace')).toBe(2)
+  // Widening it doesn't stretch the lasso drawn inside it over the points it shows again...
+  expect(viewport.setHeightLimits(undefined)).toBe(2)
+  expect(viewport.selectabilityRevision).toBeGreaterThan(0)
+  // ...but gives back the points selected before they left the slice.
+  expect(viewport.applyLasso(rectangle(0, 10), 'add')).toBe(4)
+  expect(viewport.setHeightLimits({ min: -3.5, max: -1.5 })).toBe(2)
+  expect(stroke(viewport, 0, 2, 'subtract')).toBe(2)
+  expect(viewport.setHeightLimits(undefined)).toBe(4)
+  // Limits compare as 32-bit floats, like the positions and the shader: -1.1 keeps the point at -1.1.
+  expect(viewport.setHeightLimits({ min: -1.1, max: Infinity })).toBe(1)
+  expect([...viewport.lassoSelection()]).toEqual([0])
+  // While a slider is dragged, the selection follows only when asked to.
+  expect(viewport.setHeightLimits({ min: -2.5, max: Infinity }, false)).toBe(1)
+  expect(viewport.canSelect(1)).toBe(true)
+  expect(viewport.replaySelection()).toBe(2)
+  expect([...viewport.lassoSelection()]).toEqual([0, 1])
+})
+
+it('measures the height slice from the ground under each point when given its heights', () => {
+  // Screen x = 1.5, 3.5, 5.5 and 7.5; on a slope, so the lowest z is not the lowest above the ground.
+  const viewport = makeViewport(new Float32Array([-0.6, 0, -1.1, -0.6, 0, -2, 0.3, 0, -3, 2, 0, -4]))
+  const ground = Uint16Array.of(50, 250, 120, 300)
+  expect(viewport.applyLasso(rectangle(0, 10), 'add')).toBe(4)
+  // 1 to 2.5 m above the ground: centimetres, ends included, whatever the z.
+  expect(viewport.setHeightLimits({ min: 1.2, max: 2.5 }, true, ground)).toBe(2)
+  expect([...viewport.lassoSelection()]).toEqual([1, 2])
+  expect([0, 1, 2, 3].map(point => viewport.canSelect(point))).toEqual([false, true, true, false])
+  const uniforms = (viewport as unknown as { display: { uniforms: Record<string, { value: unknown }> } }).display.uniforms
+  expect([uniforms.sliceMin.value, uniforms.sliceMax.value, uniforms.sliceGround.value]).toEqual([120, 250, true])
+  // The same numbers without the heights are z values again.
+  expect(viewport.setHeightLimits({ min: -3.5, max: -1.5 })).toBe(2)
+  expect([0, 1, 2, 3].map(point => viewport.canSelect(point))).toEqual([false, true, true, false])
+  expect(uniforms.sliceGround.value).toBe(false)
+  // An open end keeps everything beyond it; the point selected before it left the slice comes back.
+  expect(viewport.setHeightLimits({ min: 2, max: Infinity }, true, ground)).toBe(2)
+  expect([0, 1, 2, 3].map(point => viewport.canSelect(point))).toEqual([false, true, false, true])
+  expect([...viewport.lassoSelection()]).toEqual([1, 3])
+})
+
 it('freezes the selection before changing area or context selectability', () => {
   const viewport = makeViewport()
   viewport.setVisibility(Uint8Array.of(VISIBLE, CONTEXT, VISIBLE, CONTEXT, HIDDEN))
@@ -117,9 +177,32 @@ it('freezes the selection before changing area or context selectability', () => 
   viewport.applyLasso(rectangle(0, 2), 'subtract')
   viewport.freezeSelection()
   viewport.setVisibility()
-  expect([...viewport.lassoSelection()]).toEqual([2])
+  // Point 1 was selected and is only out of reach as context: ending the area gives it back.
+  expect([...viewport.lassoSelection()]).toEqual([1, 2])
   stroke(viewport, 6, 8, 'add')
-  expect([...viewport.lassoSelection()]).toEqual([2, 3])
+  expect([...viewport.lassoSelection()]).toEqual([1, 2, 3])
+})
+
+it('never adds points to a finished lasso or stroke when more points are shown', () => {
+  const viewport = makeViewport()
+  // Isolated focus on points 1 and 2: a lasso over everything takes only them.
+  viewport.setVisibility(Uint8Array.of(HIDDEN, VISIBLE, VISIBLE, HIDDEN, HIDDEN))
+  expect(viewport.applyLasso(rectangle(0, 10), 'add')).toBe(2)
+  // Showing the neighbours, then everything, keeps the same two points.
+  expect(viewport.setVisibility(Uint8Array.of(CONTEXT, VISIBLE, VISIBLE, VISIBLE, HIDDEN))).toBe(2)
+  expect(viewport.setVisibility()).toBe(2)
+  expect([...viewport.lassoSelection()]).toEqual([1, 2])
+  // The same for a stroke, and for a polygon that subtracts.
+  viewport.setVisibility(Uint8Array.of(VISIBLE, HIDDEN, VISIBLE, VISIBLE, HIDDEN))
+  expect(stroke(viewport, 6, 10, 'add')).toBe(2)
+  expect(viewport.applyLasso(rectangle(0, 4), 'subtract')).toBe(2)
+  expect(viewport.setVisibility()).toBe(3)
+  expect([...viewport.lassoSelection()]).toEqual([1, 2, 3])
+  // Select all (Ctrl+A) takes the points that can be selected now, and keeps to them too.
+  viewport.setVisibility(Uint8Array.of(HIDDEN, VISIBLE, CONTEXT, VISIBLE, HIDDEN))
+  expect([...viewport.selectablePoints()]).toEqual([1, 3])
+  expect(viewport.setSelection(viewport.selectablePoints())).toBe(2)
+  expect(viewport.setVisibility()).toBe(2)
 })
 
 it('replays from restored points when replacing or removing a Segment result', () => {

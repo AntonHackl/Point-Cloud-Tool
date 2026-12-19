@@ -190,7 +190,25 @@ export async function findOrphansPerInstance(
  * UI thread. `heights` (above the ground) come back with the result, to pass to the next
  * search of the same plot.
  */
-type StemsResult = { stems: GroupStems[]; crowns: GroupCrown[]; heights: Float32Array }
+/** Each point's height above the ground, found off the UI thread. */
+export async function findGround(positions: Float32Array, signal: AbortSignal) {
+  const worker = new Worker(new URL('./ground.worker.ts', import.meta.url), { type: 'module' })
+  let cancel: () => void
+  try {
+    return await new Promise<Float32Array>((resolve, reject) => {
+      cancel = () => reject(signal.reason)
+      signal.addEventListener('abort', cancel, { once: true })
+      worker.onmessage = ({ data }: MessageEvent<Float32Array>) => resolve(data)
+      worker.onerror = event => reject(Error(event.message || 'Could not find the ground.'))
+      worker.postMessage(positions)
+    })
+  } finally {
+    signal.removeEventListener('abort', cancel!)
+    worker.terminate()
+  }
+}
+
+type StemsResult = { stems: GroupStems[]; crowns: GroupCrown[]; touching: Uint32Array; heights: Float32Array }
 
 export async function findStems(
   positions: Float32Array, heights: Float32Array | undefined, groups: Uint32Array, unassigned: Uint8Array, signal: AbortSignal,

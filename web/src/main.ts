@@ -16,6 +16,11 @@ import {
   clampContextStrength, clampEdlStrength, clampPointSize, clampSsaoRadius, clampSsaoStrength, createDisplaySettings, stepPointSize, type DisplaySettings,
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
+import {
+  centimetres, formatHeight, formatSlice, groundRangeOf, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, shownSlice,
+  sliceLimits, topHeight, withFrom, withTo, type HeightBase, type HeightRange, type HeightSlice,
+} from './height-slice'
+import { sliceGround, type SliceGround } from './slice-box'
 import { EditQueue } from './edit-sync'
 import { PlotTabs } from './plot-tabs'
 import { Edit, revertPlan, type Commit, type FieldChange } from './history'
@@ -42,7 +47,8 @@ import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
 import { connectedPart } from './connected'
-import { findOrphans, findOrphansPerInstance, findPartsPerInstance, findStems, findStrayParts, STRAY_GAP, type OrphanResult } from './stray-parts'
+import { distinctColors } from './colors'
+import { findGround, findOrphans, findOrphansPerInstance, findPartsPerInstance, findStems, findStrayParts, STRAY_GAP, type OrphanResult } from './stray-parts'
 import type { GroupStems } from './stems'
 import { CROWN_CUBE, type GroupCrown } from './crowns'
 import { instanceClasses, ORPHAN_GAP, type GroupOrphans } from './orphans'
@@ -57,6 +63,8 @@ const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
 /** What a Wand click takes: `all` for the whole label, else the gap in metres its connected part may bridge. */
 const WAND_REACH = 'point-cloud-tool:wand-reach'
+/** What the height slice measures from: `ground` or `lowest`. */
+const HEIGHT_BASE = 'point-cloud-tool:height-base'
 /** How often the viewer explained that a class key without a selection only shows the class; 3 or more: never again. */
 const ASSIGN_HINTS = 'point-cloud-tool:assign-hints'
 const NO_POINTS = new Uint32Array(0)
@@ -115,6 +123,15 @@ const menuButton = element<HTMLButtonElement>('menu-button')
 const menu = element('menu')
 const areasButton = element<HTMLButtonElement>('areas-button')
 const areasMenu = element('areas-menu')
+const heightButton = element<HTMLButtonElement>('height-button')
+const heightPanel = element('height-panel')
+const heightFrom = element<HTMLInputElement>('height-from')
+const heightTo = element<HTMLInputElement>('height-to')
+const heightFromValue = element<HTMLInputElement>('height-from-value')
+const heightToValue = element<HTMLInputElement>('height-to-value')
+const heightBaseSelect = element<HTMLSelectElement>('height-base')
+const heightOn = element<HTMLInputElement>('height-on')
+const sliceDragLabel = element('slice-drag-label')
 const pointSizeSlider = element<HTMLInputElement>('point-size')
 const pointSizeValue = element<HTMLOutputElement>('point-size-value')
 const edlButton = element<HTMLButtonElement>('edl')
@@ -432,7 +449,12 @@ let instanceStems: {
   found?: string
 } | undefined
 /** Every point's height above the ground, for the stem check: the same for each search of a plot. */
-let groundHeights: { plot: string; heights: Float32Array } | undefined
+/** Each point's height above the ground, for the positions they were found for. */
+let groundHeights: { positions: Float32Array; heights: Float32Array } | undefined
+/** The search for the ground under the open plot's points, while it runs. */
+let groundSearch: { positions: Float32Array; controller: AbortController } | undefined
+/** The heights above the ground as the height slice uses them. */
+let groundSlice: { heights: Float32Array; centimetres: Uint16Array; range: HeightRange } | undefined
 const NEIGHBOUR_KEYS = 5
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
 let baseColors = 'grey'
@@ -444,6 +466,20 @@ let preferLabels = true
 let farLimit: number | undefined
 /** Alt+scroll changed the depth limit, so releasing Alt shouldn't open the browser menu. */
 let farLimitScrolled = false
+/** The height slice, in metres above `heightBase`; undefined shows all heights. */
+let heightSlice: HeightSlice | undefined
+/** The slice's heights while it is turned off, to turn it on again as it was. */
+let heightSliceOff: HeightSlice | undefined
+/** The ground under the area that the slice's faces in the view follow, for the positions, area and heights it was found for. */
+let sliceGroundCache: { key: unknown[]; ground: SliceGround | undefined } | undefined
+/** The z of the open plot's lowest and highest point. */
+let heightRange: HeightRange | undefined
+/** What the height slice measures from; the browser remembers it. */
+let heightBase: HeightBase = readHeightBase()
+/** While a height slider is dragged, the timer that brings the selection up to date once it rests. */
+let heightReplay: number | undefined
+/** How long a height slider rests before the selection follows it. */
+const HEIGHT_SETTLE_MS = 150
 
 try {
   // Focus the view before the selection tools claim the pointer event.
@@ -554,6 +590,40 @@ try {
   brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   farLimitSlider.addEventListener('input', () => setFarLimit(farLimitAt(Number(farLimitSlider.value), viewport.farRange())))
+  heightButton.addEventListener('click', () => heightPanel.hidden ? openHeightPanel() : closeHeightPanel())
+  heightFrom.addEventListener('input', () => {
+    const range = sliceRange()
+    if (range) setHeightSlice(withFrom(heightBand(), heightAt(Number(heightFrom.value), range), range), true)
+  })
+  heightTo.addEventListener('input', () => {
+    const range = sliceRange()
+    if (range) setHeightSlice(withTo(heightBand(), heightAt(Number(heightTo.value), range), range), true)
+  })
+  // Typed heights, for a band such as the stems' that is hard to hit with the sliders.
+  for (const [input, end] of [[heightFromValue, 'from'], [heightToValue, 'to']] as const) {
+    input.addEventListener('change', () => {
+      const range = sliceRange()
+      const typed = Number(input.value.replace(',', '.'))
+      if (!range || input.value.trim() === '' || !Number.isFinite(typed)) return renderHeight(true)
+      const height = heightAt(heightPosition(typed, range), range)
+      setHeightSlice(end === 'from' ? withFrom(heightBand(), height, range) : withTo(heightBand(), height, range))
+      renderHeight(true)
+    })
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        renderHeight(true)
+        input.blur()
+      }
+    })
+  }
+  heightBaseSelect.value = heightBase
+  heightBaseSelect.addEventListener('change', () => setHeightBase(heightBaseSelect.value === 'lowest' ? 'lowest' : 'ground'))
+  for (const slider of [heightFrom, heightTo]) slider.addEventListener('change', settleHeightSlice)
+  // Nothing may read the selection before it follows the slice.
+  for (const type of ['keydown', 'pointerdown'] as const) window.addEventListener(type, settleHeightSlice, { capture: true })
+  element('height-reset').addEventListener('click', resetHeightSlice)
+  heightOn.addEventListener('change', toggleHeightSlice)
+  viewport.onSliceDrag = dragSliceFace
   viewportContainer.addEventListener('pointermove', hoverMoved)
   for (const type of ['pointerleave', 'pointerdown', 'wheel'] as const) viewportContainer.addEventListener(type, hideHover, { passive: true })
   window.addEventListener('keydown', hideHover)
@@ -703,6 +773,8 @@ try {
     if (!menu.hidden && !menu.parentElement!.contains(target)) closeMenu()
     if (openShadingPanel() && !openShadingPanel()!.parentElement!.contains(target)) setShadingPanel(undefined)
     if (!areasMenu.hidden && !areasMenu.parentElement!.contains(target)) closeAreasMenu()
+    // The panel stays open over the view, so the slice's faces there can be dragged and the view turned.
+    if (!heightPanel.hidden && !heightPanel.parentElement!.contains(target) && !viewportContainer.contains(target)) closeHeightPanel()
   })
   areasButton.addEventListener('click', () => areasMenu.hidden ? openAreasMenu() : closeAreasMenu())
   areasMenu.addEventListener('click', event => {
@@ -1003,6 +1075,233 @@ function openAreasMenu() {
 function closeAreasMenu() {
   areasMenu.hidden = true
   areasButton.setAttribute('aria-expanded', 'false')
+}
+
+/** Opens the Height panel; with `focus`, puts the keyboard on its From slider. */
+function openHeightPanel(focus = false) {
+  if (!cloud || opening) return
+  closeMenu()
+  closeAreasMenu()
+  setShadingPanel(undefined)
+  heightPanel.hidden = false
+  heightButton.setAttribute('aria-expanded', 'true')
+  if (heightBase === 'ground') findGroundHeights()
+  renderHeight()
+  if (focus) heightFrom.focus()
+}
+
+function closeHeightPanel() {
+  heightPanel.hidden = true
+  heightButton.setAttribute('aria-expanded', 'false')
+  renderSliceBox()
+}
+
+/**
+ * Sets the height slice, or shows all heights again. Points outside are hidden like
+ * hidden points, and the selection keeps only the points inside; widening the slice
+ * gives back the selected points that left it, as showing a class does, but never stretches
+ * a lasso or stroke drawn inside it over the points it shows only now.
+ */
+function setHeightSlice(slice: HeightSlice | undefined, dragging = false) {
+  const range = sliceRange()
+  if (!cloud || (slice && !range)) return
+  heightSlice = slice
+  // A slice that is set is on; one turned off keeps its heights until it is set or reset.
+  if (slice) heightSliceOff = undefined
+  const limits = slice && range && sliceLimits(slice, range)
+  const ground = heightBase === 'ground' ? groundSlice?.centimetres : undefined
+  window.clearTimeout(heightReplay)
+  heightReplay = undefined
+  if (dragging) {
+    // The view follows at once; the selection, which can take tens of milliseconds, once the slider rests.
+    viewport.setHeightLimits(limits, false, ground)
+    heightReplay = window.setTimeout(settleHeightSlice, HEIGHT_SETTLE_MS)
+  } else {
+    showLassoCount(viewport.setHeightLimits(limits, true, ground))
+  }
+  renderHeight()
+}
+
+/** The slice's heights, on or turned off, which the sliders and the faces in the view move. */
+function heightBand() {
+  return heightSlice ?? heightSliceOff
+}
+
+/** Turns the slice off, keeping its heights, or on again with them. */
+function toggleHeightSlice() {
+  if (heightSlice) {
+    const kept = heightSlice
+    setHeightSlice(undefined)
+    heightSliceOff = kept
+    renderHeight()
+    return
+  }
+  const range = sliceRange()
+  if (heightSliceOff && range) setHeightSlice(withFrom(heightSliceOff, heightSliceOff.from, range))
+  else renderHeight()
+}
+
+/** Shows all heights again and forgets the slice's heights. */
+function resetHeightSlice() {
+  heightSliceOff = undefined
+  setHeightSlice(undefined)
+}
+
+/** A face of the slice dragged in the view: moves that end of it, and turns the slice on. */
+function dragSliceFace(end: 'from' | 'to', height: number, done: boolean, x: number, y: number) {
+  const range = sliceRange()
+  if (!range) return
+  const value = heightAt(heightPosition(height, range), range)
+  setHeightSlice(end === 'from' ? withFrom(heightBand(), value, range) : withTo(heightBand(), value, range), !done)
+  if (done) {
+    settleHeightSlice()
+    sliceDragLabel.hidden = true
+    return
+  }
+  const band = heightSlice && shownSlice(heightSlice, range)
+  const shown = end === 'from' ? band?.from ?? 0 : band?.to ?? range.highest - range.lowest
+  const rect = viewportContainer.getBoundingClientRect()
+  sliceDragLabel.textContent = (end === 'from' ? 'From ' : 'To ') + formatHeight(shown)
+  sliceDragLabel.style.transform = 'translate(' + Math.round(x - rect.left + 14) + 'px, ' + Math.round(y - rect.top - 28) + 'px)'
+  sliceDragLabel.hidden = false
+}
+
+/**
+ * Draws the slice in the view while the Height panel is open: its lower and upper face over
+ * the area's ground, at the slice's heights, or at the bottom and top of the plot.
+ */
+function renderSliceBox() {
+  const range = cloud && !opening && !heightPanel.hidden ? sliceRange() : undefined
+  const positions = viewport?.positions
+  if (!range || !positions) {
+    viewport?.showSliceBox(undefined)
+    return
+  }
+  const heights = heightBase === 'ground' ? groundSlice?.heights : undefined
+  const key = [positions, scope?.points, heights, range.lowest]
+  if (!sliceGroundCache || key.some((value, index) => value !== sliceGroundCache!.key[index])) {
+    sliceGroundCache = { key, ground: sliceGround(positions, scope?.points, heights, range.lowest) }
+  }
+  const band = heightBand()
+  const shown = band ? shownSlice(band, range) : { from: 0, to: range.highest - range.lowest }
+  viewport.showSliceBox(sliceGroundCache.ground, shown.from, shown.to, !heightSlice && !!heightSliceOff)
+}
+
+/** The heights the slice can take: above the ground, or above the plot's lowest point. None while the ground is being found. */
+function sliceRange() {
+  return heightBase === 'ground' ? groundForSlice()?.range : heightRange
+}
+
+/** The heights above the ground under the open plot's points, once found. */
+function groundForSlice() {
+  const heights = groundHeights?.positions === viewport.positions ? groundHeights?.heights : undefined
+  if (!heights) return
+  if (groundSlice?.heights !== heights) groundSlice = { heights, centimetres: centimetres(heights), range: groundRangeOf(heights) }
+  return groundSlice
+}
+
+/** Finds the ground under the open plot's points, unless it is known or being found; then applies the slice again. */
+function findGroundHeights() {
+  const positions = viewport.positions
+  if (!positions || groundHeights?.positions === positions || groundSearch?.positions === positions) return
+  groundSearch?.controller.abort()
+  const controller = new AbortController()
+  groundSearch = { positions, controller }
+  void findGround(positions, controller.signal).then(heights => {
+    if (groundSearch?.controller === controller) groundSearch = undefined
+    if (viewport.positions !== positions) return
+    groundHeights = { positions, heights }
+    if (heightBase === 'ground') applyHeightBase()
+  }).catch(error => {
+    if (controller.signal.aborted) return
+    if (groundSearch?.controller === controller) groundSearch = undefined
+    report(error)
+  })
+}
+
+/**
+ * Measures the height slice from the ground or from the plot's lowest point. The slice
+ * keeps its heights, now above the other base; the choice is remembered.
+ */
+function setHeightBase(base: HeightBase) {
+  if (base === heightBase) return
+  heightBase = base
+  heightBaseSelect.value = base
+  try {
+    localStorage.setItem(HEIGHT_BASE, base)
+  } catch {
+    // Remembered for this page only.
+  }
+  if (base === 'ground') findGroundHeights()
+  applyHeightBase()
+}
+
+/** Applies the slice in the current base, kept to its heights; while the ground is being found, all heights show. */
+function applyHeightBase() {
+  const range = sliceRange()
+  if (!range) {
+    if (cloud) showLassoCount(viewport.setHeightLimits(undefined))
+    renderHeight()
+    return
+  }
+  setHeightSlice(heightSlice && withFrom(heightSlice, heightSlice.from, range))
+}
+
+/** What the slice measures from: the plot's lowest point, unless the ground was chosen. */
+function readHeightBase(): HeightBase {
+  try {
+    return localStorage.getItem(HEIGHT_BASE) === 'ground' ? 'ground' : 'lowest'
+  } catch {
+    return 'lowest'
+  }
+}
+
+/** Brings the selection up to date with a height slice set by dragging, if it isn't yet. */
+function settleHeightSlice() {
+  if (heightReplay === undefined) return
+  window.clearTimeout(heightReplay)
+  heightReplay = undefined
+  showLassoCount(viewport.replaySelection())
+}
+
+/** Shows the height slice on the Height button and in its panel. */
+function renderHeight(typedOver = false) {
+  const slice = heightBand()
+  const range = sliceRange()
+  const text = heightSlice ? heightButtonText(range ? shownSlice(heightSlice, range) : heightSlice) : heightSliceOff ? 'Height off' : heightButtonText(undefined)
+  if (heightButton.textContent !== text) heightButton.textContent = text
+  heightButton.setAttribute('aria-pressed', String(!!heightSlice))
+  renderSliceBox()
+  if (heightPanel.hidden) return
+  heightOn.checked = !!heightSlice
+  heightOn.disabled = !slice
+  heightBaseSelect.value = heightBase
+  element('height-note').textContent = (heightBase === 'ground'
+    ? 'Metres above the ground under each point, the lowest points around it.'
+    : "Metres above the plot's lowest point.") + " Points outside are not drawn and can't be selected."
+  heightFrom.disabled = heightTo.disabled = heightFromValue.disabled = heightToValue.disabled = !range
+  if (!range) {
+    element('height-summary').textContent = heightBase === 'ground' && cloud ? 'Finding the ground…' : ''
+    return
+  }
+  const top = topHeight(range)
+  const from = slice?.from ?? 0
+  const to = slice?.to ?? top
+  // The maximum first: a value past the old one would be cut to it.
+  heightFrom.max = heightTo.max = String(heightSteps(range))
+  for (const [input, height] of [[heightFrom, from], [heightTo, to]] as const) {
+    const position = heightPosition(height, range)
+    if (Number(input.value) !== position) input.value = String(position)
+  }
+  const shown = shownSlice({ from, to }, range)
+  // A field being typed in keeps what is typed.
+  for (const [input, height] of [[heightFromValue, shown.from], [heightToValue, shown.to]] as const) {
+    if (typedOver || document.activeElement !== input) input.value = height.toFixed(1)
+    input.max = topHeight(range).toFixed(1)
+  }
+  element('height-summary').textContent = slice
+    ? (heightSlice ? '' : 'Off · ') + formatSlice(shown)
+    : 'All heights, ' + formatHeight(range.highest - range.lowest) + (heightBase === 'ground' ? ' above the ground' : '')
 }
 
 /** The saved area the current area came from, and whether it changed since. */
@@ -1314,6 +1613,9 @@ function renderUi() {
   reset.disabled = color.disabled = scale.disabled = instanceField.disabled = !loaded
   areasButton.disabled = !loaded
   if (!loaded) closeAreasMenu()
+  heightButton.disabled = !loaded
+  if (!loaded) closeHeightPanel()
+  renderHeight()
   renderAreasList()
   renderNeighbourAction()
   tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
@@ -1946,7 +2248,7 @@ function canSelectStrayParts() {
 /**
  * Search only for the focused instance, and restart when its labels change. The parts are
  * those of the whole instance, as in the review list, whatever is hidden or outside the
- * area; the row says how many of their points are in view when not all are.
+ * height slice; the row says how many of their points are in view when not all are.
  */
 function renderStrayParts() {
   const edits = activeEdits
@@ -2015,8 +2317,8 @@ function selectStrayParts() {
   const points = strayPointsInView()
   const hidden = result.points.length - points.length
   if (!points.length) {
-    notify('None of the ' + counts.format(result.points.length) + ' stray points is in view: they are hidden '
-      + 'or outside the area.')
+    notify('None of the ' + counts.format(result.points.length) + ' stray points is in view: they are hidden, '
+      + 'outside the height slice or outside the area.')
     return
   }
   const draft: StepDraft = {
@@ -2026,7 +2328,7 @@ function selectStrayParts() {
   showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected stray parts', draft)
   if (hidden) notify('Selected the ' + counts.format(points.length) + ' stray points in view; ' + counts.format(hidden)
-    + ' more are hidden or outside the area.')
+    + ' more are hidden, outside the height slice or outside the area.')
 }
 
 /** The stray part `selectNextStrayPart` takes next: the first, or the one after the last it took. */
@@ -2054,7 +2356,7 @@ function selectNextStrayPart() {
   const points = all.filter(point => viewport.canSelect(point))
   const name = 'stray part ' + (part + 1) + ' of ' + counts.format(result.count)
   if (!points.length) {
-    notify('The ' + counts.format(all.length) + ' points of ' + name + ' are hidden or outside the area.')
+    notify('The ' + counts.format(all.length) + ' points of ' + name + ' are hidden, outside the height slice or outside the area.')
     renderStrayParts()
     return
   }
@@ -2071,11 +2373,11 @@ function selectNextStrayPart() {
   if (box) {
     const min = [0, 1, 2].map(axis => Math.min(box.min[axis], (box.min[axis] + box.max[axis]) / 2 - STRAY_FRAME))
     const max = [0, 1, 2].map(axis => Math.max(box.max[axis], (box.min[axis] + box.max[axis]) / 2 + STRAY_FRAME))
-    viewport.frameBox(min, max)
+    frameInSlice({ min, max })
   }
   renderStrayParts()
   if (points.length < all.length) notify('Selected the ' + counts.format(points.length) + ' points of ' + name + ' in view; '
-    + counts.format(all.length - points.length) + ' more are hidden or outside the area.')
+    + counts.format(all.length - points.length) + ' more are hidden, outside the height slice or outside the area.')
 }
 
 function canSelectOrphans() {
@@ -2192,13 +2494,14 @@ function updateInstanceStems() {
   window.clearTimeout(previous?.timer)
   const controller = new AbortController()
   const timer = window.setTimeout(() => {
-    const heights = groundHeights?.plot === plot ? groundHeights.heights : undefined
+    const heights = groundHeights?.positions === positions ? groundHeights.heights : undefined
     void findStems(positions, heights, edits.groups, unassignedGroups(edits), controller.signal).then(result => {
-      groundHeights = { plot, heights: result.heights }
+      if (viewport.positions === positions && groundHeights?.positions !== positions) groundHeights = { positions, heights: result.heights }
       if (controller.signal.aborted || instanceStems?.controller !== controller) return
       instanceStems.result = new Map(result.stems.map(entry => [entry.group, entry]))
       instanceStems.crowns = new Map(result.crowns.map(entry => [entry.group, entry]))
       instanceStems.found = key
+      if (activeEdits === edits) separateColors(edits, result.touching)
       renderReview()
       renderStemCheck()
       renderCrownCheck()
@@ -2222,6 +2525,24 @@ function markChecking(row: HTMLElement, text: HTMLElement, buttons: readonly HTM
   if (!checking) return
   text.textContent += ' · checking again after the edit…'
   for (const button of buttons) button.disabled = true
+}
+
+/**
+ * Gives a new color to each instance that looks like an instance it touches (colors.ts), so the
+ * border between them shows: most instances keep the color of their label, and those that change
+ * keep the new one while the plot is open.
+ */
+function separateColors(edits: InstanceEdits, touching: Uint32Array) {
+  const colors = new Map<number, readonly number[]>()
+  for (const [group, instance] of edits.instances) if (instance.color) colors.set(group, instance.color)
+  const changed = distinctColors(colors, touching)
+  if (!changed.size) return
+  for (const [group, color] of changed) edits.instances.get(group)!.color = color
+  refreshLabelColors()
+  // The swatches in Neighbours and in the selection's make-up show the new colors too.
+  makeupCache = undefined
+  renderNeighbours()
+  renderUi()
 }
 
 /** The instances with a crown piece in another tree's space (crowns.ts), from the same search as the stems. */
@@ -2303,7 +2624,7 @@ function selectCrown() {
   const points = crownPointsInView(found)
   const hidden = left - points.length
   if (!points.length) {
-    notify('None of the ' + counts.format(left) + ' crown points is in view: they are hidden or outside the area.')
+    notify('None of the ' + counts.format(left) + ' crown points is in view: they are hidden, outside the height slice or outside the area.')
     return
   }
   const draft: StepDraft = {
@@ -2313,7 +2634,7 @@ function selectCrown() {
   showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected crown points', draft)
   notify('Selected ' + counts.format(points.length) + ' crown points'
-    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden or outside the area' : '')
+    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden, outside the height slice or outside the area' : '')
     + '. Check them, then Move to… (M) instance ' + to + '.'
     + (shown ? ' Instances ' + label + ' and ' + to + ' are shown alone, side by side; A shows the whole plot.' : ''))
 }
@@ -2431,7 +2752,7 @@ function fixStems(choice: 0 | 1) {
   if (!moveSelection) return
   finishMove(target)
   // The tree it went into may stand mostly out of view, below the top that was in focus.
-  if (activeGroup === target) viewport.focusTree(target)
+  if (activeGroup === target) frameInstance(target)
 }
 
 /** Flags per group of the edited field: 1 for the groups that hold no instance. */
@@ -2478,8 +2799,8 @@ function selectOrphans() {
   const points = orphansInView()
   const hidden = result.points.length - points.length
   if (!points.length) {
-    notify('None of the ' + counts.format(result.points.length) + ' points with no instance is in view: they are hidden '
-      + 'or outside the area.')
+    notify('None of the ' + counts.format(result.points.length) + ' points with no instance is in view: they are hidden, '
+      + 'outside the height slice or outside the area.')
     return
   }
   const draft: StepDraft = {
@@ -2489,7 +2810,7 @@ function selectOrphans() {
   showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected points with no instance', draft)
   notify('Selected ' + counts.format(points.length) + ' points with no instance'
-    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden or outside the area' : '')
+    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden, outside the height slice or outside the area' : '')
     + '. Move to… (M) offers instance ' + label + ' first.')
 }
 
@@ -2528,11 +2849,48 @@ function cycleFocus() {
 function frameView() {
   tutorial.event('framed')
   const box = viewport.selectionBox() ?? scopeBox()
-  if (box) return viewport.frameBox(box.min, box.max)
+  if (box) return frameInSlice(box)
   const focused = focusTarget && instanceBoxes ? boxOf(instanceBoxes, focusTarget) : undefined
-  if (focused) return viewport.frameBox(focused.min, focused.max)
-  if (activeGroup) return viewport.focusTree(activeGroup)
+  if (focused) return frameInSlice(focused)
+  if (activeGroup) return frameInstance(activeGroup)
   viewport.reset()
+}
+
+/** Frames an instance, or with a height slice, the part of it the slice shows. */
+function frameInstance(group: number) {
+  if (!heightSlice) return viewport.focusTree(group)
+  if (!instanceBoxes) computeInstanceBoxes()
+  const box = instanceBoxes && boxOf(instanceBoxes, group)
+  if (box) frameInSlice(box)
+  else viewport.focusTree(group)
+}
+
+/** Frames a box, cut to the height slice if one is set, so F shows what the slice shows. */
+function frameInSlice(box: { min: readonly number[]; max: readonly number[] }) {
+  const range = sliceRange()
+  const limits = heightSlice && range && sliceLimits(heightSlice, range)
+  if (!limits) return viewport.frameBox(box.min, box.max)
+  const [min, max] = heightBase === 'ground' ? groundSliceSpan(box, limits) : [Math.max(box.min[2], limits.min), Math.min(box.max[2], limits.max)]
+  if (min > max) return viewport.frameBox(box.min, box.max)
+  viewport.frameBox([box.min[0], box.min[1], min], [box.max[0], box.max[1], max])
+}
+
+/** The lowest and highest z of the points in a box that a slice measured from the ground keeps. */
+function groundSliceSpan(box: { min: readonly number[]; max: readonly number[] }, limits: { min: number; max: number }) {
+  const xyz = viewport.positions
+  const heights = groundSlice?.heights
+  let min = Infinity
+  let max = -Infinity
+  if (!xyz || !heights) return [min, max]
+  for (let point = 0; point < heights.length; point++) {
+    const height = heights[point]
+    if (height < limits.min || height > limits.max) continue
+    const x = xyz[point * 3], y = xyz[point * 3 + 1], z = xyz[point * 3 + 2]
+    if (x < box.min[0] || x > box.max[0] || y < box.min[1] || y > box.max[1] || z < box.min[2] || z > box.max[2]) continue
+    if (z < min) min = z
+    if (z > max) max = z
+  }
+  return [min, max]
 }
 
 /** The box around the scope, if part of the cloud is isolated. */
@@ -3159,7 +3517,7 @@ function focusReviewTree(group: number) {
     changeArea(undefined, 'Ended the isolation: instance ' + label + ' is outside it', NO_POINTS, NO_POINTS)
     notify('Ended the isolation to show instance ' + label + ', which is outside it. A or Ctrl+Z brings it back.')
   }
-  viewport.focusTree(group)
+  frameInstance(group)
   showInstance(edits, group)
   if (!instanceBoxes) computeInstanceBoxes()
   setFocus(focusMode === 'isolated' ? 'isolated' : 'neighbours', group)
@@ -3278,6 +3636,7 @@ function selectionContext(): SelectionContext {
   const context: SelectionContext = { selectable: viewport.selectableCount() }
   const far = viewport.activeFarLimit()
   if (far !== undefined) context.farLimit = far
+  if (heightSlice) context.height = { min: heightSlice.from, max: heightSlice.to, ...(heightBase === 'ground' ? { ground: true } : {}) }
   if (hiddenPoints) context.hidden = { points: hiddenPoints.count, key: hiddenPoints.others ? 'Shift+H' : 'H' }
   const classes = classSource()
   const hidden = classes && hiddenClasses.get(classes.field)
@@ -3393,7 +3752,8 @@ function selectAll() {
   segmenter?.finish()
   const draft: StepDraft = { kind: 'other', reason: 'select all', mode: 'replace', start: Date.now(), context: selectionContext() }
   const previous = selectionNow()
-  showLassoCount(viewport.setSelection(allPointsExcept(cloud.pointCount, NO_POINTS)))
+  // Only what can be selected now, so showing more points later doesn't add them.
+  showLassoCount(viewport.setSelection(viewport.selectablePoints()))
   recordSelection(previous, 'Selected all', draft)
   renderUi()
 }
@@ -4559,8 +4919,15 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     segmenter?.reset()
     viewport.setCloud(new Float32Array(positions), dataset.bounds, colors && new Uint8Array(colors))
     if (dataset.camera) viewport.setCameraView(dataset.camera)
-    // A distance from one plot rarely suits another.
+    // A distance from one plot rarely suits another, nor do heights. The viewport drops its slice with the cloud.
     setFarLimit(undefined)
+    heightRange = heightRangeOf(viewport.positions!)
+    heightSlice = heightSliceOff = undefined
+    sliceDragLabel.hidden = true
+    groundSearch?.controller.abort()
+    groundSearch = groundHeights = groundSlice = undefined
+    window.clearTimeout(heightReplay)
+    heightReplay = undefined
     if (cloud?.id !== dataset.id) hiddenClasses.clear()
     cloud = dataset
     compactable = dataset.compactable
@@ -4932,6 +5299,7 @@ function stepBack() {
   if (!menu.hidden) closeMenu()
   else if (!areasMenu.hidden) closeAreasMenu()
   else if (openShadingPanel()) setShadingPanel(undefined)
+  else if (!heightPanel.hidden) closeHeightPanel()
   else if (drafting()) lasso.cancelDraft()
   else if (moveSelection) cancelMove()
   else if (segmenting()) segmenter!.cancel()
@@ -5161,7 +5529,7 @@ function showPalette() {
         section: 'Go to', label: 'Instance ' + label,
         run: () => {
           if (!activeEdits || !groupCount(activeEdits, group)) return notify('Instance ' + label + ' has no points.')
-          viewport.focusTree(group)
+          frameInstance(group)
           showInstance(activeEdits, group)
         },
       })
@@ -5211,7 +5579,7 @@ function registerCommands() {
       id: 'back',
       keys: ['Escape'],
       help: { text: 'Step back: cancel the polygon, leave the tool, clear the selection, show hidden points, …' },
-      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || wandTool() || selectedCount() > 0
+      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || !heightPanel.hidden || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || wandTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || extending || cutting || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
@@ -5328,6 +5696,9 @@ function registerCommands() {
     })),
     { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
     { id: 'far-limit-off', keys: [], label: 'Depth limit: off', enabled: () => farLimit !== undefined, run: () => setFarLimit(undefined) },
+    { id: 'height-slice', keys: [], label: 'Height slice…', enabled: () => !heightButton.disabled, run: () => openHeightPanel(true) },
+    { id: 'height-slice-toggle', keys: [], label: 'Height slice: on / off (keeps its heights)', enabled: () => !!heightBand(), run: toggleHeightSlice },
+    { id: 'height-slice-reset', keys: [], label: 'Height slice: all heights', enabled: () => !!heightBand(), run: resetHeightSlice },
     { id: 'edl', keys: [], label: 'Eye-dome lighting (EDL) on / off', enabled: () => !!cloud, run: toggleEdl },
     { id: 'ssao', keys: [], label: 'Ambient occlusion (SSAO) on / off', enabled: () => !!cloud, run: toggleSsao },
     { id: 'points-smaller', keys: [], label: 'Points: smaller', run: () => display.set({ pointSize: stepPointSize(display.get().pointSize, -1) }) },
