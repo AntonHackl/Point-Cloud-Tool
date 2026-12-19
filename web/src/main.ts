@@ -45,6 +45,7 @@ import { connectedPart } from './connected'
 import { findPartsPerInstance, findStrayParts, STRAY_GAP } from './stray-parts'
 import type { GroupParts } from './connected'
 import type { StrayParts } from './stray-parts.worker'
+import { findTouching, TOUCH_REACH, type TouchingResult } from './touching'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
@@ -89,6 +90,7 @@ const focusButton = element<HTMLButtonElement>('focus-mode')
 const strayPartsRow = element('stray-parts')
 const strayPartsCount = element('stray-parts-count')
 const selectStrayPartsButton = element<HTMLButtonElement>('select-stray-parts')
+const nextStrayPartButton = element<HTMLButtonElement>('next-stray-part')
 const classToggles = element('class-toggles')
 const undoButton = element<HTMLButtonElement>('undo-move')
 const redoButton = element<HTMLButtonElement>('redo-move')
@@ -123,6 +125,7 @@ const plotButton = element<HTMLButtonElement>('plot-button')
 /** The plot list as last loaded, for the command search and the start plot. */
 let plotList: PlotList | undefined
 const actionBar = element('action-bar')
+const touchBar = element('touch-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
@@ -372,10 +375,19 @@ type StraySearch = {
   edits: InstanceEdits
   controller: AbortController
   result?: StrayParts
+  /** The stray part last selected on its own (`selectNextStrayPart`), counted largest first. */
+  part?: number
   /** How many stray points can be selected now, for the selectability revision it was counted at. */
   inView?: { revision: number; points: Uint32Array }
 }
 let strayCache: StraySearch | undefined
+/**
+ * The instances that touch the selection, for Move to. The search starts a moment after the
+ * selection or the labels last changed, never during a brush stroke, and is keyed on both.
+ */
+let touchSearch: { key: string; controller: AbortController; timer: number; result?: TouchingResult } | undefined
+/** How long the selection must stay the same before the touching instances are searched. */
+const TOUCH_DELAY = 250
 /** The instances of the edited field that fall apart, for the review list; searched a moment after the labels change. */
 /** Stray parts with fewer points than this are marked quietly in the review list. */
 const STRAY_MARKED = 50
@@ -519,6 +531,7 @@ try {
   })
   focusButton.addEventListener('click', cycleFocus)
   selectStrayPartsButton.addEventListener('click', selectStrayParts)
+  nextStrayPartButton.addEventListener('click', selectNextStrayPart)
   element('neighbour-list').addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
     if (!row || !activeEdits) return
@@ -611,10 +624,12 @@ try {
     if (row) chooseClass(Number(row.dataset.group), event.shiftKey)
   })
   editClassesButton.addEventListener('click', editClasses)
-  actionBar.addEventListener('click', event => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
-    if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
-  })
+  for (const bar of [actionBar, touchBar]) {
+    bar.addEventListener('click', event => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
+      if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
+    })
+  }
   previousTreeButton.addEventListener('click', () => stepReview(-1))
   nextTreeButton.addEventListener('click', () => stepReview(1))
   markReviewedButton.addEventListener('click', markReviewed)
@@ -1317,7 +1332,7 @@ function renderUi() {
   editClassesButton.disabled = busy || !activeEdits
   renderNoInstanceField()
   reviewControls()
-  renderActionBar(actionBar, actionModel())
+  renderActionBar(actionBar, actionModel(), touchBar)
   renderHint()
 }
 
@@ -1350,6 +1365,16 @@ function actionModel(): ActionBarModel {
         color: (edits.instances.get(group)?.color ?? GREY) as [number, number, number],
         key: String(index + 1),
       })),
+      touching: touchingSelection()?.touches.flatMap(({ group, touching }) => {
+        const instance = edits.instances.get(group)
+        if (!instance) return []
+        const neighbour = neighbours.slice(0, NEIGHBOUR_KEYS).findIndex(entry => entry.group === group)
+        return [{
+          group, label: instance.label, color: (instance.color ?? GREY) as [number, number, number],
+          touching, of: selectedCount(), reach: TOUCH_REACH, about: touchSearch?.result?.sampled,
+          key: neighbour < 0 ? undefined : String(neighbour + 1),
+        }]
+      }),
     }
   }
   if (mode === 'instances' && activeGroup) {
@@ -1357,6 +1382,49 @@ function actionModel(): ActionBarModel {
     if (label !== undefined) return { kind: 'instance', label, count: groupCount(edits, activeGroup) }
   }
   return { kind: 'hidden' }
+}
+
+/**
+ * The instances that touch the selection, once the search for the current selection and labels
+ * is done; until then none. Starts the search when either changed.
+ */
+function touchingSelection() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  if (mode !== 'instances' || !edits || !positions || !cloud || activeField === undefined || !selectedCount()) {
+    stopTouchSearch()
+    return undefined
+  }
+  const key = [cloud.id, activeField, viewport.selectionRevision, editRevision].join(':')
+  if (touchSearch?.key === key) return touchSearch.result
+  stopTouchSearch()
+  const controller = new AbortController()
+  const search = { key, controller, timer: 0, result: undefined as TouchingResult | undefined }
+  const start = () => {
+    if (controller.signal.aborted) return
+    // A stroke still changes the selection: wait for it to end.
+    if (brush.active || drafting()) {
+      search.timer = window.setTimeout(start, TOUCH_DELAY)
+      return
+    }
+    void findTouching(positions, edits.groups, viewport.lassoSelection(), controller.signal).then(result => {
+      if (controller.signal.aborted || touchSearch !== search) return
+      search.result = result
+      renderActionBar(actionBar, actionModel(), touchBar)
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }
+  search.timer = window.setTimeout(start, TOUCH_DELAY)
+  touchSearch = search
+  return undefined
+}
+
+function stopTouchSearch() {
+  if (!touchSearch) return
+  touchSearch.controller.abort()
+  window.clearTimeout(touchSearch.timer)
+  touchSearch = undefined
 }
 
 /** What the selection is made of, for the action bar. */
@@ -1849,6 +1917,16 @@ function renderStrayParts() {
   const result = strayCache.result
   strayPartsRow.hidden = !result?.count
   selectStrayPartsButton.disabled = !canSelectStrayParts()
+  // With several parts, a button takes them one at a time and names the part it takes next.
+  nextStrayPartButton.hidden = !result || result.count < 2
+  nextStrayPartButton.disabled = !canSelectStrayParts()
+  if (result && result.count >= 2) {
+    const next = nextStrayPart(strayCache)
+    const size = result.starts[next + 1] - result.starts[next]
+    nextStrayPartButton.textContent = 'Part ' + (next + 1) + ' of ' + counts.format(result.count) + ' ›'
+    nextStrayPartButton.title = 'Select stray part ' + (next + 1) + ' alone (' + counts.format(size) + (size === 1 ? ' point' : ' points')
+      + ', the parts go largest first) and frame it with its surroundings, so the row above the bar names the instances it touches'
+  }
   if (result?.count) {
     const inView = strayPointsInView().length
     strayPartsCount.textContent = counts.format(result.count) + (result.count === 1 ? ' stray part' : ' stray parts')
@@ -1891,6 +1969,55 @@ function selectStrayParts() {
   recordSelection(previous, 'Selected stray parts', draft)
   if (hidden) notify('Selected the ' + counts.format(points.length) + ' stray points in view; ' + counts.format(hidden)
     + ' more are hidden or outside the area.')
+}
+
+/** The stray part `selectNextStrayPart` takes next: the first, or the one after the last it took. */
+function nextStrayPart(cache: StraySearch | undefined) {
+  const count = cache?.result?.count ?? 0
+  return cache?.part === undefined || !count ? 0 : (cache.part + 1) % count
+}
+
+/** Half the side of the smallest box a stray part is framed in, so its surroundings show too. */
+const STRAY_FRAME = 4
+
+/**
+ * Selects one stray part, the next one largest first, and frames it with its surroundings: a
+ * stray part may be the instance's own stem section below a gap or a piece of another tree, and
+ * the row above the bar then names the instances that part alone touches.
+ */
+function selectNextStrayPart() {
+  const cache = strayCache
+  const result = cache?.result
+  const label = activeEdits?.instances.get(activeGroup)?.label
+  if (!cache || !result?.count || label === undefined || !canSelectStrayParts()) return
+  const part = nextStrayPart(cache)
+  cache.part = part
+  const all = result.parts.subarray(result.starts[part], result.starts[part + 1])
+  const points = all.filter(point => viewport.canSelect(point))
+  const name = 'stray part ' + (part + 1) + ' of ' + counts.format(result.count)
+  if (!points.length) {
+    notify('The ' + counts.format(all.length) + ' points of ' + name + ' are hidden or outside the area.')
+    renderStrayParts()
+    return
+  }
+  pickRequest++
+  segmenter?.finish()
+  const previous = selectionNow()
+  const draft: StepDraft = {
+    kind: 'other', reason: name + ' of instance ' + label + ' (' + STRAY_GAP + ' m gap)',
+    mode: 'replace', start: Date.now(),
+  }
+  showLassoCount(viewport.setSelection(points))
+  recordSelection(previous, 'Selected ' + name, draft)
+  const box = viewport.selectionBox()
+  if (box) {
+    const min = [0, 1, 2].map(axis => Math.min(box.min[axis], (box.min[axis] + box.max[axis]) / 2 - STRAY_FRAME))
+    const max = [0, 1, 2].map(axis => Math.max(box.max[axis], (box.min[axis] + box.max[axis]) / 2 + STRAY_FRAME))
+    viewport.frameBox(min, max)
+  }
+  renderStrayParts()
+  if (points.length < all.length) notify('Selected the ' + counts.format(points.length) + ' points of ' + name + ' in view; '
+    + counts.format(all.length - points.length) + ' more are hidden or outside the area.')
 }
 
 /** Moves the selected points to an instance, as with Move to… and a click on it. */
@@ -4581,6 +4708,10 @@ function registerCommands() {
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || isolatesInstance()) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
     { id: 'select-stray-parts', keys: [], label: 'Select the stray parts of the instance', enabled: canSelectStrayParts, run: selectStrayParts },
+    {
+      id: 'select-next-stray-part', keys: [], label: 'Select the next stray part of the instance alone',
+      enabled: () => canSelectStrayParts() && (strayCache?.result?.count ?? 0) >= 2, run: selectNextStrayPart,
+    },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
     { id: 'peek', keys: ['v'], label: 'Peek: hold to see the colors under the selection', enabled: () => selectedCount() > 0 && !peeking, run: () => setPeek(true) },
     { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },

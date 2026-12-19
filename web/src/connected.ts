@@ -1,3 +1,6 @@
+/** The gap, in metres, at which an instance falls apart into parts for the review list and Select stray parts. */
+export const STRAY_GAP = 0.5
+
 /**
  * The part of a label that hangs together, for the Wand's connected mode: from the clicked
  * point, every point of the same group that can be reached in steps across gaps of about
@@ -63,6 +66,34 @@ export function connectedParts(positions: ArrayLike<number>, gap: number) {
     return label
   })
   return { labels: pointLabels, sizes }
+}
+
+/**
+ * The parts of an instance other than its largest (`connectedParts` labels and sizes; ties keep
+ * the part with the earliest point), for the instance's point `indices`. `points` holds all of
+ * them in plot order; `parts` holds them again part by part, largest first, part `k` running
+ * from `starts[k]` to `starts[k + 1]`, each in plot order.
+ */
+export function strayParts(labels: ArrayLike<number>, sizes: readonly number[], indices: ArrayLike<number>) {
+  let largest = 0
+  for (let part = 1; part < sizes.length; part++) {
+    if (sizes[part] > sizes[largest]) largest = part
+  }
+  const order = sizes.map((_, part) => part).filter(part => part !== largest).sort((a, b) => sizes[b] - sizes[a] || a - b)
+  const rank = new Int32Array(sizes.length).fill(-1)
+  order.forEach((part, k) => { rank[part] = k })
+  const starts = new Uint32Array(order.length + 1)
+  for (let k = 0; k < order.length; k++) starts[k + 1] = starts[k] + sizes[order[k]]
+  const next = starts.slice(0, order.length)
+  const points = new Uint32Array(starts[order.length])
+  const parts = new Uint32Array(points.length)
+  for (let index = 0, taken = 0; index < labels.length; index++) {
+    const k = rank[labels[index]]
+    if (k < 0) continue
+    points[taken++] = indices[index]
+    parts[next[k]++] = indices[index]
+  }
+  return { count: order.length, points, parts, starts }
 }
 
 /** Bins the candidate points once, then labels cubes by flooding from a starting cube. */

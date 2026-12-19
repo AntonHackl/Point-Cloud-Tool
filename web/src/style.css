@@ -332,12 +332,18 @@ kbd {
   background: var(--raised);
   box-shadow: 0 6px 20px rgb(0 0 0 / .45);
 }
+/* The instances the selection touches, above the bar: one line high whether found or being found. */
+.touch-bar { min-height: calc(2rem + 10px); padding: 4px 5px; }
 .action-count { padding: 0 .4rem; color: var(--selection); font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .action-label { padding-left: .2rem; color: var(--muted); font-size: .85rem; }
 .action-separator { width: 1px; align-self: stretch; background: var(--line); }
 .action-class { padding: .3rem .55rem; }
 .makeup-all { display: inline-flex; align-items: center; gap: .35rem; color: var(--muted); font-size: .85rem; white-space: nowrap; }
 .action-class[data-focus="true"] { border-color: var(--selection); }
+.action-class[data-touch="true"] { white-space: nowrap; }
+.touch-count { color: var(--muted); font-size: .85em; font-variant-numeric: tabular-nums; }
+/* A suggestion that few selected points touch (WEAK_TOUCH) is a guess: faint, with a dashed border. */
+.action-class[data-weak="true"] { opacity: .6; border-style: dashed; }
 .makeup-toggle { padding: .2rem .5rem; color: var(--muted); font-size: .85rem; white-space: nowrap; }
 .makeup-toggle[data-warning="true"] { color: #ffd08a; border-color: #7a5a2a; background: #33291c; }
 .makeup-list { order: -1; flex-basis: 100%; display: grid; grid-template-columns: minmax(0, 24rem); justify-content: center; gap: 3px; max-height: 40vh; overflow: auto; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
