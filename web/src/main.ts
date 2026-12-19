@@ -3259,7 +3259,10 @@ function renderReview() {
       marker.textContent = counts.format(split.stray) + ' stray'
       marker.title = (split.parts - 1) + (split.parts === 2 ? ' stray part' : ' stray parts') + ', '
         + counts.format(split.stray) + (split.stray === 1 ? ' point' : ' points') + ' outside the largest connected part ('
-        + STRAY_GAP + ' m cubes). Select the instance, then Select stray parts.'
+        + STRAY_GAP + ' m cubes). ' + (split.stray < STRAY_MARKED
+        ? 'Grey: fewer than ' + STRAY_MARKED + ' points, often a few lone points of the tree itself.'
+        : 'Orange: ' + STRAY_MARKED + ' points or more, which may be a piece of another tree, or the tree\u2019s own stem below a gap.')
+        + ' Select the instance, then Select stray parts or take the parts one at a time.'
       label.append(marker)
     }
     if (missing) {
@@ -3269,7 +3272,8 @@ function renderReview() {
       if (missing.points < STRAY_MARKED) marker.dataset.minor = 'true'
       marker.textContent = '+' + counts.format(missing.points)
       marker.title = counts.format(missing.points) + (missing.points === 1 ? ' point' : ' points') + ' of stem, branches or another class of instance points have no instance and touch this one most ('
-        + (missing.parts === 1 ? '1 part' : missing.parts + ' parts') + '). Select the instance, then Select under No instance in Neighbours.'
+        + (missing.parts === 1 ? '1 part' : missing.parts + ' parts') + ').' + (missing.points < STRAY_MARKED ? ' Grey: fewer than ' + STRAY_MARKED + ' points.' : '')
+        + ' Select the instance, then Select under No instance in Neighbours.'
       label.append(marker)
     }
     if (stemCheck) {
