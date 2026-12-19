@@ -112,6 +112,7 @@
       <div class="tools">
         <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>
+        <button id="rectangle" type="button" aria-pressed="false" aria-keyshortcuts="Q" title="Drag to select a rectangle; Shift adds, Ctrl removes (Q)" disabled>Rectangle <kbd aria-hidden="true">Q</kbd></button>
         <button id="brush" type="button" aria-pressed="false" aria-keyshortcuts="B" title="Paint into the selection; Ctrl+drag erases, Shift+scroll changes the size (B)" disabled>Brush <kbd aria-hidden="true">B</kbd></button>
         <label id="brush-size" class="brush-size" title="Brush size (Shift+scroll, or [ and ])" hidden>
           <span>Size</span>
@@ -123,7 +124,18 @@
           <span>Scan</span>
           <select id="segment-domain" aria-label="Scan type for Segment"></select>
         </label>
-        <button id="wand" type="button" aria-pressed="false" aria-keyshortcuts="W" title="Click a point to select every point with its label: the whole class, or the whole instance. Shift+click adds, Ctrl+click removes (W)" disabled>Wand <kbd aria-hidden="true">W</kbd></button>
+        <button id="wand" type="button" aria-pressed="false" aria-keyshortcuts="W" title="Click a point to select by its label: the whole class or instance, or only the part connected to the point (Takes, next to the button). Shift+click adds, Ctrl+click removes (W)" disabled>Wand <kbd aria-hidden="true">W</kbd></button>
+        <label id="wand-reach" class="brush-size" title="What a Wand click selects: every point with the label, or only the part of it connected to the point clicked, across gaps up to the size chosen" hidden>
+          <span>Takes</span>
+          <select id="wand-reach-select" aria-label="What the Wand selects">
+            <option value="all">the whole label</option>
+            <option value="0.1">connected, gap 0.1 m</option>
+            <option value="0.2">connected, gap 0.2 m</option>
+            <option value="0.3">connected, gap 0.3 m</option>
+            <option value="0.5">connected, gap 0.5 m</option>
+            <option value="1">connected, gap 1 m</option>
+          </select>
+        </label>
         <label id="far-limit" class="brush-size" title="How far the lasso and brush reach. Points beyond are not drawn or selected. Alt+scroll changes it." hidden>
           <span>Depth</span>
           <input id="far-limit-slider" type="range" min="0" max="1000" step="1" aria-label="Depth limit">
@@ -228,6 +240,7 @@
         <div id="action-bar" class="action-bar" role="toolbar" aria-label="Edit the selection" hidden></div>
       </div>
       <p id="hint" class="hint"></p>
+      <div id="hover-label" class="hover-label" aria-hidden="true" hidden></div>
       <div id="frame-rate" class="frame-rate" hidden>
         <p id="gpu-name" class="gpu-name"></p>
         <p id="frame-rate-label"></p>

@@ -46,4 +46,12 @@ corners: Array<[number, number]>, } | { "kind": "brush",
 /**
  * Each dab's centre and radius, in CSS pixels of the view.
  */
-dabs: Array<[number, number, number]>, } | { "kind": "instance", field: number, label: string, } | { "kind": "commit", commit: number, } | { "kind": "other", reason?: string, });
+dabs: Array<[number, number, number]>, } | { "kind": "instance", field: number, label: string, 
+/**
+ * The largest gap between points the connected part bridged, in metres.
+ */
+gap?: number, 
+/**
+ * The index of the point clicked, which the connected part grew from.
+ */
+seed?: number, } | { "kind": "commit", commit: number, } | { "kind": "other", reason?: string, });

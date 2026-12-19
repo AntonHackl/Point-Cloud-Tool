@@ -1,5 +1,5 @@
 import './style.css'
-import { renderActionBar, type Action, type ActionBarModel } from './action-bar'
+import { renderActionBar, type Action, type ActionBarModel, type Makeup, type MakeupEntry } from './action-bar'
 import { buffer, cloudUrl, request } from './api'
 import { decodeRanges, encodeRanges } from './area'
 import { AreaHistory, movesFirst } from './area-history'
@@ -41,12 +41,15 @@ import { Viewport } from './viewport'
 import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
+import { connectedPart } from './connected'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
 /** `?debug` in the URL shows the frame rate and, in the Segment tool, the prepared tiles and the click window. */
 const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
+/** What a Wand click takes: `all` for the whole label, else the gap in metres its connected part may bridge. */
+const WAND_REACH = 'point-cloud-tool:wand-reach'
 const NO_POINTS = new Uint32Array(0)
 const LASSO_NAMES: Record<SelectionOp, string> = { replace: 'Lasso', add: 'Lasso +', subtract: 'Lasso −' }
 const SEGMENT_NAMES: Record<SelectionOp, string> = { replace: 'Segment', add: 'Segment +', subtract: 'Segment −' }
@@ -64,10 +67,12 @@ const instanceField = element<HTMLSelectElement>('instance-field')
 const tabs = { semantic: element<HTMLButtonElement>('tab-semantic'), instances: element<HTMLButtonElement>('tab-instances') }
 const classList = element('class-list')
 const lassoButton = element<HTMLButtonElement>('lasso')
+const rectangleButton = element<HTMLButtonElement>('rectangle')
 const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
 const brushButton = element<HTMLButtonElement>('brush')
 const segmentButton = element<HTMLButtonElement>('segment')
 const wandButton = element<HTMLButtonElement>('wand')
+const wandReach = element<HTMLSelectElement>('wand-reach-select')
 const segmentDomain = element<HTMLSelectElement>('segment-domain')
 const brushSize = element<HTMLLabelElement>('brush-size')
 const brushSizeSlider = element<HTMLInputElement>('brush-size-slider')
@@ -111,6 +116,7 @@ const actionBar = element('action-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
+const hoverLabel = element('hover-label')
 const tutorial = new TutorialPanel({
   section: element('tutorial'),
   segmentWorks: () => segmenter?.state.get().service !== 'off',
@@ -175,12 +181,16 @@ function editingFor(field: number) {
 }
 
 type SelectionState = {
-  /** The Lasso tool is on. */
+  /** The Lasso or the Rectangle tool is on. */
   tool: boolean
+  /** The Rectangle tool is the one on. */
+  rectangleTool?: boolean
   /** Corners of the polygon being drawn, 0 when none. */
   corners: number
   /** How the polygon being drawn, or the next one, changes the selection. */
   op: SelectionOp
+  /** A press in the Rectangle tool is being dragged into a rectangle. */
+  rectangle?: boolean
   /** Selected points. */
   count: number
   /** The Brush tool is on. */
@@ -192,7 +202,11 @@ type SelectionState = {
 }
 /** The point selection. The UI re-renders whenever it changes. */
 const selection = createStore<SelectionState>({ tool: false, corners: 0, op: 'replace', count: 0, brush: false, erasing: false, brushRadius: 0 })
+/** The Lasso or the Rectangle tool is on: both draw outlines that select through the depth of the view. */
 const lassoTool = () => selection.get().tool
+const rectangleTool = () => !!selection.get().rectangleTool
+/** The Lasso tool itself, which draws polygons. */
+const polygonTool = () => lassoTool() && !rectangleTool()
 const brushTool = () => selection.get().brush
 const drafting = () => selection.get().corners > 0
 const selectedCount = () => selection.get().count
@@ -287,6 +301,11 @@ let historyShown = ''
 let activeField: number | undefined
 /** The class or instance selected in the view, or 0. */
 let activeGroup = 0
+/** Whether the action bar lists what the selection is made of. */
+let makeupOpen = false
+/** The make-up list shows every class or instance, not only the largest few. */
+let makeupAll = false
+let makeupCache: { key: string; entries: MakeupEntry[] } | undefined
 let mode: EditMode = 'semantic'
 const modeFields = new Map<EditMode, string>()
 let classCatalog: LabelEntry[] = []
@@ -306,6 +325,8 @@ let groupRequest = 0
 let pickRequest = 0
 /** The pick of a click that will change the selection (Wand, or a click on a class or instance), while it runs. */
 let selectionPick: Promise<unknown> | undefined
+/** The last plain Wand click, while its selection stands, so a change of Takes can take it again. */
+let lastWand: { edits: InstanceEdits; field: number; point: number; result: Uint32Array } | undefined
 
 /** Tracks a pick that will change the selection, so keys pressed meanwhile wait for it. */
 function trackPick<T>(pick: Promise<T>): Promise<T> {
@@ -380,7 +401,10 @@ try {
       showLassoCount(viewport.applyLasso(path, op))
       recordSelection(previous, LASSO_NAMES[op], draft)
     },
-    change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
+    change: ({ tool, shape, corners, op, rectangle }) => selection.set({ tool, rectangleTool: tool && shape === 'rectangle', corners, op, rectangle }),
+    dragWhileDrafting: () => toasts.show('The view stays still while a polygon is open. Finish it (Enter or double-click) '
+      + 'or cancel it (right-click) to move the view.', { kind: 'lasso-drag' }),
+    rectangleTooThin: () => toasts.show('The rectangle had no width, so the selection stays as it was.', { kind: 'lasso-drag' }),
   })
   brush = new Brush(viewportContainer, {
     canStart: () => !!cloud && !opening && !pending() && !moveSelection,
@@ -442,13 +466,20 @@ try {
   // Whether SNAP runs decides how the Segment button looks; a plot opened meanwhile is prepared once it does.
   void segmenter.checkService()
   selection.subscribe(() => renderUi())
-  lassoButton.addEventListener('click', () => setTool(lassoTool() ? 'view' : 'lasso'))
+  lassoButton.addEventListener('click', () => setTool(polygonTool() ? 'view' : 'lasso'))
+  rectangleButton.addEventListener('click', () => setTool(rectangleTool() ? 'view' : 'rectangle'))
   brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
   wandButton.addEventListener('click', () => setTool(wandTool() ? 'view' : 'wand'))
+  wandReach.value = readWandReach()
+  wandReach.addEventListener('change', () => setWandReach(wandReach.value))
   brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   farLimitSlider.addEventListener('input', () => setFarLimit(farLimitAt(Number(farLimitSlider.value), viewport.farRange())))
+  viewportContainer.addEventListener('pointermove', hoverMoved)
+  for (const type of ['pointerleave', 'pointerdown', 'wheel'] as const) viewportContainer.addEventListener(type, hideHover, { passive: true })
+  window.addEventListener('keydown', hideHover)
   viewport.onViewChange = () => {
+    hideHover()
     renderFarLimit()
     if (cloud && !opening) cameraSaver.markDirty()
   }
@@ -1149,7 +1180,8 @@ function renderUi() {
   tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
   tabs.instances.disabled = !loaded
   pivotCrosshair.hidden = !loaded || drafting()
-  lassoButton.setAttribute('aria-pressed', String(lassoTool()))
+  lassoButton.setAttribute('aria-pressed', String(polygonTool()))
+  rectangleButton.setAttribute('aria-pressed', String(rectangleTool()))
   brushButton.setAttribute('aria-pressed', String(brushTool()))
   segmentButton.setAttribute('aria-pressed', String(segmentTool()))
   wandButton.setAttribute('aria-pressed', String(wandTool()))
@@ -1162,6 +1194,8 @@ function renderUi() {
     ? 'Click an object to select it, computed by SNAP; more clicks add missed parts (S)'
     : service === 'starting' ? 'Segment: SNAP is starting, ready in a few seconds (S)' : (segmentState?.serviceError ?? 'Segment is off') + ' (S)'
   segmentDomain.parentElement!.hidden = !segmentTool()
+  element('wand-reach').hidden = !wandTool()
+  wandReach.options[0].textContent = mode === 'semantic' ? 'the whole class' : 'the whole instance'
   if (segmentState && segmentDomain.value !== segmentState.domain) segmentDomain.value = segmentState.domain
   brushSize.hidden = !brushTool()
   farLimitControl.hidden = !lassoTool() && !brushTool()
@@ -1196,11 +1230,13 @@ function renderUi() {
     : ''
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
-  lassoButton.disabled = brushButton.disabled = segmentButton.disabled = wandButton.disabled = busy || !cloud
+  lassoButton.disabled = rectangleButton.disabled = brushButton.disabled = segmentButton.disabled = wandButton.disabled = busy || !cloud
   focusButton.disabled = busy || !activeEdits
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
   focusButton.hidden = mode !== 'instances'
+  // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
+  if (!selectedCount()) makeupOpen = makeupAll = false
   editClassesButton.disabled = busy || !activeEdits
   reviewControls()
   renderActionBar(actionBar, actionModel())
@@ -1217,10 +1253,19 @@ function actionModel(): ActionBarModel {
         const entry = activeClasses.get(label)
         return { group, name: entry?.name ?? 'Class ' + label, color: entry?.color ?? GREY, key: entry?.key }
       })
-      return { kind: 'classes', count: selectedCount(), classes, area: !!scope }
+      return { kind: 'classes', count: selectedCount(), classes, area: !!scope, makeup: makeupModel(), escLeavesTool: escLeavesTool() }
     }
+    const makeup = makeupModel()
+    // The instance in focus is not its own neighbour, so the bar offers it separately: lassoing a
+    // branch that a neighbour took and moving it back is the commonest fix.
+    const focusInstance = activeGroup ? edits.instances.get(activeGroup) : undefined
+    const allFocus = makeup?.entries.length === 1 && makeup.entries[0].group === activeGroup
     return {
-      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope,
+      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope, makeup,
+      escLeavesTool: escLeavesTool(),
+      focus: focusInstance && !allFocus
+        ? { group: activeGroup, label: focusInstance.label, color: focusInstance.color as [number, number, number] }
+        : undefined,
       neighbours: neighbours.slice(0, NEIGHBOUR_KEYS).map(({ group }, index) => ({
         group,
         label: edits.instances.get(group)?.label ?? '?',
@@ -1234,6 +1279,59 @@ function actionModel(): ActionBarModel {
     if (label !== undefined) return { kind: 'instance', label, count: groupCount(edits, activeGroup) }
   }
   return { kind: 'hidden' }
+}
+
+/** What the selection is made of, for the action bar. */
+function makeupModel(): Makeup | undefined {
+  const entries = selectionMakeup()
+  if (!entries.length) return undefined
+  // In Instances mode, points of other instances than the one in focus are worth a warning:
+  // a lasso through the depth of the view easily takes some of the trees behind it.
+  const focus = mode === 'instances' && activeGroup ? entries.find(entry => entry.group === activeGroup) : undefined
+  const missing = mode === 'instances' && activeGroup && !focus && activeEdits?.instances.has(activeGroup) ? labelName(activeGroup) : undefined
+  return { entries, noun: mode === 'semantic' ? 'classes' : 'instances', focus, open: makeupOpen, all: makeupAll, missing }
+}
+
+/** The selected points per class or instance, most first. */
+function selectionMakeup(): MakeupEntry[] {
+  const edits = activeEdits
+  if (!edits || !selectedCount()) return []
+  const key = [viewport.selectionRevision, editing.revision, activeField, mode, activeClasses.size].join(':')
+  if (makeupCache?.key === key) return makeupCache.entries
+  const entries = [...viewport.countSelected(edits.groups)].map(([group, count]): MakeupEntry => {
+    const label = edits.instances.get(group)?.label
+    const semantic = mode === 'semantic'
+    return {
+      group, count, name: labelName(group), unassigned: label === undefined,
+      color: (label === undefined ? GREY : semantic ? activeClasses.get(label)?.color ?? GREY : edits.instances.get(group)?.color ?? GREY) as [number, number, number],
+    }
+  }).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, undefined, { numeric: true }))
+  makeupCache = { key, entries }
+  return entries
+}
+
+/** The name of a class or instance of the edited field, for messages. */
+function labelName(group: number) {
+  const label = activeEdits?.instances.get(group)?.label
+  if (label === undefined) return mode === 'semantic' ? 'no class' : 'unassigned'
+  return mode === 'semantic' ? className(label) : 'Instance ' + label
+}
+
+/** Keeps only the selected points of one class or instance (`keep`), or takes them out. */
+function narrowSelection(group: number, keep: boolean) {
+  const edits = activeEdits
+  const field = activeField
+  if (!edits || field === undefined || !selectedCount() || opening || pending() || drafting()) return
+  const start = Date.now()
+  const previous = selectionNow()
+  const next = previous.filter(point => (edits.groups[point] === group) === keep)
+  showLassoCount(viewport.setSelection(next))
+  const label = edits.instances.get(group)?.label
+  const name = labelName(group)
+  recordSelection(previous, (keep ? 'Kept only ' : 'Removed ') + name, keep || label === undefined
+    ? { kind: 'other', reason: (keep ? 'kept only ' : 'removed ') + name, mode: keep ? 'replace' : 'subtract', start }
+    : { kind: 'instance', field, label: String(label), mode: 'subtract', start })
+  renderUi()
 }
 
 /**
@@ -1268,6 +1366,11 @@ function renderHint() {
   if (moveSelection) {
     title = 'Move'
     parts.push(['Click', 'the destination instance'], ['Esc', 'cancel'])
+  } else if (selection.get().rectangle || (rectangleTool() && drafting())) {
+    const { op } = selection.get()
+    title = op === 'add' ? 'Rectangle +' : op === 'subtract' ? 'Rectangle −' : 'Rectangle'
+    parts.push(['Release', op === 'add' ? 'add what it covers' : op === 'subtract' ? 'remove what it covers' : 'select what it covers'],
+      ['Right-click / Esc', 'cancel'])
   } else if (drafting()) {
     const { op } = selection.get()
     title = op === 'add' ? 'Lasso +' : op === 'subtract' ? 'Lasso −' : 'Lasso'
@@ -1287,21 +1390,26 @@ function renderHint() {
     }
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['S', 'back to view'])
   } else if (wandTool()) {
-    title = 'Wand'
+    const gap = wandGap()
+    title = gap === undefined ? 'Wand' : 'Wand · connected, gap ' + gap + ' m'
     const what = mode === 'semantic' ? 'class' : 'instance'
-    parts.push(['Click', 'select its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (mode === 'semantic' ? 'a class' : 'an instance')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
+    parts.push(['Click', gap === undefined ? 'select its ' + what : 'select the connected part of its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (gap === undefined ? (mode === 'semantic' ? 'a class' : 'an instance') : 'a connected part')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
       ['Scroll', 'zoom'], ['W', 'back to view'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
     parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['Esc', 'clear'], ['B', 'back to view'])
+  } else if (rectangleTool()) {
+    title = 'Rectangle'
+    parts.push(['Drag', 'select a rectangle'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
+      ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['Q / Esc', 'back to view'])
   } else if (lassoTool()) {
     title = 'Lasso'
     parts.push(['Click', 'start a polygon'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['X / Esc', 'back to view'])
   } else {
     title = 'View'
-    parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'], ['S', 'segment'],
+    parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['Q', 'rectangle'], ['B', 'brush'], ['S', 'segment'],
       ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot'], ...(currentOrigin() && !currentOrigin()!.changed ? [['Shift+A', 'done, next area']] : [])] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'], ['?', 'keys'])
     if (!markReviewedButton.disabled) parts.push(['Space', reviewRows.some(row => row.group === activeGroup) ? 'done, next' : 'start review'])
   }
@@ -1341,6 +1449,14 @@ function runAction(action: Action, group: number, quick = false) {
     case 'cut': return cutCommand()
     case 'cancel-move': return cancelMove()
     case 'neighbour': return moveSelectionTo(group, quick)
+    case 'makeup':
+      makeupOpen = !makeupOpen
+      return renderUi()
+    case 'makeup-more':
+      makeupAll = true
+      return renderUi()
+    case 'keep-only': return narrowSelection(group, true)
+    case 'drop': return narrowSelection(group, false)
   }
 }
 
@@ -1833,6 +1949,59 @@ function chooseClass(group: number, quick = false) {
   if (!activeEdits || opening || brush.active || !classCatalog.some(entry => entry.group === group)) return
   if (selectedCount() > 0) assignClass(group, quick)
   else showInstance(activeEdits, group)
+}
+
+/** How long the pointer rests on a point before its class or instance shows next to it, in ms. */
+const HOVER_DELAY = 350
+let hoverTimer: number | undefined
+let hoverRequest = 0
+
+/** Not while brushing, segmenting or drawing a polygon, where the label would be in the way. */
+const hoverAllowed = () => !!cloud && !opening && !brushTool() && !segmentTool() && !drafting() && !moveSelection
+
+/** Hides the label under the pointer, and waits for the pointer to rest on the view again. */
+function hoverMoved(event: PointerEvent) {
+  hideHover()
+  if (event.buttons || event.pointerType === 'touch' || !(event.target instanceof HTMLCanvasElement) || !hoverAllowed()) return
+  const { clientX: x, clientY: y } = event
+  hoverTimer = window.setTimeout(() => void showHover(x, y), HOVER_DELAY)
+}
+
+function hideHover() {
+  window.clearTimeout(hoverTimer)
+  hoverTimer = undefined
+  hoverRequest++
+  hoverLabel.hidden = true
+}
+
+/** Names the class (Semantic mode) or instance of the point under the resting pointer. */
+async function showHover(x: number, y: number) {
+  const edits = activeEdits
+  const request = ++hoverRequest
+  if (!edits || !hoverAllowed()) return
+  const point = await viewport.pickNear(x, y, 6)
+  if (request !== hoverRequest || point === undefined || edits !== activeEdits) return
+  const group = edits.groups[point]
+  const label = edits.instances.get(group)?.label
+  const entry = label === undefined || mode !== 'semantic' ? undefined : activeClasses.get(label)
+  const text = !group || label === undefined ? (mode === 'semantic' ? 'No class' : 'No instance')
+    : mode === 'semantic' ? entry?.name ?? 'Class ' + label : 'Instance ' + label
+  const color = (group ? (mode === 'semantic' ? entry?.color : edits.instances.get(group)?.color) : undefined) ?? GREY
+  const swatch = document.createElement('span')
+  swatch.className = 'class-swatch'
+  swatch.style.backgroundColor = hexColor(color as [number, number, number])
+  hoverLabel.replaceChildren(swatch, text)
+  if (entry?.key) {
+    const key = document.createElement('kbd')
+    key.textContent = entry.key
+    hoverLabel.append(key)
+  }
+  hoverLabel.hidden = false
+  // Below right of the pointer, or on its other side near the edges of the window.
+  const left = x + 14 + hoverLabel.offsetWidth > innerWidth ? x - 10 - hoverLabel.offsetWidth : x + 14
+  const top = y + 18 + hoverLabel.offsetHeight > innerHeight ? y - 10 - hoverLabel.offsetHeight : y + 18
+  hoverLabel.style.left = left + 'px'
+  hoverLabel.style.top = top + 'px'
 }
 
 /** Sends each group's color to the GPU: class colors in Semantic mode, label colors otherwise. */
@@ -2894,20 +3063,20 @@ function showInstance(edits: InstanceEdits, group: number) {
   renderUi()
 }
 
-/** Switches between the view and the Lasso, Brush, Segment and Wand tools. The selection stays either way. */
-function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment' | 'wand') {
-  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : wandTool() ? 'wand' : 'view'
+/** Switches between the view and the Lasso, Rectangle, Brush, Segment and Wand tools. The selection stays either way. */
+function setTool(tool: 'view' | 'lasso' | 'rectangle' | 'brush' | 'segment' | 'wand') {
+  const current = rectangleTool() ? 'rectangle' : lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : wandTool() ? 'wand' : 'view'
   if (tool === current) return
   if (tool !== 'view') {
     cancelMove()
     pickRequest++
   }
   wandOn = tool === 'wand'
-  lasso.setTool(tool === 'lasso')
+  lasso.setTool(tool === 'lasso' || tool === 'rectangle', tool === 'rectangle' ? 'rectangle' : 'polygon')
   brush.setTool(tool === 'brush')
   segmenter?.setTool(tool === 'segment')
   // The Segment tool and the Wand click like the view: the left button still rotates.
-  viewport.setLassoTool(tool === 'lasso' || tool === 'brush')
+  viewport.setLassoTool(tool === 'lasso' || tool === 'rectangle' || tool === 'brush')
   renderUi()
 }
 
@@ -2934,19 +3103,110 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
     const group = edits.groups[point]
     const label = group ? edits.instances.get(group)?.label : undefined
     if (label === undefined) return void notify('This point has no ' + what + '.')
-    const points = new Uint32Array(edits.count(group))
-    let count = 0
-    for (let index = 0; index < edits.groups.length; index++) if (edits.groups[index] === group) points[count++] = index
     const previous = selectionNow()
-    const next = op === 'replace' ? points.subarray(0, count) : op === 'add' ? union(previous, points.subarray(0, count)) : without(previous, points.subarray(0, count))
-    showLassoCount(viewport.setSelection(next))
-    const name = mode === 'semantic' ? className(label) : 'instance ' + label
-    recordSelection(previous, (op === 'add' ? 'Added ' : op === 'subtract' ? 'Removed ' : 'Selected ') + name,
-      { kind: 'instance', field, label: String(label), mode: op, start, view: viewport.stepView(), context: selectionContext() })
+    lastWand = applyWand(edits, field, point, op, previous, start) && op === 'replace' ? { edits, field, point, result: selectionNow() } : undefined
     renderUi()
   } catch (error) {
     if (serial === pickRequest) report(error)
   }
+}
+
+/**
+ * Selects by the Wand from a point: its whole label or the part connected to it, as Takes says,
+ * combined with `previous` by `op`. Returns whether it selected anything.
+ */
+function applyWand(edits: InstanceEdits, field: number, point: number, op: SelectionOp, previous: Uint32Array, start: number) {
+  const group = edits.groups[point]
+  const label = edits.instances.get(group)!.label
+  const gap = wandGap()
+  let taken: Uint32Array
+  if (gap !== undefined && viewport.positions) {
+    taken = connectedPart(viewport.positions, edits.groups, point, gap, candidate => viewport.canSelect(candidate))
+    if (!taken.length) return void notify('This point can’t be selected.')
+    // Say how much of the label the part is: in a dense class, "connected" can be nearly all of it.
+    let selectable = 0
+    for (let index = 0; index < edits.groups.length; index++) {
+      if (edits.groups[index] === group && viewport.canSelect(index)) selectable++
+    }
+    const share = selectable ? taken.length / selectable : 1
+    const whose = mode === 'semantic' ? className(label) : 'instance ' + label
+    toasts.show('Connected part: ' + counts.format(taken.length) + ' of ' + counts.format(selectable) + ' points of ' + whose
+      + (share >= 0.95 && taken.length < selectable ? ' (nearly all; a smaller gap takes less)' : share < 1 ? ' (' + Math.max(1, Math.round(share * 100)) + ' %)' : ' (all of it)'),
+      { kind: 'wand-part' })
+  } else {
+    const points = new Uint32Array(edits.count(group))
+    let count = 0
+    for (let index = 0; index < edits.groups.length; index++) {
+      if (edits.groups[index] === group && viewport.canSelect(index)) points[count++] = index
+    }
+    taken = points.subarray(0, count)
+  }
+  const next = op === 'replace' ? taken : op === 'add' ? union(previous, taken) : without(previous, taken)
+  showLassoCount(viewport.setSelection(next))
+  const name = (gap === undefined ? '' : 'part of ') + (mode === 'semantic' ? className(label) : 'instance ' + label)
+  recordSelection(previous, (op === 'add' ? 'Added ' : op === 'subtract' ? 'Removed ' : 'Selected ') + name,
+    { kind: 'instance', field, label: String(label), ...(gap === undefined ? {} : { gap, seed: point }), mode: op, start, view: viewport.stepView(), context: selectionContext() })
+  return true
+}
+
+/**
+ * After Takes changes, a selection that is still the last Wand click's is taken again with the
+ * new setting, so trying gaps needs no new click. Only for a plain click, which replaced the selection.
+ */
+function retakeWand() {
+  const last = lastWand
+  if (!last || !wandTool() || last.edits !== activeEdits || last.field !== activeField || opening || pending() || drafting()) return
+  if (!sameSelection(selectionNow(), last.result)) return
+  if (applyWand(last.edits, last.field, last.point, 'replace', selectionNow(), Date.now())) last.result = selectionNow()
+}
+
+/** The gap the Wand's connected part may bridge, in metres, or undefined when the Wand takes the whole label. */
+function wandGap() {
+  const gap = Number(wandReach.value)
+  return wandReach.value !== 'all' && gap > 0 ? gap : undefined
+}
+
+function readWandReach() {
+  try {
+    const value = localStorage.getItem(WAND_REACH)
+    if (value && [...wandReach.options].some(option => option.value === value)) return value
+  } catch {
+    // The Wand then takes the whole label, as before the connected mode existed.
+  }
+  return 'all'
+}
+
+function setWandReach(value: string) {
+  wandReach.value = value
+  try {
+    localStorage.setItem(WAND_REACH, value)
+  } catch {
+    // Remembered for this page only.
+  }
+  retakeWand()
+  renderUi()
+}
+
+/** Switches the Wand between the whole label and its connected part, with the gap used last. */
+function toggleWandReach() {
+  let connected = '0.3'
+  try {
+    connected = localStorage.getItem(WAND_REACH + '-gap') ?? connected
+  } catch {
+    // The default gap then.
+  }
+  if (wandGap() !== undefined) {
+    try {
+      localStorage.setItem(WAND_REACH + '-gap', wandReach.value)
+    } catch {
+      // Not remembered.
+    }
+    setWandReach('all')
+  } else {
+    setWandReach(connected)
+  }
+  notify(wandGap() === undefined ? 'The Wand takes the whole ' + (mode === 'semantic' ? 'class.' : 'instance.')
+    : 'The Wand takes the part connected to the point clicked, across gaps up to ' + wandGap() + ' m.')
 }
 
 /**
@@ -3595,6 +3855,11 @@ function stepBack() {
   else if (idleTransaction()) void commitTransaction()
 }
 
+/** Whether Escape, with a selection, leaves the tool rather than clearing the selection (see stepBack). */
+function escLeavesTool() {
+  return lassoTool() || segmentTool() || wandTool()
+}
+
 /** An open transaction whose applied steps changed no labels, which Escape closes. */
 function idleTransaction() {
   return !!editing.transaction && !editing.changesLabels && !pending()
@@ -3851,10 +4116,12 @@ function registerCommands() {
     },
     { id: 'discard-transaction', keys: [], label: 'Discard the open edit…', enabled: () => !!editing.transaction && !pending(), run: () => void discardTransaction() },
     { id: 'history', keys: [], label: 'History: show / hide', enabled: () => !!cloud, run: () => toggleHistory() },
-    { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
+    { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(polygonTool() ? 'view' : 'lasso') },
+    { id: 'rectangle', keys: ['q'], label: 'Rectangle tool on / off', enabled: () => !rectangleButton.disabled, run: () => setTool(rectangleTool() ? 'view' : 'rectangle') },
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
     { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => void toggleSegment() },
-    { id: 'wand', keys: ['w'], label: 'Wand on / off: a click selects a whole class or instance', enabled: () => !wandButton.disabled, run: () => setTool(wandTool() ? 'view' : 'wand') },
+    { id: 'wand', keys: ['w'], label: 'Wand on / off: a click selects a class or instance, or its connected part', enabled: () => !wandButton.disabled, run: () => setTool(wandTool() ? 'view' : 'wand') },
+    { id: 'wand-reach', keys: [], label: 'Wand: take the whole label / only the connected part', enabled: () => !!cloud, run: toggleWandReach },
     { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },

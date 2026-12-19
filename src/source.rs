@@ -136,11 +136,20 @@ pub enum StepKind {
         dabs: Vec<[f64; 3]>,
     },
     /// Every point of one label within the area: an instance as Merge takes it, or the
-    /// class or instance the Wand selects.
+    /// class or instance the Wand selects. With `gap`, only the part of the label connected
+    /// to the clicked point, as the Wand's connected mode takes it.
     Instance {
         #[ts(type = "number")]
         field: usize,
         label: String,
+        /// The largest gap between points the connected part bridged, in metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        gap: Option<f64>,
+        /// The index of the point clicked, which the connected part grew from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        seed: Option<u64>,
     },
     /// The points of a commit, as Revert takes them.
     Commit {
