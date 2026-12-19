@@ -53,7 +53,8 @@ export function formatChord(value: string, mac = isMac) {
 }
 
 const typingTarget = 'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea, [contenteditable]'
-const activatingControl = 'button, a[href], input, select, summary, [role="button"]'
+// A slider does nothing with Enter or Space, so the Depth slider doesn't keep Enter from finishing a polygon.
+const activatingControl = 'button, a[href], input:not([type="range"]), select, summary, [role="button"]'
 
 export class Commands {
   private readonly commands = new Map<string, Command>()
