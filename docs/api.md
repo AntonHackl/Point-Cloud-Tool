@@ -154,7 +154,7 @@ To evaluate a model of annotation errors against the errors annotators make, the
   - `snap`: a Segment object: its `clicks` (point and position, in order), the scan `domain`, the last mask's `score`, and the checkpoint `model` when the service reports it. Clicks are positive only.
   - `lasso`: the polygon's `corners` in CSS pixels of the view.
   - `brush`: each dab's centre and radius in CSS pixels, in order.
-  - `instance`: Merge selected every point of an instance (`field`, `label`) in the area.
+  - `instance`: every point of one label (`field`, `label`) in the area, as Merge or the Wand selects it. With `gap` and `seed`, only the part of the label connected to point `seed` across gaps up to about `gap` metres, as the Wand selects it when it takes the connected part.
   - `commit`: Revert selected the points of commit `commit`.
   - `other`: a change no tool explains, such as `reason: "restored"` when back, forward, or undo of the area put an earlier selection back and the points differ from when it was made.
 - `context`: what the lasso and the brush could select ([`SelectionContext`](../web/src/api-types/SelectionContext.ts)): how many points, the depth limit, points hidden with H or Shift+H, hidden classes, the instance in focus, and the area with its saved name and whether extend mode was on.
