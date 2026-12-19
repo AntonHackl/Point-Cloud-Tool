@@ -128,6 +128,12 @@ export class Editing {
   /** True when applied steps of the open transaction changed labels. */
   get changesLabels() { return this.appliedEdits().length > 0 }
 
+  /** The checkpoints committing the open transaction would drop: named commits that could be redone. */
+  get droppedCheckpoints(): Commit[] {
+    if (!this.open || !this.changesLabels) return []
+    return this.history.commits.slice(this.history.head).filter(commit => commit.name)
+  }
+
   /** The selection at the open transaction's cursor; undefined without one. */
   get view(): View | undefined {
     return this.open ? this.viewAt(this.open, this.open.cursor) : undefined

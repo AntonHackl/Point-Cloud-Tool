@@ -2358,18 +2358,31 @@ function clearSelectionStep() {
   recordSelection(previous, 'Cleared the selection')
 }
 
-/** Commits the open transaction with the message typed in its bar, or one made from its steps. */
-async function commitTransaction() {
+/**
+ * A commit drops the commits that could be redone, checkpoints among them: asks
+ * first when committing the open edits of `targets` would drop one.
+ */
+async function confirmDroppedCheckpoints(targets: readonly Editing[]) {
+  const dropped = targets.flatMap(target => target.droppedCheckpoints.map(commit => {
+    const field = target === editing ? undefined : cloud?.fields.find(field => field.id === target.field)?.name
+    return '“' + commit.name + '”' + (field ? ' (' + field + ')' : '')
+  }))
+  if (!dropped.length) return true
+  return askConfirm('Committing drops the commits you undid, including the checkpoint'
+    + (dropped.length > 1 ? 's ' : ' ') + dropped.join(', ') + '.', 'Commit', true)
+}
+
+/**
+ * Commits the open transaction with the message typed in its bar, or one made from its steps.
+ * `confirmed` when the caller already asked about dropped checkpoints.
+ */
+async function commitTransaction(confirmed = false) {
   const dataset = cloud
   const target = editing
   const open = target.transaction
   if (!dataset || opening || !open || pending()) return false
-  // A commit drops the commits that could be redone, checkpoints among them.
-  const dropped = editing.history.commits.slice(editing.history.head).filter(commit => commit.name)
-  if (dropped.length && editing.changesLabels) {
-    const names = dropped.map(commit => '“' + commit.name + '”').join(', ')
-    const sure = await askConfirm('Committing drops the commits you undid, including the checkpoint'
-      + (dropped.length > 1 ? 's ' : ' ') + names + '.', 'Commit', true)
+  if (!confirmed) {
+    const sure = await confirmDroppedCheckpoints([editing])
     if (!sure || cloud !== dataset || editing.transaction !== open || pending()) return false
   }
   try {
@@ -2522,9 +2535,11 @@ async function settleTransaction(what: string) {
   if (!open.length) return true
   const text = open.length === 1 ? 'The open edit is' : open.length + ' fields have open edits that are'
   if (!await askConfirm(text + ' not committed yet. Commit before ' + what + '?', 'Commit')) return false
+  // Every field's commit may drop checkpoints, not only the one in view.
+  if (!await confirmDroppedCheckpoints(open)) return false
   for (const other of open) {
     if (other === editing) {
-      if (!await commitTransaction()) return false
+      if (!await commitTransaction(true)) return false
     } else {
       try {
         if (!await other.commit(commitDrafts.get(other))) return false

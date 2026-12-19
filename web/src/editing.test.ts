@@ -188,6 +188,22 @@ describe('Editing', () => {
     ])
   })
 
+  it('names the checkpoints a commit of the open edit would drop', async () => {
+    const { editing, edit } = setup([1, 2], ['a', 'b'])
+    edit(points(0), 2, 'to b')
+    const { commit } = (await editing.commit(''))!
+    editing.name(commit!, 'first pass')
+    expect(editing.droppedCheckpoints).toEqual([])
+    await editing.undo('undo')
+    // Nothing to commit yet, so nothing is dropped.
+    expect(editing.droppedCheckpoints).toEqual([])
+    edit(points(1), 1, 'to a')
+    expect(editing.droppedCheckpoints.map(dropped => dropped.name)).toEqual(['first pass'])
+    await editing.commit('')
+    expect(editing.droppedCheckpoints).toEqual([])
+    expect(editing.history.commits.map(kept => kept.name)).toEqual([undefined])
+  })
+
   it('refuses a change to a group the viewer does not know', async () => {
     const { editing } = setup([1], ['a'], points(1, 0, 9, 1, 0, 1))
     editing.reset({ field: 0, head: 1, commits: [{ id: 3, message: 'odd', time: null, fields: [0], points: 1 }], transaction: null })
