@@ -301,6 +301,8 @@ let activeField: number | undefined
 let activeGroup = 0
 /** Whether the action bar lists what the selection is made of. */
 let makeupOpen = false
+/** The make-up list shows every class or instance, not only the largest few. */
+let makeupAll = false
 let makeupCache: { key: string; entries: MakeupEntry[] } | undefined
 let mode: EditMode = 'semantic'
 const modeFields = new Map<EditMode, string>()
@@ -1225,6 +1227,8 @@ function renderUi() {
   renderStrayParts()
   // While a move waits for its destination, the other instances keep their colors, so the target can be told apart.
   viewport.setDimOthers(!moveSelection)
+  // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
+  if (!selectedCount()) makeupOpen = makeupAll = false
   editClassesButton.disabled = busy || !activeEdits
   renderNoInstanceField()
   reviewControls()
@@ -1277,7 +1281,7 @@ function makeupModel(): Makeup | undefined {
   // In Instances mode, points of other instances than the one in focus are worth a warning:
   // a lasso through the depth of the view easily takes some of the trees behind it.
   const focus = mode === 'instances' && activeGroup ? entries.find(entry => entry.group === activeGroup) : undefined
-  return { entries, noun: mode === 'semantic' ? 'classes' : 'instances', focus, open: makeupOpen }
+  return { entries, noun: mode === 'semantic' ? 'classes' : 'instances', focus, open: makeupOpen, all: makeupAll }
 }
 
 /** The selected points per class or instance, most first. */
@@ -1430,6 +1434,9 @@ function runAction(action: Action, group: number, quick = false) {
     case 'neighbour': return moveSelectionTo(group, quick)
     case 'makeup':
       makeupOpen = !makeupOpen
+      return renderUi()
+    case 'makeup-more':
+      makeupAll = true
       return renderUi()
     case 'keep-only': return narrowSelection(group, true)
     case 'drop': return narrowSelection(group, false)

@@ -8,7 +8,7 @@ export type MakeupEntry = { group: number; name: string; color: Rgb; count: numb
  * What the selection is made of: one entry per class or instance, most first. `focus` is the
  * instance in focus, if the selection takes points of others too; `open` shows the list.
  */
-export type Makeup = { entries: MakeupEntry[]; noun: 'classes' | 'instances'; focus?: MakeupEntry; open: boolean }
+export type Makeup = { entries: MakeupEntry[]; noun: 'classes' | 'instances'; focus?: MakeupEntry; open: boolean; all?: boolean }
 
 /** What the bar offers, derived from the current selection. */
 export type ActionBarModel =
@@ -29,7 +29,7 @@ export type ActionBarModel =
   | { kind: 'move'; count: number }
 
 export type Action = 'assign' | 'neighbour' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others' | 'isolate' | 'cut'
-  | 'makeup' | 'keep-only' | 'drop'
+  | 'makeup' | 'makeup-more' | 'keep-only' | 'drop'
 
 const counts = new Intl.NumberFormat()
 
@@ -95,7 +95,7 @@ function selectionCount(total: number, makeup: Makeup | undefined) {
     items.push(all)
   }
   if (!makeup || makeup.entries.length < 2) return items
-  const { entries, noun, focus, open } = makeup
+  const { entries, noun, focus, open, all } = makeup
   const toggle = button('', 'makeup', undefined, {
     title: entries.map(entry => entry.name + ': ' + counts.format(entry.count)).join('\n'),
   })
@@ -116,7 +116,7 @@ function selectionCount(total: number, makeup: Makeup | undefined) {
   if (open) {
     const list = document.createElement('div')
     list.className = 'makeup-list'
-    for (const entry of entries.slice(0, MAKEUP_ROWS)) {
+    for (const entry of all ? entries : entries.slice(0, MAKEUP_ROWS)) {
       const row = document.createElement('div')
       row.className = 'makeup-row'
       const name = document.createElement('span')
@@ -131,10 +131,11 @@ function selectionCount(total: number, makeup: Makeup | undefined) {
       row.append(name, amount, only, drop)
       list.append(row)
     }
-    if (entries.length > MAKEUP_ROWS) {
-      const more = document.createElement('div')
-      more.className = 'muted'
-      more.textContent = 'and ' + (entries.length - MAKEUP_ROWS) + ' more'
+    if (entries.length > MAKEUP_ROWS && !all) {
+      const more = button('Show ' + (entries.length - MAKEUP_ROWS) + ' more', 'makeup-more', undefined, {
+        title: 'List every ' + (noun === 'classes' ? 'class' : 'instance') + ' in the selection',
+      })
+      more.className = 'makeup-more'
       list.append(more)
     }
     items.push(list)
