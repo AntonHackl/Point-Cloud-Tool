@@ -66,11 +66,21 @@ describe('EditQueue', () => {
     queue.push({ kind: 'undo', commit: 1 })
     expect(await queue.flush()).toBe(true)
     expect(queue.state.get().savedAt).toBeDefined()
-    await vi.advanceTimersByTimeAsync(0)
     queue.push({ kind: 'redo', commit: 1 })
     expect(await queue.flush()).toBe(false)
     expect(onRejected).toHaveBeenCalledWith('Another tab or window changed this plot.', true)
     expect(queue.state.get()).toMatchObject({ pending: 0, retrying: false, savedAt: undefined })
+  })
+
+  it('sends an edit queued as soon as the queue was stored', async () => {
+    const send = vi.fn<SendEdit>().mockResolvedValue(undefined)
+    const queue = new EditQueue(vi.fn(), send)
+    queue.reset('/edits', 0)
+    queue.push({ kind: 'undo', commit: 1 })
+    expect(await queue.flush()).toBe(true)
+    queue.push({ kind: 'redo', commit: 1 })
+    expect(await queue.flush()).toBe(true)
+    expect(send).toHaveBeenCalledTimes(2)
   })
 
   it('ignores results that arrive after a reset', async () => {

@@ -130,7 +130,10 @@ export class EditQueue {
     })()
     this.running = task
     void task.finally(() => {
-      if (this.running === task) this.running = undefined
+      if (this.running !== task) return
+      this.running = undefined
+      // An edit queued after the loop's last check but before this ran.
+      if (this.queue.length && generation === this.generation) void this.run()
     })
     return task
   }
