@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { instanceClasses, touchingOrphans } from './orphans'
+import { instanceClasses, orphansPerGroup, touchingOrphans } from './orphans'
 
 describe('instanceClasses', () => {
   it('takes the classes most of whose points belong to an instance', () => {
@@ -19,6 +19,33 @@ describe('instanceClasses', () => {
     const classes = new Array(200).fill(1)
     const instances = new Array(200).fill(5)
     expect([...instanceClasses(classes, instances, Uint8Array.of(1, 0))]).toEqual([0, 0])
+  })
+})
+
+describe('orphansPerGroup', () => {
+  it('gives each part of the orphans to the instance that touches it most', () => {
+    const xyz: number[] = []
+    const groups: number[] = []
+    const orphan: number[] = []
+    const add = (x: number, y: number, z: number, group: number, isOrphan = false) => {
+      xyz.push(x, y, z)
+      groups.push(group)
+      orphan.push(isOrphan ? 1 : 0)
+    }
+    // Two stems 3 m apart (groups 1 and 2); a section of stem 1 with no instance (group 0);
+    // a lump of orphans 10 m away from both.
+    for (let z = 0; z <= 2; z += 0.1) add(0, 0, z, 1)
+    for (let z = 2.1; z <= 3; z += 0.1) add(0, 0, z, 0, true)
+    for (let z = 3.1; z <= 5; z += 0.1) add(0, 0, z, 1)
+    for (let z = 0; z <= 5; z += 0.1) add(3, 0, z, 2)
+    for (let x = 10; x <= 10.3; x += 0.1) add(x, 10, 1, 0, true)
+    const unassigned = Uint8Array.of(1, 0, 0)
+    const found = orphansPerGroup(new Float32Array(xyz), groups, Uint8Array.from(orphan), unassigned, 0.5)
+    expect(found).toEqual([{ group: 1, points: 9, parts: 1 }])
+  })
+
+  it('finds nothing without orphans', () => {
+    expect(orphansPerGroup(new Float32Array([0, 0, 0]), [1], Uint8Array.of(0), Uint8Array.of(1, 0), 0.5)).toEqual([])
   })
 })
 

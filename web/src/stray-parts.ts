@@ -2,7 +2,8 @@ import type { StrayInput, StrayParts } from './stray-parts.worker'
 import { STRAY_GAP, type GroupParts } from './connected'
 import type { PartsInput } from './instance-parts.worker'
 import type { OrphanInput } from './orphans.worker'
-import { ORPHAN_GAP } from './orphans'
+import { ORPHAN_GAP, type GroupOrphans } from './orphans'
+import type { InstanceOrphansInput } from './instance-orphans.worker'
 
 export { STRAY_GAP }
 
@@ -153,4 +154,30 @@ export async function findOrphans(
     classes.add(classGroups[near[at]])
   })
   return { points, classes: [...classes] }
+}
+
+/**
+ * For the review list: the orphan points of the whole plot, each connected part given to the
+ * instance that touches it most (orphans.ts), found off the UI thread. `orphan` flags the
+ * orphan points, `unassigned` the groups that hold no instance.
+ */
+export async function findOrphansPerInstance(
+  positions: Float32Array, groups: Uint32Array, orphan: Uint8Array, unassigned: Uint8Array, signal: AbortSignal,
+) {
+  const worker = new Worker(new URL('./instance-orphans.worker.ts', import.meta.url), { type: 'module' })
+  // Copies, so later edits of the labels don't race the search.
+  const input: InstanceOrphansInput = { positions: positions.slice(), groups: groups.slice(), orphan, unassigned, gap: ORPHAN_GAP }
+  let cancel: () => void
+  try {
+    return await new Promise<GroupOrphans[]>((resolve, reject) => {
+      cancel = () => reject(signal.reason)
+      signal.addEventListener('abort', cancel, { once: true })
+      worker.onmessage = ({ data }: MessageEvent<GroupOrphans[]>) => resolve(data)
+      worker.onerror = event => reject(Error(event.message || 'Could not find the points with no instance.'))
+      worker.postMessage(input, [input.positions.buffer, input.groups.buffer, orphan.buffer])
+    })
+  } finally {
+    signal.removeEventListener('abort', cancel!)
+    worker.terminate()
+  }
 }

@@ -46,8 +46,8 @@ import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
 import { connectedPart } from './connected'
-import { findOrphans, findPartsPerInstance, findStrayParts, STRAY_GAP, type OrphanResult } from './stray-parts'
-import { instanceClasses, ORPHAN_GAP } from './orphans'
+import { findOrphans, findOrphansPerInstance, findPartsPerInstance, findStrayParts, STRAY_GAP, type OrphanResult } from './stray-parts'
+import { instanceClasses, ORPHAN_GAP, type GroupOrphans } from './orphans'
 import type { GroupParts } from './connected'
 import type { StrayParts } from './stray-parts.worker'
 import { MAX_SEEDS, NO_PART, SPLIT_VOXEL } from './tree-split'
@@ -414,6 +414,8 @@ const STRAY_MARKED = 50
 /** Fewer stray points get no mark and don't count for Stray first: a few lone points are noise. */
 const STRAY_SHOWN = 10
 let instanceParts: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupParts> } | undefined
+/** The points with no instance next to each instance, for the review list; searched as `instanceParts` is. */
+let instanceOrphans: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupOrphans> } | undefined
 /**
  * Split into trees, while it runs: the instance being split, with its points in the area
  * (sorted), the seeds clicked (indices into those points), and the preview of the latest
@@ -2113,11 +2115,7 @@ function renderOrphans() {
     orphanCache = cache
     const { signal } = cache.controller
     const unassigned = unassignedGroups(edits)
-    const flagsKey = editRevision + ':' + activeField + ':' + classes.id
-    if (instanceClassCache?.key !== flagsKey) {
-      instanceClassCache = { key: flagsKey, flags: instanceClasses(classes.groups, edits.groups, unassigned) }
-    }
-    void findOrphans(positions, edits.groups, group, unassigned, classes.groups, instanceClassCache.flags, signal).then(result => {
+    void findOrphans(positions, edits.groups, group, unassigned, classes.groups, instanceClassFlags(edits, classes.groups, unassigned), signal).then(result => {
       if (signal.aborted) return
       cache.result = result
       // The focus shows them, so they can be seen and selected.
@@ -2138,6 +2136,49 @@ function renderOrphans() {
     + (inView < count ? ' · ' + counts.format(inView) + ' in view' : '')
   orphanRow.title = 'Points of ' + names + ' that belong to no instance touch this one (' + ORPHAN_GAP
     + ' m cubes). Most of these classes\' points belong to an instance, so these likely belong to this one.'
+}
+
+/** The classes of instance points in the paired class field (orphans.ts), counted once per labels. */
+function instanceClassFlags(edits: InstanceEdits, classGroups: Uint32Array, unassigned: Uint8Array) {
+  const key = editRevision + ':' + activeField + ':' + pair?.id
+  if (instanceClassCache?.key !== key) instanceClassCache = { key, flags: instanceClasses(classGroups, edits.groups, unassigned) }
+  return instanceClassCache.flags
+}
+
+/**
+ * The points with no instance next to every instance, once the search for the current labels
+ * is done, as the review list marks them. Starts a moment after the labels last changed.
+ */
+function updateInstanceOrphans() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  const classes = pair
+  if (mode !== 'instances' || !edits || !positions || activeField === undefined || !cloud || !classes) return
+  const field = cloud.id + ':' + activeField + ':' + classes.id
+  const key = field + ':' + editRevision
+  if (instanceOrphans?.key === key) return instanceOrphans.result
+  const previous = instanceOrphans
+  previous?.controller.abort()
+  window.clearTimeout(previous?.timer)
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => {
+    const unassigned = unassignedGroups(edits)
+    const flags = instanceClassFlags(edits, classes.groups, unassigned)
+    const orphan = new Uint8Array(edits.groups.length)
+    for (let point = 0; point < orphan.length; point++) {
+      if (flags[classes.groups[point]] && (unassigned[edits.groups[point]] ?? 1)) orphan[point] = 1
+    }
+    void findOrphansPerInstance(positions, edits.groups, orphan, unassigned, controller.signal).then(result => {
+      if (controller.signal.aborted || instanceOrphans?.controller !== controller) return
+      instanceOrphans.result = new Map(result.map(entry => [entry.group, entry]))
+      renderReview()
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }, 800)
+  // Until the new search is done, the last result stays, so the markers don't flicker after each edit.
+  instanceOrphans = { field, key, controller, timer, result: previous?.field === field ? previous.result : undefined }
+  return instanceOrphans.result
 }
 
 /** Flags per group of the edited field: 1 for the groups that hold no instance. */
@@ -2711,12 +2752,15 @@ function renderReview() {
   let selected: HTMLButtonElement | undefined
   let reviewed = 0
   const parts = updateInstanceParts()
+  const orphans = updateInstanceOrphans()
   const strayFirst = display.get().strayFirst
   strayFirstButton.setAttribute('aria-pressed', String(strayFirst))
   // Sorted in place, so Space, Back and Skip follow the order shown.
+  // Points that belong elsewhere, and points with no instance that likely belong here.
   const stray = (tree: ReviewTree) => {
     const count = parts?.get(tree.group)?.stray ?? 0
-    return count >= STRAY_SHOWN ? count : 0
+    const missing = orphans?.get(tree.group)?.points ?? 0
+    return (count >= STRAY_SHOWN ? count : 0) + (missing >= STRAY_SHOWN ? missing : 0)
   }
   reviewRows.sort(strayFirst ? (a, b) => stray(b) - stray(a) || compareTreeIds(a, b) : compareTreeIds)
   for (const tree of reviewRows) {
@@ -2727,13 +2771,16 @@ function renderReview() {
     const done = progress.reviewed.has(tree.label)
     const found = parts?.get(tree.group)
     const split = found && found.stray >= STRAY_SHOWN ? found : undefined
+    const loose = orphans?.get(tree.group)
+    const missing = loose && loose.points >= STRAY_SHOWN ? loose : undefined
     if (done) reviewed++
     button.type = 'button'
     button.dataset.group = String(tree.group)
     button.dataset.label = tree.label
     button.setAttribute('aria-current', String(tree.group === activeGroup))
     button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, '
-      + (split ? counts.format(split.stray) + (split.stray === 1 ? ' stray point, ' : ' stray points, ') : '') + (done ? 'reviewed' : 'not reviewed'))
+      + (split ? counts.format(split.stray) + (split.stray === 1 ? ' stray point, ' : ' stray points, ') : '')
+      + (missing ? counts.format(missing.points) + ' points with no instance next to it, ' : '') + (done ? 'reviewed' : 'not reviewed'))
     if (tree.group === activeGroup) selected = button
     label.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
     detail.className = 'muted'
@@ -2747,6 +2794,16 @@ function renderReview() {
       marker.title = (split.parts - 1) + (split.parts === 2 ? ' stray part' : ' stray parts') + ', '
         + counts.format(split.stray) + (split.stray === 1 ? ' point' : ' points') + ' outside the largest connected part ('
         + STRAY_GAP + ' m cubes). Select the instance, then Select stray parts.'
+      label.append(marker)
+    }
+    if (missing) {
+      const marker = document.createElement('span')
+      marker.className = 'review-parts'
+      marker.dataset.kind = 'missing'
+      if (missing.points < STRAY_MARKED) marker.dataset.minor = 'true'
+      marker.textContent = '+' + counts.format(missing.points)
+      marker.title = counts.format(missing.points) + (missing.points === 1 ? ' point' : ' points') + ' of stem, branches or another class of instance points have no instance and touch this one most ('
+        + (missing.parts === 1 ? '1 part' : missing.parts + ' parts') + '). Select the instance, then Select under No instance in Neighbours.'
       label.append(marker)
     }
     button.append(label, detail)
@@ -4795,6 +4852,7 @@ async function loadPair(dataset: Cloud, serial: number) {
     pair = { id, groups: edits.groups, labels: table.labels }
     renderClassToggles()
     renderOrphans()
+    if (reviewProgress) renderReview()
     if (hiddenSet()?.size) updateVisibility()
   } catch (error) {
     if (serial === groupRequest) warn('Could not load the classes for hiding: '

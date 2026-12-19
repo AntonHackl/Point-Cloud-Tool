@@ -175,6 +175,8 @@ kbd {
 .review-current { font-weight: 650; }
 .review-parts { margin-left: .45rem; padding: 0 .35rem; border-radius: 999px; background: #33291c; color: #ffd08a; font-size: .75rem; white-space: nowrap; }
 .review-parts[data-minor="true"] { background: none; color: var(--muted); }
+/* Points to add, beside the stray points to take out. */
+.review-parts[data-kind="missing"]:not([data-minor]) { background: #1c3330; color: #8adfd0; }
 .no-field { margin: 0; line-height: 1.45; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
