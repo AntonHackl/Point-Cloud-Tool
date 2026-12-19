@@ -20,6 +20,7 @@ import {
   centimetres, formatHeight, formatSlice, groundRangeOf, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, shownSlice,
   sliceLimits, topHeight, withFrom, withTo, type HeightBase, type HeightRange, type HeightSlice,
 } from './height-slice'
+import { sliceGround, type SliceGround } from './slice-box'
 import { EditQueue } from './edit-sync'
 import { PlotTabs } from './plot-tabs'
 import { Edit, revertPlan, type Commit, type FieldChange } from './history'
@@ -129,6 +130,8 @@ const heightTo = element<HTMLInputElement>('height-to')
 const heightFromValue = element<HTMLInputElement>('height-from-value')
 const heightToValue = element<HTMLInputElement>('height-to-value')
 const heightBaseSelect = element<HTMLSelectElement>('height-base')
+const heightOn = element<HTMLInputElement>('height-on')
+const sliceDragLabel = element('slice-drag-label')
 const pointSizeSlider = element<HTMLInputElement>('point-size')
 const pointSizeValue = element<HTMLOutputElement>('point-size-value')
 const edlButton = element<HTMLButtonElement>('edl')
@@ -465,6 +468,10 @@ let farLimit: number | undefined
 let farLimitScrolled = false
 /** The height slice, in metres above `heightBase`; undefined shows all heights. */
 let heightSlice: HeightSlice | undefined
+/** The slice's heights while it is turned off, to turn it on again as it was. */
+let heightSliceOff: HeightSlice | undefined
+/** The ground under the area that the slice's faces in the view follow, for the positions, area and heights it was found for. */
+let sliceGroundCache: { key: unknown[]; ground: SliceGround | undefined } | undefined
 /** The z of the open plot's lowest and highest point. */
 let heightRange: HeightRange | undefined
 /** What the height slice measures from; the browser remembers it. */
@@ -586,11 +593,11 @@ try {
   heightButton.addEventListener('click', () => heightPanel.hidden ? openHeightPanel() : closeHeightPanel())
   heightFrom.addEventListener('input', () => {
     const range = sliceRange()
-    if (range) setHeightSlice(withFrom(heightSlice, heightAt(Number(heightFrom.value), range), range), true)
+    if (range) setHeightSlice(withFrom(heightBand(), heightAt(Number(heightFrom.value), range), range), true)
   })
   heightTo.addEventListener('input', () => {
     const range = sliceRange()
-    if (range) setHeightSlice(withTo(heightSlice, heightAt(Number(heightTo.value), range), range), true)
+    if (range) setHeightSlice(withTo(heightBand(), heightAt(Number(heightTo.value), range), range), true)
   })
   // Typed heights, for a band such as the stems' that is hard to hit with the sliders.
   for (const [input, end] of [[heightFromValue, 'from'], [heightToValue, 'to']] as const) {
@@ -599,7 +606,7 @@ try {
       const typed = Number(input.value.replace(',', '.'))
       if (!range || input.value.trim() === '' || !Number.isFinite(typed)) return renderHeight(true)
       const height = heightAt(heightPosition(typed, range), range)
-      setHeightSlice(end === 'from' ? withFrom(heightSlice, height, range) : withTo(heightSlice, height, range))
+      setHeightSlice(end === 'from' ? withFrom(heightBand(), height, range) : withTo(heightBand(), height, range))
       renderHeight(true)
     })
     input.addEventListener('keydown', event => {
@@ -614,7 +621,9 @@ try {
   for (const slider of [heightFrom, heightTo]) slider.addEventListener('change', settleHeightSlice)
   // Nothing may read the selection before it follows the slice.
   for (const type of ['keydown', 'pointerdown'] as const) window.addEventListener(type, settleHeightSlice, { capture: true })
-  element('height-reset').addEventListener('click', () => setHeightSlice(undefined))
+  element('height-reset').addEventListener('click', resetHeightSlice)
+  heightOn.addEventListener('change', toggleHeightSlice)
+  viewport.onSliceDrag = dragSliceFace
   viewportContainer.addEventListener('pointermove', hoverMoved)
   for (const type of ['pointerleave', 'pointerdown', 'wheel'] as const) viewportContainer.addEventListener(type, hideHover, { passive: true })
   window.addEventListener('keydown', hideHover)
@@ -764,7 +773,8 @@ try {
     if (!menu.hidden && !menu.parentElement!.contains(target)) closeMenu()
     if (openShadingPanel() && !openShadingPanel()!.parentElement!.contains(target)) setShadingPanel(undefined)
     if (!areasMenu.hidden && !areasMenu.parentElement!.contains(target)) closeAreasMenu()
-    if (!heightPanel.hidden && !heightPanel.parentElement!.contains(target)) closeHeightPanel()
+    // The panel stays open over the view, so the slice's faces there can be dragged and the view turned.
+    if (!heightPanel.hidden && !heightPanel.parentElement!.contains(target) && !viewportContainer.contains(target)) closeHeightPanel()
   })
   areasButton.addEventListener('click', () => areasMenu.hidden ? openAreasMenu() : closeAreasMenu())
   areasMenu.addEventListener('click', event => {
@@ -1083,6 +1093,7 @@ function openHeightPanel(focus = false) {
 function closeHeightPanel() {
   heightPanel.hidden = true
   heightButton.setAttribute('aria-expanded', 'false')
+  renderSliceBox()
 }
 
 /**
@@ -1095,6 +1106,8 @@ function setHeightSlice(slice: HeightSlice | undefined, dragging = false) {
   const range = sliceRange()
   if (!cloud || (slice && !range)) return
   heightSlice = slice
+  // A slice that is set is on; one turned off keeps its heights until it is set or reset.
+  if (slice) heightSliceOff = undefined
   const limits = slice && range && sliceLimits(slice, range)
   const ground = heightBase === 'ground' ? groundSlice?.centimetres : undefined
   window.clearTimeout(heightReplay)
@@ -1107,6 +1120,71 @@ function setHeightSlice(slice: HeightSlice | undefined, dragging = false) {
     showLassoCount(viewport.setHeightLimits(limits, true, ground))
   }
   renderHeight()
+}
+
+/** The slice's heights, on or turned off, which the sliders and the faces in the view move. */
+function heightBand() {
+  return heightSlice ?? heightSliceOff
+}
+
+/** Turns the slice off, keeping its heights, or on again with them. */
+function toggleHeightSlice() {
+  if (heightSlice) {
+    const kept = heightSlice
+    setHeightSlice(undefined)
+    heightSliceOff = kept
+    renderHeight()
+    return
+  }
+  const range = sliceRange()
+  if (heightSliceOff && range) setHeightSlice(withFrom(heightSliceOff, heightSliceOff.from, range))
+  else renderHeight()
+}
+
+/** Shows all heights again and forgets the slice's heights. */
+function resetHeightSlice() {
+  heightSliceOff = undefined
+  setHeightSlice(undefined)
+}
+
+/** A face of the slice dragged in the view: moves that end of it, and turns the slice on. */
+function dragSliceFace(end: 'from' | 'to', height: number, done: boolean, x: number, y: number) {
+  const range = sliceRange()
+  if (!range) return
+  const value = heightAt(heightPosition(height, range), range)
+  setHeightSlice(end === 'from' ? withFrom(heightBand(), value, range) : withTo(heightBand(), value, range), !done)
+  if (done) {
+    settleHeightSlice()
+    sliceDragLabel.hidden = true
+    return
+  }
+  const band = heightSlice && shownSlice(heightSlice, range)
+  const shown = end === 'from' ? band?.from ?? 0 : band?.to ?? range.highest - range.lowest
+  const rect = viewportContainer.getBoundingClientRect()
+  sliceDragLabel.textContent = (end === 'from' ? 'From ' : 'To ') + formatHeight(shown)
+  sliceDragLabel.style.transform = 'translate(' + Math.round(x - rect.left + 14) + 'px, ' + Math.round(y - rect.top - 28) + 'px)'
+  sliceDragLabel.hidden = false
+}
+
+/**
+ * Draws the slice in the view while the Height panel is open: its lower and upper face over
+ * the area's ground, at the slice's heights, or at the bottom and top of the plot.
+ */
+function renderSliceBox() {
+  const range = cloud && !opening && !heightPanel.hidden ? sliceRange() : undefined
+  const positions = viewport?.positions
+  if (!range || !positions) {
+    viewport?.showSliceBox(undefined)
+    return
+  }
+  const heights = heightBase === 'ground' ? groundSlice?.heights : undefined
+  const key = [positions, scope?.points, heights, range.lowest]
+  if (!sliceGroundCache || key.some((value, index) => value !== sliceGroundCache!.key[index])) {
+    sliceGroundCache = { key, ground: sliceGround(positions, scope?.points, heights, range.lowest) }
+  }
+  const band = heightBand()
+  const shown = band ? shownSlice(band, range) : { from: 0, to: range.highest - range.lowest }
+  viewport.showSliceBox(sliceGroundCache.ground, shown.from, shown.to, !heightSlice && !!heightSliceOff)
 }
 
 /** The heights the slice can take: above the ground, or above the plot's lowest point. None while the ground is being found. */
@@ -1187,12 +1265,15 @@ function settleHeightSlice() {
 
 /** Shows the height slice on the Height button and in its panel. */
 function renderHeight(typedOver = false) {
-  const slice = heightSlice
+  const slice = heightBand()
   const range = sliceRange()
-  const text = heightButtonText(slice && range ? shownSlice(slice, range) : slice)
+  const text = heightSlice ? heightButtonText(range ? shownSlice(heightSlice, range) : heightSlice) : heightSliceOff ? 'Height off' : heightButtonText(undefined)
   if (heightButton.textContent !== text) heightButton.textContent = text
-  heightButton.setAttribute('aria-pressed', String(!!slice))
+  heightButton.setAttribute('aria-pressed', String(!!heightSlice))
+  renderSliceBox()
   if (heightPanel.hidden) return
+  heightOn.checked = !!heightSlice
+  heightOn.disabled = !slice
   heightBaseSelect.value = heightBase
   element('height-note').textContent = (heightBase === 'ground'
     ? 'Metres above the ground under each point, the lowest points around it.'
@@ -1218,7 +1299,7 @@ function renderHeight(typedOver = false) {
     input.max = topHeight(range).toFixed(1)
   }
   element('height-summary').textContent = slice
-    ? formatSlice(shown)
+    ? (heightSlice ? '' : 'Off · ') + formatSlice(shown)
     : 'All heights, ' + formatHeight(range.highest - range.lowest) + (heightBase === 'ground' ? ' above the ground' : '')
 }
 
@@ -4840,7 +4921,8 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     // A distance from one plot rarely suits another, nor do heights. The viewport drops its slice with the cloud.
     setFarLimit(undefined)
     heightRange = heightRangeOf(viewport.positions!)
-    heightSlice = undefined
+    heightSlice = heightSliceOff = undefined
+    sliceDragLabel.hidden = true
     groundSearch?.controller.abort()
     groundSearch = groundHeights = groundSlice = undefined
     window.clearTimeout(heightReplay)
@@ -5614,7 +5696,8 @@ function registerCommands() {
     { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
     { id: 'far-limit-off', keys: [], label: 'Depth limit: off', enabled: () => farLimit !== undefined, run: () => setFarLimit(undefined) },
     { id: 'height-slice', keys: [], label: 'Height slice…', enabled: () => !heightButton.disabled, run: () => openHeightPanel(true) },
-    { id: 'height-slice-off', keys: [], label: 'Height slice: off', enabled: () => !!heightSlice, run: () => setHeightSlice(undefined) },
+    { id: 'height-slice-toggle', keys: [], label: 'Height slice: on / off (keeps its heights)', enabled: () => !!heightBand(), run: toggleHeightSlice },
+    { id: 'height-slice-reset', keys: [], label: 'Height slice: all heights', enabled: () => !!heightBand(), run: resetHeightSlice },
     { id: 'edl', keys: [], label: 'Eye-dome lighting (EDL) on / off', enabled: () => !!cloud, run: toggleEdl },
     { id: 'ssao', keys: [], label: 'Ambient occlusion (SSAO) on / off', enabled: () => !!cloud, run: toggleSsao },
     { id: 'points-smaller', keys: [], label: 'Points: smaller', run: () => display.set({ pointSize: stepPointSize(display.get().pointSize, -1) }) },

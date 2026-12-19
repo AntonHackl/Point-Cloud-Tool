@@ -12,6 +12,7 @@ import { covers, ScreenGrid, type BrushOp, type ScreenMask } from './brush'
 import { rasterizeLasso, type LassoPoint } from './lasso'
 import { combineSelection, type SelectionOp } from './polygon'
 import { CONTEXT, VISIBLE } from './focus'
+import { SliceBox, type SliceEnd, type SliceGround } from './slice-box'
 import { choosePivot, DEPTH_PENALTY, PIVOT_MIN_POINT_SIZE, type PivotCandidate } from './pivot'
 import type { FarRange } from './far-limit'
 import type { CameraView } from './api-types/CameraView'
@@ -271,6 +272,11 @@ export class Viewport {
   /** Boxes drawn over the cloud, such as the Segment tool's tiles with `?debug`. */
   private readonly outlines = new Group()
   private readonly outlineGeometry = new EdgesGeometry(new BoxGeometry(1, 1, 1))
+  /** The height slice's faces, which can be dragged, while the Height panel is open. */
+  private readonly sliceBox = new SliceBox()
+  /** A face of the slice being dragged: its height when grabbed, where, and its screen pixels per metre up. */
+  private shownSlice: [SliceGround | undefined, number, number, boolean] | undefined
+  private sliceDrag: { end: SliceEnd; pointer: number; x: number; y: number; height: number; up: [number, number]; across: number } | undefined
   private geometry: BufferGeometry | undefined
   private motionGeometry: BufferGeometry | undefined
   private readonly lassoMask = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
@@ -339,6 +345,8 @@ export class Viewport {
   private sliceGround: Uint16Array | undefined
   /** Called when the camera moves, for controls that depend on the view. */
   onViewChange: (() => void) | undefined
+  /** Called while a face of the height slice is dragged, with its height, and once more when it is let go. */
+  onSliceDrag: ((end: SliceEnd, height: number, done: boolean, x: number, y: number) => void) | undefined
 
   constructor(
     private readonly container: HTMLElement,
@@ -356,7 +364,7 @@ export class Viewport {
     container.append(this.renderer.domElement)
     this.centerCrosshair = new Crosshair(container.querySelector<HTMLCanvasElement>('#pivot-crosshair')!, 6, 1, '#fff4d5')
     this.outlines.visible = false
-    this.overlayScene.add(this.pivotMarker, this.clickMarkers, this.outlines)
+    this.overlayScene.add(this.pivotMarker, this.clickMarkers, this.outlines, this.sliceBox.group)
     this.camera.up.set(0, 0, 1)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     // The middle button always orbits, so it works the same in the view and in the Lasso and Brush tools.
@@ -371,6 +379,42 @@ export class Viewport {
     this.resize()
 
     const canvas = this.renderer.domElement
+    // A face of the height slice is grabbed before the tools and the camera see the press:
+    // these run first on the container, so the Lasso, the Brush and the orbit never start.
+    container.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || event.pointerType === 'touch' || event.target !== canvas) return
+      const grab = this.sliceHit(event)
+      if (!grab) return
+      event.stopImmediatePropagation()
+      event.preventDefault()
+      this.sliceDrag = { ...grab, pointer: event.pointerId, x: event.clientX, y: event.clientY }
+      try {
+        container.setPointerCapture(event.pointerId)
+      } catch {
+        // Without capture, the drag ends at the edge of the view.
+      }
+    }, { capture: true })
+    container.addEventListener('pointermove', event => {
+      const drag = this.sliceDrag
+      if (drag && drag.pointer === event.pointerId) {
+        event.stopImmediatePropagation()
+        this.onSliceDrag?.(drag.end, this.sliceDragHeight(drag, event), false, event.clientX, event.clientY)
+        return
+      }
+      if (event.buttons || event.target !== canvas) return
+      const end = this.sliceHit(event)?.end
+      canvas.style.cursor = end ? 'ns-resize' : ''
+      if (this.sliceBox.hover(end)) this.draw()
+    }, { capture: true })
+    const endSliceDrag = (event: PointerEvent) => {
+      const drag = this.sliceDrag
+      if (!drag || drag.pointer !== event.pointerId) return
+      event.stopImmediatePropagation()
+      this.sliceDrag = undefined
+      this.onSliceDrag?.(drag.end, this.sliceDragHeight(drag, event), true, event.clientX, event.clientY)
+    }
+    container.addEventListener('pointerup', endSliceDrag, { capture: true })
+    container.addEventListener('pointercancel', endSliceDrag, { capture: true })
     let start: { x: number; y: number; id: number } | undefined
     let orbit: { pointer: number; revision: number; started: boolean; point?: number } | undefined
     let mousePointer: number | undefined
@@ -1224,6 +1268,65 @@ export class Viewport {
     return !!last && 'mask' in last
   }
 
+  /**
+   * Shows the height slice as two faces over the ground, `from` and `to` metres above it,
+   * which can be dragged up and down (`onSliceDrag`); `off` draws them faint, for a slice
+   * that is turned off. Without ground, hides them.
+   */
+  showSliceBox(ground: SliceGround | undefined, from = 0, to = 0, off = false) {
+    const shown = this.shownSlice
+    if (shown && shown[0] === ground && shown[1] === from && shown[2] === to && shown[3] === off) return
+    this.shownSlice = [ground, from, to, off]
+    this.sliceBox.show(ground, from, to, off)
+    if (!ground) {
+      this.sliceDrag = undefined
+      this.sliceBox.hover(undefined)
+      this.renderer.domElement.style.cursor = ''
+    }
+    this.draw()
+  }
+
+  /** The face of the slice whose edge is under the pointer, with its height and how a drag there moves it. */
+  private sliceHit(event: PointerEvent) {
+    const camera = this.syncViewCamera()
+    camera.updateMatrixWorld()
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    const vector = new Vector3()
+    const project = (x: number, y: number, z: number): [number, number] | undefined => {
+      vector.set(x, y, z).project(camera)
+      if (vector.z > 1 || vector.z < -1) return undefined
+      return [(vector.x + 1) / 2 * rect.width, (1 - vector.y) / 2 * rect.height]
+    }
+    const hit = this.sliceBox.hit(event.clientX - rect.left, event.clientY - rect.top, project, 7)
+    if (!hit) return
+    const [x, y, z] = hit.point
+    const at = project(x, y, z)
+    const above = project(x, y, z + 1)
+    const right = new Vector3().setFromMatrixColumn(camera.matrixWorld, 0)
+    const side = project(x + right.x, y + right.y, z + right.z)
+    if (!at || !above || !side) return
+    return {
+      end: hit.end,
+      height: this.sliceBox.height(hit.end),
+      up: [above[0] - at[0], above[1] - at[1]] as [number, number],
+      across: Math.hypot(side[0] - at[0], side[1] - at[1]),
+    }
+  }
+
+  /**
+   * The height a dragged face has reached: the pointer's movement along the screen's image
+   * of a vertical line through where it was grabbed. Seen from straight above that line is
+   * a dot, so there moving the pointer up raises the face.
+   */
+  private sliceDragHeight(drag: NonNullable<typeof this.sliceDrag>, event: PointerEvent) {
+    const dx = event.clientX - drag.x
+    const dy = event.clientY - drag.y
+    const [ux, uy] = drag.up
+    const length = Math.hypot(ux, uy)
+    if (length >= drag.across * 0.25 && length > 0) return drag.height + (dx * ux + dy * uy) / (length * length)
+    return drag.height - dy / Math.max(drag.across, 1e-6)
+  }
+
   /** Outlines boxes over the cloud, such as the Segment tool's tiles; an empty list hides them. */
   setOutlines(boxes: readonly { min: readonly number[]; max: readonly number[]; color: number }[]) {
     for (const line of this.outlines.children) ((line as LineSegments).material as LineBasicMaterial).dispose()
@@ -1414,7 +1517,7 @@ export class Viewport {
       const camera = this.syncViewCamera()
       if (this.effects) this.effects.render(this.renderer, this.scene, camera)
       else this.renderer.render(this.scene, camera)
-      if (this.pivotMarker.visible || this.clickMarkers.visible || this.outlines.visible) {
+      if (this.pivotMarker.visible || this.clickMarkers.visible || this.outlines.visible || this.sliceBox.group.visible) {
         // Without shading the marker still hides behind nearer points, through the canvas depth.
         this.renderer.autoClear = false
         this.renderer.render(this.overlayScene, camera)

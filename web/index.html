@@ -133,6 +133,7 @@
         <p><button id="empty-choose" type="button" class="empty-choose">Choose a plot</button> (Ctrl+O), or drop a LAS/LAZ file here.</p>
       </div>
       <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
+      <div id="slice-drag-label" class="slice-drag-label" aria-hidden="true" hidden></div>
       <div class="tools">
         <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>
@@ -241,6 +242,7 @@
               <span class="height-number"><input id="height-to-value" type="number" min="0" step="0.1" inputmode="decimal" aria-label="Height slice to, in metres" title="Type a height, then Enter"> m</span>
             </label>
             <div class="height-foot">
+              <label class="height-on" title="Turn the slice off and on again; its heights stay"><input id="height-on" type="checkbox"> On</label>
               <span id="height-summary" role="status"></span>
               <button id="height-reset" type="button" title="Show all heights again">Reset</button>
             </div>
