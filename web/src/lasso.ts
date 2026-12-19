@@ -40,6 +40,8 @@ export type LassoState = {
   corners: number
   /** The operation of the polygon in progress, or of the next one at the cursor. */
   op: SelectionOp
+  /** A press is being dragged into a rectangle. */
+  rectangle?: boolean
 }
 
 export type LassoHandlers = {
@@ -50,6 +52,8 @@ export type LassoHandlers = {
   change(state: LassoState): void
   /** A press was dragged while a polygon is open, as if to move the view, which stays still. */
   dragWhileDrafting?(): void
+  /** A rectangle was let go with no width or height, so it selected nothing and the selection stays. */
+  rectangleTooThin?(): void
 }
 
 const colors: Record<SelectionOp, { line: string; fill: string }> = {
@@ -114,7 +118,7 @@ export class Lasso {
   }
 
   get state(): LassoState {
-    return { tool: this.tool, corners: this.points.length, op: this.drafting ? this.op : this.hoverOp }
+    return { tool: this.tool, corners: this.points.length, op: this.drafting ? this.op : this.hoverOp, rectangle: !!this.press?.rect }
   }
 
   setTool(active: boolean) {
@@ -221,8 +225,10 @@ export class Lasso {
       const corners = this.rectangle()
       this.press = undefined
       const [first, , opposite] = corners ?? []
-      if (!corners || Math.abs(opposite.x - first.x) < 3 || Math.abs(opposite.y - first.y) < 3) {
+      // A rectangle under a pixel wide encloses nothing; any wider one selects what it covers.
+      if (!corners || Math.abs(opposite.x - first.x) < 1 || Math.abs(opposite.y - first.y) < 1) {
         this.cancelDraft()
+        this.handlers.rectangleTooThin?.()
         return
       }
       this.points = corners
@@ -249,7 +255,10 @@ export class Lasso {
     if (press && press.id === event.pointerId && (event.buttons & 1)) {
       const point = this.position(event)
       const corner = this.points[0]
-      if (!press.rect && corner && Math.hypot(point.x - corner.x, point.y - corner.y) > DRAG_THRESHOLD) press.rect = true
+      if (!press.rect && corner && Math.hypot(point.x - corner.x, point.y - corner.y) > DRAG_THRESHOLD) {
+        press.rect = true
+        this.handlers.change(this.state)
+      }
       if (press.rect) {
         this.cursor = point
         this.draw()

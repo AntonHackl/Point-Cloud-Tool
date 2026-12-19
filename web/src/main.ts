@@ -195,6 +195,8 @@ type SelectionState = {
   corners: number
   /** How the polygon being drawn, or the next one, changes the selection. */
   op: SelectionOp
+  /** A press in the Lasso tool is being dragged into a rectangle. */
+  rectangle?: boolean
   /** Selected points. */
   count: number
   /** The Brush tool is on. */
@@ -410,9 +412,10 @@ try {
       showLassoCount(viewport.applyLasso(path, op, notifyProtectedSkipped))
       recordSelection(previous, LASSO_NAMES[op], draft)
     },
-    change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
+    change: ({ tool, corners, op, rectangle }) => selection.set({ tool, corners, op, rectangle }),
     dragWhileDrafting: () => toasts.show('The view stays still while a polygon is open. Finish it (Enter or double-click) '
       + 'or cancel it (right-click) to move the view.', { kind: 'lasso-drag' }),
+    rectangleTooThin: () => toasts.show('The rectangle had no width, so the selection stays as it was.', { kind: 'lasso-drag' }),
   })
   brush = new Brush(viewportContainer, {
     canStart: () => !!cloud && !opening && !pending() && !moveSelection,
@@ -1391,6 +1394,11 @@ function renderHint() {
   if (moveSelection) {
     title = 'Move'
     parts.push(['Click', 'the destination instance'], ['Esc', 'cancel'])
+  } else if (selection.get().rectangle) {
+    const { op } = selection.get()
+    title = op === 'add' ? 'Rectangle +' : op === 'subtract' ? 'Rectangle −' : 'Rectangle'
+    parts.push(['Release', op === 'add' ? 'add what it covers' : op === 'subtract' ? 'remove what it covers' : 'select what it covers'],
+      ['Right-click / Esc', 'cancel'])
   } else if (drafting()) {
     const { op } = selection.get()
     title = op === 'add' ? 'Lasso +' : op === 'subtract' ? 'Lasso −' : 'Lasso'
