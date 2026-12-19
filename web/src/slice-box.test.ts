@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { sliceGround } from './slice-box'
+import { groundAt, knobsOn, sliceGround } from './slice-box'
 
 /** Points on a 10 × 6 m slope rising 0.5 m per metre in x, each `above` metres over the ground. */
 function slope(above: number) {
@@ -46,6 +46,16 @@ describe('sliceGround', () => {
     const middle = ground.z[Math.floor(ground.nx / 2)]
     expect(middle).toBeGreaterThan(100.5)
     expect(middle).toBeLessThan(104.5)
+  })
+
+  it('puts handles at the corners and the middles of the sides, on the ground', () => {
+    const { xyz, heights } = slope(2)
+    const ground = sliceGround(xyz, undefined, heights, 0)!
+    const knobs = knobsOn(ground)
+    const spots = Array.from({ length: knobs.length / 3 }, (_, i) => [knobs[i * 3], knobs[i * 3 + 1]])
+    expect(spots).toEqual([[0, 0], [5, 0], [10, 0], [10, 3], [10, 6], [5, 6], [0, 6], [0, 3]])
+    for (let i = 0; i < 8; i++) expect(knobs[i * 3 + 2]).toBeCloseTo(groundAt(ground, knobs[i * 3], knobs[i * 3 + 1]), 5)
+    expect(groundAt(ground, 5, 3)).toBeCloseTo(102.5, 0)
   })
 
   it('is undefined without points', () => {

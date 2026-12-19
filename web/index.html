@@ -221,13 +221,13 @@
           <div id="areas-menu" class="menu-list areas-menu" role="menu" aria-label="Saved areas" hidden></div>
         </div>
         <div class="menu">
-          <button id="height-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false" aria-controls="height-panel" title="Height slice: show and select only the points between two heights above the ground" disabled>Height</button>
+          <button id="height-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false" aria-controls="height-panel" title="Height slice: show and select only the points between two heights" disabled>Height</button>
           <div id="height-panel" class="menu-list shading-options height-panel" role="dialog" aria-label="Height slice" hidden>
-            <label class="shading-option height-base" title="What the heights are measured from. The ground is the lowest points around, so on a slope the slice follows the terrain.">
+            <label class="shading-option height-base" title="What the heights are measured from: the plot's lowest point, one level across the plot, or the ground, the lowest points around, so on a slope the slice follows the terrain.">
               <span>Above</span>
               <select id="height-base" aria-label="Measure heights above">
-                <option value="ground">the ground</option>
                 <option value="lowest">the plot's lowest point</option>
+                <option value="ground">the ground</option>
               </select>
             </label>
             <p id="height-note" class="height-note"></p>

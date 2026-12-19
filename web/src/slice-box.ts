@@ -1,6 +1,6 @@
 import {
-  BufferAttribute, BufferGeometry, DoubleSide, Float32BufferAttribute, Group, LineBasicMaterial, LineLoop, LineSegments, Mesh,
-  MeshBasicMaterial,
+  BufferAttribute, BufferGeometry, CanvasTexture, DoubleSide, Float32BufferAttribute, Group, LineBasicMaterial, LineLoop, LineSegments, Mesh,
+  MeshBasicMaterial, Points, PointsMaterial,
 } from 'three'
 
 /**
@@ -96,20 +96,71 @@ function fillGaps(z: Float32Array, columns: number, rows: number, fallback: numb
 export type SliceEnd = 'from' | 'to'
 
 const FACE_COLOR = 0x4da3ff
+const HOVER_COLOR = 0xa8d4ff
 const FACE_OPACITY = 0.1
 const HOVER_OPACITY = 0.28
+/** The handles' size in CSS pixels, and when the pointer is on their face. */
+const KNOB_SIZE = 13
+const KNOB_HOVER_SIZE = 17
+/** How near, in CSS pixels, the pointer grabs a handle, and an edge. */
+const KNOB_REACH = 12
+const EDGE_REACH = 7
+
+/** The ground's z at (x, y), between the grid's nodes. */
+export function groundAt(ground: SliceGround, x: number, y: number) {
+  const { nx, ny, z } = ground
+  const u = Math.max(0, Math.min(nx, (x - ground.x0) / ground.cellX))
+  const v = Math.max(0, Math.min(ny, (y - ground.y0) / ground.cellY))
+  const column = Math.min(nx - 1, Math.floor(u))
+  const row = Math.min(ny - 1, Math.floor(v))
+  const fu = u - column
+  const fv = v - row
+  const at = (r: number, c: number) => z[r * (nx + 1) + c]
+  return (at(row, column) * (1 - fu) + at(row, column + 1) * fu) * (1 - fv) + (at(row + 1, column) * (1 - fu) + at(row + 1, column + 1) * fu) * fv
+}
+
+/** Where a face's handles stand on the ground: its four corners and the middles of its four sides, x, y, z each. */
+export function knobsOn(ground: SliceGround) {
+  const x1 = ground.x0 + ground.nx * ground.cellX
+  const y1 = ground.y0 + ground.ny * ground.cellY
+  const xm = (ground.x0 + x1) / 2
+  const ym = (ground.y0 + y1) / 2
+  const spots = [[ground.x0, ground.y0], [xm, ground.y0], [x1, ground.y0], [x1, ym], [x1, y1], [xm, y1], [ground.x0, y1], [ground.x0, ym]]
+  const knobs = new Float32Array(spots.length * 3)
+  spots.forEach(([x, y], i) => knobs.set([x, y, groundAt(ground, x, y)], i * 3))
+  return knobs
+}
+
+/** A round handle: a dark ring around a white disc, which the material's color tints. */
+function knobTexture() {
+  const canvas = document.createElement('canvas')
+  canvas.width = canvas.height = 32
+  const context = canvas.getContext('2d')!
+  context.fillStyle = '#0d171d'
+  context.beginPath()
+  context.arc(16, 16, 15, 0, Math.PI * 2)
+  context.fill()
+  context.fillStyle = '#ffffff'
+  context.beginPath()
+  context.arc(16, 16, 11, 0, Math.PI * 2)
+  context.fill()
+  return new CanvasTexture(canvas)
+}
 
 /**
  * The height slice drawn in the view: its lower and upper face as surfaces that follow the
- * ground, edged, with the box's corners joined. A face is grabbed by its edge, which seen
- * from the side is the whole face; grabbing anywhere on it would leave no room, seen from
- * above, to click or rotate.
+ * ground, edged, with the box's corners joined. A face is grabbed by one of its round handles,
+ * at its corners and the middles of its sides, or by its edge, which seen from the side is
+ * the whole face; grabbing anywhere on it would leave no room, seen from above, to click or rotate.
  */
 export class SliceBox {
   readonly group = new Group()
   private readonly surface = new BufferGeometry()
   private readonly edge = new BufferGeometry()
-  private readonly faces: Record<SliceEnd, { mesh: Mesh; line: LineLoop }>
+  private readonly faces: Record<SliceEnd, { mesh: Mesh; line: LineLoop; knobs: Points }>
+  /** The handles' spots on the ground, x, y, z each. */
+  private knobSpots = new Float32Array(0)
+  private pixelRatio = 1
   private readonly posts = new LineSegments(new BufferGeometry(), new LineBasicMaterial({ color: FACE_COLOR, transparent: true, opacity: 0.6, depthTest: false, depthWrite: false }))
   private ground: SliceGround | undefined
   /** The edge's nodes on the ground, x, y, z each. */
@@ -119,17 +170,29 @@ export class SliceBox {
   private off = false
 
   constructor() {
-    const face = (): { mesh: Mesh; line: LineLoop } => {
+    const texture = knobTexture()
+    const face = (): { mesh: Mesh; line: LineLoop; knobs: Points } => {
       const mesh = new Mesh(this.surface, new MeshBasicMaterial({ color: FACE_COLOR, transparent: true, opacity: FACE_OPACITY, side: DoubleSide, depthTest: false, depthWrite: false }))
       const line = new LineLoop(this.edge, new LineBasicMaterial({ color: FACE_COLOR, transparent: true, opacity: 0.9, depthTest: false, depthWrite: false }))
-      mesh.frustumCulled = line.frustumCulled = false
-      this.group.add(mesh, line)
-      return { mesh, line }
+      const knobs = new Points(new BufferGeometry(), new PointsMaterial({
+        color: FACE_COLOR, size: KNOB_SIZE, sizeAttenuation: false, map: texture, alphaTest: 0.5, depthTest: false, depthWrite: false,
+      }))
+      mesh.frustumCulled = line.frustumCulled = knobs.frustumCulled = false
+      // The handles go over the faces and edges.
+      knobs.renderOrder = 1
+      this.group.add(mesh, line, knobs)
+      return { mesh, line, knobs }
     }
     this.faces = { from: face(), to: face() }
     this.posts.frustumCulled = false
     this.group.add(this.posts)
     this.group.visible = false
+  }
+
+  /** The renderer's device pixels per CSS pixel, for the handles' size. */
+  setPixelRatio(ratio: number) {
+    this.pixelRatio = ratio
+    this.paint()
   }
 
   /** Shows the slice over `ground` between two heights above it; without ground, hides it. */
@@ -155,6 +218,11 @@ export class SliceBox {
       posts.set([x, y, z[node] + from, x, y, z[node] + to], i * 6)
     })
     this.posts.geometry.setAttribute('position', new Float32BufferAttribute(posts, 3))
+    for (const end of ['from', 'to'] as const) {
+      const knobs = this.knobSpots.slice()
+      for (let i = 2; i < knobs.length; i += 3) knobs[i] += this.heights[end]
+      this.faces[end].knobs.geometry.setAttribute('position', new Float32BufferAttribute(knobs, 3))
+    }
     this.paint()
   }
 
@@ -172,13 +240,25 @@ export class SliceBox {
   }
 
   /**
-   * The face whose edge passes nearest (x, y) on screen, within `reach` pixels, and the
-   * point of the edge there. `project` gives a position's screen pixels, or undefined
-   * behind the camera.
+   * The face whose handle is nearest (x, y) on screen, or else whose edge passes nearest,
+   * within a few pixels, and the point grabbed there. `project` gives a position's screen
+   * pixels, or undefined behind the camera.
    */
-  hit(x: number, y: number, project: (x: number, y: number, z: number) => [number, number] | undefined, reach: number) {
+  hit(x: number, y: number, project: (x: number, y: number, z: number) => [number, number] | undefined) {
     if (!this.group.visible) return
     let best: { end: SliceEnd; point: [number, number, number]; distance: number } | undefined
+    // A handle first: it is what the pointer aims at.
+    const spots = this.knobSpots
+    for (const end of ['from', 'to'] as const) {
+      for (let i = 0; i < spots.length; i += 3) {
+        const point: [number, number, number] = [spots[i], spots[i + 1], spots[i + 2] + this.heights[end]]
+        const screen = project(...point)
+        const distance = screen ? Math.hypot(screen[0] - x, screen[1] - y) : Infinity
+        if (distance <= KNOB_REACH && (!best || distance < best.distance)) best = { end, point, distance }
+      }
+    }
+    if (best) return { end: best.end, point: best.point }
+    const reach = EDGE_REACH
     const nodes = this.edgeNodes
     const count = nodes.length / 3
     for (const end of ['from', 'to'] as const) {
@@ -210,6 +290,9 @@ export class SliceBox {
       const strong = end === this.hovered
       ;(this.faces[end].mesh.material as MeshBasicMaterial).opacity = (strong ? HOVER_OPACITY : FACE_OPACITY) * (this.off ? 0.6 : 1)
       ;(this.faces[end].line.material as LineBasicMaterial).opacity = strong ? 1 : this.off ? 0.45 : 0.85
+      const knobs = this.faces[end].knobs.material as PointsMaterial
+      knobs.size = (strong ? KNOB_HOVER_SIZE : KNOB_SIZE) * this.pixelRatio
+      knobs.color.setHex(strong ? HOVER_COLOR : FACE_COLOR)
     }
   }
 
@@ -243,6 +326,7 @@ export class SliceBox {
     const edge = new Float32Array(loop.length * 3)
     loop.forEach((node, i) => edge.set(positions.subarray(node * 3, node * 3 + 3), i * 3))
     this.edgeNodes = edge
+    this.knobSpots = knobsOn(ground)
     this.edge.setAttribute('position', new Float32BufferAttribute(edge, 3))
     this.edge.computeBoundingSphere()
     this.heights = { from: NaN, to: NaN }

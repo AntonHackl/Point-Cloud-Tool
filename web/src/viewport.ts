@@ -1277,6 +1277,7 @@ export class Viewport {
     const shown = this.shownSlice
     if (shown && shown[0] === ground && shown[1] === from && shown[2] === to && shown[3] === off) return
     this.shownSlice = [ground, from, to, off]
+    this.sliceBox.setPixelRatio(this.renderer.getPixelRatio())
     this.sliceBox.show(ground, from, to, off)
     if (!ground) {
       this.sliceDrag = undefined
@@ -1297,7 +1298,7 @@ export class Viewport {
       if (vector.z > 1 || vector.z < -1) return undefined
       return [(vector.x + 1) / 2 * rect.width, (1 - vector.y) / 2 * rect.height]
     }
-    const hit = this.sliceBox.hit(event.clientX - rect.left, event.clientY - rect.top, project, 7)
+    const hit = this.sliceBox.hit(event.clientX - rect.left, event.clientY - rect.top, project)
     if (!hit) return
     const [x, y, z] = hit.point
     const at = project(x, y, z)

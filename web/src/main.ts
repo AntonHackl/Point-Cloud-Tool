@@ -1247,11 +1247,12 @@ function applyHeightBase() {
   setHeightSlice(heightSlice && withFrom(heightSlice, heightSlice.from, range))
 }
 
+/** What the slice measures from: the plot's lowest point, unless the ground was chosen. */
 function readHeightBase(): HeightBase {
   try {
-    return localStorage.getItem(HEIGHT_BASE) === 'lowest' ? 'lowest' : 'ground'
+    return localStorage.getItem(HEIGHT_BASE) === 'ground' ? 'ground' : 'lowest'
   } catch {
-    return 'ground'
+    return 'lowest'
   }
 }
 
