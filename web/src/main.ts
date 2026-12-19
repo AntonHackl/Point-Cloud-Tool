@@ -2675,7 +2675,10 @@ function fixStems(choice: 0 | 1) {
   const target = found.below ?? found.maybe?.[choice]
   if (target === undefined || !activeEdits?.instances.get(target) || !canMergeBelow()) return
   startMerge()
-  if (moveSelection) finishMove(target)
+  if (!moveSelection) return
+  finishMove(target)
+  // The tree it went into may stand mostly out of view, below the top that was in focus.
+  if (activeGroup === target) frameInstance(target)
 }
 
 /** Frames an instance looking across the line between the two stem points furthest apart. */
