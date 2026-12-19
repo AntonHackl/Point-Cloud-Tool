@@ -953,7 +953,12 @@ async function markDoneAndNext() {
     return
   }
   await refreshCoverage()
-  const share = coverage?.field === field.id ? ' · ' + percent(coverage.value.points, coverage.value.total) + ' of the points' : ''
+  const covered = coverage?.field === field.id ? coverage.value : undefined
+  if (covered && covered.points >= covered.total) {
+    notify('Every point is in an area done for ' + field.name + '. The field is finished.')
+    return
+  }
+  const share = covered ? ' · ' + percent(covered.points, covered.total) + ' of the points' : ''
   notify('Every saved area is done for ' + field.name + share + '. Isolate what’s left (Areas) to cut the next one.')
 }
 
@@ -970,6 +975,12 @@ async function isolateLeft() {
       return
     }
     enterArea(points, viewport.cameraView(), 'Isolated what’s left for ' + field.name + ' · ' + counts.format(points.length) + ' points')
+    // What's left can be anywhere in the plot, often far from the chunk just done.
+    const box = scopeBox()
+    if (box) {
+      viewport.frameBox(box.min, box.max)
+      cameraSaver.markDirty()
+    }
   } catch (error) {
     if (cloud === dataset) report(error)
   }
