@@ -204,6 +204,20 @@ describe('Editing', () => {
     expect(editing.history.commits.map(kept => kept.name)).toEqual([undefined])
   })
 
+  it('gives the changes of a commit and of the applied commits after it', async () => {
+    const { editing, edit } = setup([1, 1], ['a', 'b'])
+    edit(points(0), 2, 'first')
+    const { commit: first } = (await editing.commit(''))!
+    edit(points(1), 2, 'second')
+    await editing.commit('')
+    edit(points(0), 1, 'third')
+    await editing.commit('')
+    await editing.undo('undo')
+    const changes = await editing.changesSince(first!)
+    expect(changes?.map(commit => commit.map(change => change.count))).toEqual([[1], [1]])
+    expect(await editing.changesSince(editing.history.commits[2])).toBeUndefined()
+  })
+
   it('refuses a change to a group the viewer does not know', async () => {
     const { editing } = setup([1], ['a'], points(1, 0, 9, 1, 0, 1))
     editing.reset({ field: 0, head: 1, commits: [{ id: 3, message: 'odd', time: null, fields: [0], points: 1 }], transaction: null })

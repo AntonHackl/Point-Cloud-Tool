@@ -2417,16 +2417,17 @@ async function revertCommit(commit: Commit) {
   const index = editing.history.commits.indexOf(commit)
   if (!dataset || opening || index < 0 || index >= editing.history.head || editing.transaction || pending() || drafting()) return
   const target = editing
-  let changes: FieldChange[] | undefined
+  let changes: FieldChange[][] | undefined
   try {
-    changes = await target.changesOf(commit)
+    // The commit's changes, and those of later commits, whose points keep their labels.
+    changes = await target.changesSince(commit)
   } catch (error) {
     editingFailed(dataset, error, 'revert the commit')
     return
   }
   const labels = fieldLabels.get(target.field)
   if (!changes || !labels || cloud !== dataset || editing !== target) return
-  const plan = revertPlan(changes, labels.groups)
+  const plan = revertPlan(changes[0], labels.groups, changes.slice(1))
   const what = '“' + (commit.name ?? commit.message) + '”'
   if (!plan.reverted) {
     warn('Nothing to revert: later edits changed every point of ' + what + ' again.')
