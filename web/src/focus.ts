@@ -128,8 +128,15 @@ export function neighbourhood(groups: Uint32Array, positions: Float32Array, focu
     shown[group] = 1
     neighbours.push({ group, distance: Math.sqrt(closest[group]) })
   }
-  neighbours.sort((a, b) => a.distance - b.distance || a.group - b.group)
+  // In the order the list shows them: by the distance it shows, touching first, then by instance. Edits change
+  // the exact distances a little, and the number keys shouldn't move to other instances because of that.
+  neighbours.sort((a, b) => shownDistance(a.distance) - shownDistance(b.distance) || a.group - b.group)
   return { shown, touches, neighbours }
+}
+
+/** A neighbour's distance as the list shows it, in tenths of a metre: 0 for touching (under 5 cm). */
+export function shownDistance(distance: number) {
+  return distance < 0.05 ? 0 : Math.max(1, Math.round(distance * 10))
 }
 
 /**
