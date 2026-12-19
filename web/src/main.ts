@@ -1,5 +1,5 @@
 import './style.css'
-import { renderActionBar, WEAK_TOUCH, type Action, type ActionBarModel, type Makeup, type MakeupEntry } from './action-bar'
+import { renderActionBar, type Action, type ActionBarModel, type Makeup, type MakeupEntry } from './action-bar'
 import { buffer, cloudUrl, request } from './api'
 import { decodeRanges, encodeRanges } from './area'
 import { AreaHistory, movesFirst } from './area-history'
@@ -1589,7 +1589,6 @@ function renderUi() {
   renderOrphans()
   renderStemCheck()
   renderCrownCheck()
-  renderSuggestionKey()
   // While a move waits for its destination, the other instances keep their colors, so the target can be told apart.
   viewport.setDimOthers(!moveSelection)
   // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
@@ -1637,7 +1636,7 @@ function actionModel(): ActionBarModel {
         return [{
           group, label: instance.label, color: (instance.color ?? GREY) as [number, number, number],
           touching, of: selectedCount(), reach: TOUCH_REACH, about: touchSearch?.result?.sampled,
-          key: neighbour < 0 ? undefined : String(neighbour + 1), suggested: group === selectionTarget(),
+          key: neighbour < 0 ? undefined : String(neighbour + 1),
         }]
       }),
     }
@@ -2286,95 +2285,6 @@ function selectNextStrayPart() {
     + counts.format(all.length - points.length) + ' more are hidden, outside the height slice or outside the area.')
 }
 
-/**
- * T takes the fix the checks suggest, a step at a time, so a flagged instance is fixed with a key
- * or two and Space: a stem check's Merge into; otherwise it selects the crown
- * piece, the points with no instance, or the next stray part (with 50 points or more), and the
- * next T moves the selection to the instance named for it: the crown check's, the instance in
- * focus for points with no instance, or the instance the selection touches most. It leaves the
- * guesses to you: a top that may belong to either of two trees, or a selection that touches its
- * first instance with few of its points.
- */
-type Suggestion = { run: () => void; button?: HTMLButtonElement } | { reason: string }
-
-/** Where T moves a selection that a check's Select made, for as long as the selection stays the same. */
-let suggestedTarget: { revision: number; group: number } | undefined
-
-/** The instance T moves the selection to, if any. */
-function selectionTarget() {
-  const edits = activeEdits
-  const count = selectedCount()
-  if (mode !== 'instances' || !edits || !count) return
-  const named = suggestedTarget?.revision === viewport.selectionRevision ? suggestedTarget.group : undefined
-  if (named !== undefined) return edits.instances.get(named)?.label === undefined ? undefined : named
-  const first = touchSearch?.result?.touches[0]
-  return first && first.touching >= count * WEAK_TOUCH ? first.group : undefined
-}
-
-function suggestion(): Suggestion | undefined {
-  const edits = activeEdits
-  if (mode !== 'instances' || !edits || opening) return
-  if (pending() || drafting() || moveSelection || brush.active) return
-  const count = selectedCount()
-  if (count) {
-    const target = selectionTarget()
-    if (target !== undefined) return { run: () => moveSelectionTo(target) }
-    const touches = touchSearch?.result?.touches
-    if (!touches) return { reason: 'Still finding the instances the selection touches.' }
-    if (!touches.length) return { reason: 'The selection touches no other instance, so T suggests no move: it may be where it belongs.' }
-    const first = edits.instances.get(touches[0].group)?.label
-    return { reason: 'Only ' + counts.format(touches[0].touching) + ' of the ' + counts.format(count) + ' selected points touch instance '
-      + first + ', so T leaves the move to you: look, then click where they belong.' }
-  }
-  const label = edits.instances.get(activeGroup)?.label
-  if (!activeGroup || label === undefined) return { reason: 'T fixes the instance in focus: pick one first, or press Space to start the review.' }
-  const checking = instanceStems?.found !== instanceStems?.key
-  const stems = focusedStems()
-  if (stems && checking) return { reason: 'The checks run again after the edit; T works once they are done.' }
-  if (stems && !stems.stems && !stems.grounded) {
-    if (stems.below !== undefined && edits.instances.get(stems.below) && canMergeBelow()) return { run: () => fixStems(0), button: stemButton }
-    const maybe = stems.maybe?.map(group => edits.instances.get(group)?.label)
-    if (maybe?.length === 2) return { reason: 'This top may belong to instance ' + maybe[0] + ' or ' + maybe[1] + ': look at both, then click Merge into the right one.' }
-  }
-  const crown = focusedCrown()
-  if (crown && !checking && canSelectCrown()) {
-    return { run: selectCrown, button: crownButton }
-  }
-  if (!orphanRow.hidden && canSelectOrphans()) return { run: selectOrphans, button: selectOrphansButton }
-  const stray = strayCache?.result
-  if (stray && stray.points.length >= STRAY_MARKED && canSelectStrayParts()) {
-    return { run: selectNextStrayPart, button: stray.count >= 2 ? nextStrayPartButton : selectStrayPartsButton }
-  }
-  if (stems && stems.stems >= 2) {
-    return { reason: 'Instance ' + label + ' may hold ' + stems.stems + ' trees: select the points of one, then press N to make them a new instance.' }
-  }
-  return { reason: 'Nothing to fix is suggested for instance ' + label
-    + (stray?.points.length ? ': its ' + counts.format(stray.points.length) + ' stray points are few, often its own' : '')
-    + '. Space marks it reviewed.' }
-}
-
-function takeSuggestion() {
-  const next = suggestion()
-  if (!next) return
-  if ('reason' in next) return notify(next.reason)
-  next.run()
-}
-
-/** Shows T on the Neighbours button that T would press. */
-function renderSuggestionKey() {
-  for (const button of [stemButton, crownButton, selectOrphansButton, nextStrayPartButton, selectStrayPartsButton]) {
-    button.querySelector('.suggest-key')?.remove()
-  }
-  const next = suggestion()
-  const button = next && 'run' in next ? next.button : undefined
-  if (!button || button.hidden || button.disabled) return
-  const hint = document.createElement('kbd')
-  hint.className = 'suggest-key'
-  hint.textContent = 'T'
-  hint.setAttribute('aria-hidden', 'true')
-  button.append(hint)
-}
-
 function canSelectOrphans() {
   return !!orphanCache?.result?.points.length && !opening && !pending() && !drafting() && !brush.active
     && !moveSelection && !extending && !cutting
@@ -2628,10 +2538,9 @@ function selectCrown() {
   }
   showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected crown points', draft)
-  suggestedTarget = { revision: viewport.selectionRevision, group: found.to }
   notify('Selected ' + counts.format(points.length) + ' crown points'
     + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden, outside the height slice or outside the area' : '')
-    + '. Check them, then press T or Move to… (M) instance ' + to + '.'
+    + '. Check them, then Move to… (M) instance ' + to + '.'
     + (shown ? ' Instances ' + label + ' and ' + to + ' are shown alone, side by side; A shows the whole plot.' : ''))
 }
 
@@ -2805,10 +2714,9 @@ function selectOrphans() {
   }
   showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected points with no instance', draft)
-  suggestedTarget = { revision: viewport.selectionRevision, group: activeGroup }
   notify('Selected ' + counts.format(points.length) + ' points with no instance'
     + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden, outside the height slice or outside the area' : '')
-    + '. T moves them to instance ' + label + ', and Move to… (M) offers it first.')
+    + '. Move to… (M) offers instance ' + label + ' first.')
 }
 
 /** Moves the selected points to an instance, as with Move to… and a click on it. */
@@ -5681,10 +5589,6 @@ function registerCommands() {
       enabled: () => instances() && !drafting() && !!neighbours[index] && (!!moveSelection || selectedCount() > 0),
       run: () => moveSelection ? finishMove(neighbours[index].group, quick) : moveSelectionTo(neighbours[index].group, quick),
     }))).flat(),
-    {
-      id: 'suggested-fix', keys: ['t'], label: 'Take the suggested fix for the instance in focus, a step at a time',
-      enabled: () => mode === 'instances' && !!activeEdits, run: takeSuggestion,
-    },
     ...[false, true].map(quick => ({
       id: 'move-to-focus' + (quick ? '-commit' : ''),
       keys: [(quick ? 'Shift+' : '') + '0'],
