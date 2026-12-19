@@ -7,6 +7,12 @@
  * points, to the seed nearest along the graph. Crowns that interleave thus split where the
  * paths from the two stems meet, which follows the branches rather than a straight cut.
  *
+ * Each path starts at its seed's height above the lowest point of the instance, as if it
+ * came up the stem from the ground, so a click high on one stem and low on the other splits
+ * as two clicks at the same height do. Without it, the higher seed is metres ahead and takes
+ * the crown it reaches first: on two merged spruce pairs, clicks 2–4 m apart in height put
+ * only 30–72 % of the points in the right tree; with it, 81–99 %, most of them above 93 %.
+ *
  * Parts of the instance that no path reaches (loose branches, a crown cut off by a gap
  * wider than a cube's diagonal) go, each whole, to the seed whose reached points come
  * nearest to it in a straight line.
@@ -51,12 +57,15 @@ export function splitTrees(positions: ArrayLike<number>, seeds: readonly number[
   const owner = new Int8Array(cubeCount).fill(-1)
   const distance = new Float64Array(cubeCount).fill(Infinity)
   const heap = new Heap()
+  let lowest = Infinity
+  for (let point = 0; point < count; point++) lowest = Math.min(lowest, positions[point * 3 + 2])
   seeds.forEach((seed, index) => {
     const cube = cubeOf[seed]
     if (owner[cube] !== -1) return
+    const start = positions[seed * 3 + 2] - lowest
     owner[cube] = index
-    distance[cube] = 0
-    heap.push(0, cube)
+    distance[cube] = start
+    heap.push(start, cube)
   })
   // The 26 neighbours of a cube and the length of the edge to each, in metres.
   const offsets: [number, number, number, number][] = []

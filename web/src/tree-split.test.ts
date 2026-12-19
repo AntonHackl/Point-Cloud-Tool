@@ -62,6 +62,18 @@ describe('splitTrees', () => {
     expect(splitTrees(Float32Array.from(xyz), [seeds[0]]).unreached).toBe(0)
   })
 
+  it('splits the same with clicks at different heights on the stems', () => {
+    const xyz: number[] = []
+    const truth: number[] = []
+    tree(0, 0, 1.55, 0, xyz, truth)
+    tree(3.2, 0, 1.55, 1, xyz, truth)
+    // One click near the ground, one high on the other stem, just below its crown.
+    const { parts } = splitTrees(Float32Array.from(xyz), [nearest(xyz, 0, 0, 0.5), nearest(xyz, 3.2, 0, 6.5)], 0.15)
+    let wrong = 0
+    for (let point = 0; point < truth.length; point++) if (parts[point] !== truth[point]) wrong++
+    expect(wrong).toBe(0)
+  })
+
   it('splits disconnected parts by their seeds and gives a part without a seed to the nearest tree', () => {
     // Three short rods far apart: seeds in the first two; the third is nearer the second.
     const xyz: number[] = []
