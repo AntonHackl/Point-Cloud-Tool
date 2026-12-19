@@ -1417,9 +1417,23 @@ function enterArea(points: Uint32Array, camera: CameraView, message: string, ori
   if (origin) areaOrigins.set(points, origin)
   // A new area, not a refinement of the current one: it keeps only an origin of its own.
   changeArea(points, message, selectionNow(), NO_POINTS, false)
+  endFocusOutsideArea()
   viewport.setCameraView(camera)
   cameraSaver.markDirty()
   renderUi()
+}
+
+/**
+ * Ends a focus on an instance with no point in the area, which would leave the view empty,
+ * such as when A brings back an area whose points have since moved to another instance.
+ */
+function endFocusOutsideArea() {
+  const instances = instanceSource()
+  if (!scope || !instanceFocus() || !focusTarget || !instances) return
+  for (const point of scope.points) if (instances[point] === focusTarget) return
+  const label = activeEdits?.instances.get(focusTarget)?.label ?? focusTarget
+  setFocus('normal')
+  notify('Instance ' + label + ' has no points in this area, so the whole area shows.')
 }
 
 /** A: from the area to the whole plot, and back to the same area and view. */
@@ -4327,6 +4341,7 @@ function moveArea(direction: 'undo' | 'redo') {
   showLassoCount(viewport.setSelection(selection))
   restoreSteps(selection)
   notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + change.message)
+  endFocusOutsideArea()
   renderUi()
 }
 
