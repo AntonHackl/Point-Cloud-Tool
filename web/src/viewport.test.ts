@@ -34,7 +34,8 @@ function makeViewport(positions = new Float32Array([-0.7, 0, -1, -0.3, 0, -1, 0.
     lassoMask: {}, lassoPolygons: [], lassoCount: 0,
     visibilityRevision: 0, selectionRevision: 0, contextSelectable: false,
     camera, viewCamera: camera.clone(), viewRotation: new Quaternion(),
-    display: { uniforms: { contextStrength: { value: 0 }, reviewedProtection: { value: null }, protectedGroupCount: { value: 0 } } },
+    display: { uniforms: { contextStrength: { value: 0 }, reviewedProtection: { value: null }, protectedGroupCount: { value: 0 }, sliceMin: { value: 0 }, sliceMax: { value: 0 } } },
+    picking: { uniforms: { sliceMin: { value: 0 }, sliceMax: { value: 0 } } },
     protectionFocus: 0, draw: () => {},
   })
   return viewport
@@ -105,6 +106,31 @@ it('keeps each stroke and polygon at its original depth limit when replaying', (
   viewport.setFarLimit(undefined)
   expect(viewport.setVisibility()).toBe(1)
   expect([...viewport.lassoSelection()]).toEqual([1])
+})
+
+it('selects only points inside the height slice, and gives them back when it widens', () => {
+  // Screen x = 1.5, 3.5, 5.5 and 7.5, at heights z = -1.1, -2, -3 and -4.
+  const viewport = makeViewport(new Float32Array([-0.6, 0, -1.1, -0.6, 0, -2, 0.3, 0, -3, 2, 0, -4]))
+  expect(viewport.applyLasso(rectangle(0, 10), 'add')).toBe(4)
+  expect(viewport.setHeightLimits({ min: -3.5, max: -1.5 })).toBe(2)
+  expect([...viewport.lassoSelection()]).toEqual([1, 2])
+  expect(viewport.selectableCount()).toBe(2)
+  expect([0, 1, 2, 3].map(point => viewport.canSelect(point))).toEqual([false, true, true, false])
+  // Strokes, polygons and point sets all keep to it.
+  expect(stroke(viewport, 0, 4, 'add')).toBe(2)
+  expect(viewport.setSelection(Uint32Array.of(0, 1, 2, 3))).toBe(2)
+  expect(viewport.applyLasso(rectangle(0, 10), 'replace')).toBe(2)
+  // Widening it replays the steps over the points it shows again.
+  expect(viewport.setHeightLimits(undefined)).toBe(4)
+  expect(viewport.selectabilityRevision).toBeGreaterThan(0)
+  // Limits compare as 32-bit floats, like the positions and the shader: -1.1 keeps the point at -1.1.
+  expect(viewport.setHeightLimits({ min: -1.1, max: Infinity })).toBe(1)
+  expect([...viewport.lassoSelection()]).toEqual([0])
+  // While a slider is dragged, the selection follows only when asked to.
+  expect(viewport.setHeightLimits({ min: -2.5, max: Infinity }, false)).toBe(1)
+  expect(viewport.canSelect(1)).toBe(true)
+  expect(viewport.replaySelection()).toBe(2)
+  expect([...viewport.lassoSelection()]).toEqual([0, 1])
 })
 
 it('freezes the selection before changing area or context selectability', () => {

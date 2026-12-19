@@ -16,6 +16,10 @@ import {
   clampContextStrength, clampEdlStrength, clampPointSize, clampSsaoRadius, clampSsaoStrength, createDisplaySettings, stepPointSize, type DisplaySettings,
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
+import {
+  formatHeight, formatSlice, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, shownSlice, sliceLimits, topHeight,
+  withFrom, withTo, type HeightRange, type HeightSlice,
+} from './height-slice'
 import { EditQueue } from './edit-sync'
 import { PlotTabs } from './plot-tabs'
 import { Edit, revertPlan, type Commit, type FieldChange } from './history'
@@ -116,6 +120,12 @@ const menuButton = element<HTMLButtonElement>('menu-button')
 const menu = element('menu')
 const areasButton = element<HTMLButtonElement>('areas-button')
 const areasMenu = element('areas-menu')
+const heightButton = element<HTMLButtonElement>('height-button')
+const heightPanel = element('height-panel')
+const heightFrom = element<HTMLInputElement>('height-from')
+const heightTo = element<HTMLInputElement>('height-to')
+const heightFromValue = element<HTMLOutputElement>('height-from-value')
+const heightToValue = element<HTMLOutputElement>('height-to-value')
 const pointSizeSlider = element<HTMLInputElement>('point-size')
 const pointSizeValue = element<HTMLOutputElement>('point-size-value')
 const edlButton = element<HTMLButtonElement>('edl')
@@ -445,6 +455,14 @@ let preferLabels = true
 let farLimit: number | undefined
 /** Alt+scroll changed the depth limit, so releasing Alt shouldn't open the browser menu. */
 let farLimitScrolled = false
+/** The height slice, in metres above the plot's lowest point; undefined shows all heights. */
+let heightSlice: HeightSlice | undefined
+/** The z of the open plot's lowest and highest point. */
+let heightRange: HeightRange | undefined
+/** While a height slider is dragged, the timer that brings the selection up to date once it rests. */
+let heightReplay: number | undefined
+/** How long a height slider rests before the selection follows it. */
+const HEIGHT_SETTLE_MS = 150
 
 try {
   // Focus the view before the selection tools claim the pointer event.
@@ -555,6 +573,17 @@ try {
   brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   farLimitSlider.addEventListener('input', () => setFarLimit(farLimitAt(Number(farLimitSlider.value), viewport.farRange())))
+  heightButton.addEventListener('click', () => heightPanel.hidden ? openHeightPanel() : closeHeightPanel())
+  heightFrom.addEventListener('input', () => {
+    if (heightRange) setHeightSlice(withFrom(heightSlice, heightAt(Number(heightFrom.value), heightRange), heightRange), true)
+  })
+  heightTo.addEventListener('input', () => {
+    if (heightRange) setHeightSlice(withTo(heightSlice, heightAt(Number(heightTo.value), heightRange), heightRange), true)
+  })
+  for (const slider of [heightFrom, heightTo]) slider.addEventListener('change', settleHeightSlice)
+  // Nothing may read the selection before it follows the slice.
+  for (const type of ['keydown', 'pointerdown'] as const) window.addEventListener(type, settleHeightSlice, { capture: true })
+  element('height-reset').addEventListener('click', () => setHeightSlice(undefined))
   viewportContainer.addEventListener('pointermove', hoverMoved)
   for (const type of ['pointerleave', 'pointerdown', 'wheel'] as const) viewportContainer.addEventListener(type, hideHover, { passive: true })
   window.addEventListener('keydown', hideHover)
@@ -704,6 +733,7 @@ try {
     if (!menu.hidden && !menu.parentElement!.contains(target)) closeMenu()
     if (openShadingPanel() && !openShadingPanel()!.parentElement!.contains(target)) setShadingPanel(undefined)
     if (!areasMenu.hidden && !areasMenu.parentElement!.contains(target)) closeAreasMenu()
+    if (!heightPanel.hidden && !heightPanel.parentElement!.contains(target)) closeHeightPanel()
   })
   areasButton.addEventListener('click', () => areasMenu.hidden ? openAreasMenu() : closeAreasMenu())
   areasMenu.addEventListener('click', event => {
@@ -1004,6 +1034,77 @@ function openAreasMenu() {
 function closeAreasMenu() {
   areasMenu.hidden = true
   areasButton.setAttribute('aria-expanded', 'false')
+}
+
+/** Opens the Height panel; with `focus`, puts the keyboard on its From slider. */
+function openHeightPanel(focus = false) {
+  if (!cloud || opening) return
+  closeMenu()
+  closeAreasMenu()
+  setShadingPanel(undefined)
+  heightPanel.hidden = false
+  heightButton.setAttribute('aria-expanded', 'true')
+  renderHeight()
+  if (focus) heightFrom.focus()
+}
+
+function closeHeightPanel() {
+  heightPanel.hidden = true
+  heightButton.setAttribute('aria-expanded', 'false')
+}
+
+/**
+ * Sets the height slice, or shows all heights again. Points outside are hidden like
+ * hidden points, and the selection keeps only the points inside; widening the slice
+ * gives back what the lasso and brush steps took there, as showing a class does.
+ */
+function setHeightSlice(slice: HeightSlice | undefined, dragging = false) {
+  if (!cloud || !heightRange) return
+  heightSlice = slice
+  const limits = slice && sliceLimits(slice, heightRange)
+  window.clearTimeout(heightReplay)
+  heightReplay = undefined
+  if (dragging) {
+    // The view follows at once; the selection, which can take tens of milliseconds, once the slider rests.
+    viewport.setHeightLimits(limits, false)
+    heightReplay = window.setTimeout(settleHeightSlice, HEIGHT_SETTLE_MS)
+  } else {
+    showLassoCount(viewport.setHeightLimits(limits))
+  }
+  renderHeight()
+}
+
+/** Brings the selection up to date with a height slice set by dragging, if it isn't yet. */
+function settleHeightSlice() {
+  if (heightReplay === undefined) return
+  window.clearTimeout(heightReplay)
+  heightReplay = undefined
+  showLassoCount(viewport.replaySelection())
+}
+
+/** Shows the height slice on the Height button and in its panel. */
+function renderHeight() {
+  const slice = heightSlice
+  const text = heightButtonText(slice && heightRange ? shownSlice(slice, heightRange) : slice)
+  if (heightButton.textContent !== text) heightButton.textContent = text
+  heightButton.setAttribute('aria-pressed', String(!!slice))
+  const range = heightRange
+  if (heightPanel.hidden || !range) return
+  const top = topHeight(range)
+  const from = slice?.from ?? 0
+  const to = slice?.to ?? top
+  // The maximum first: a value past the old one would be cut to it.
+  heightFrom.max = heightTo.max = String(heightSteps(range))
+  for (const [input, height] of [[heightFrom, from], [heightTo, to]] as const) {
+    const position = heightPosition(height, range)
+    if (Number(input.value) !== position) input.value = String(position)
+  }
+  const shown = shownSlice({ from, to }, range)
+  heightFromValue.value = formatHeight(shown.from)
+  heightToValue.value = formatHeight(shown.to)
+  element('height-summary').textContent = slice
+    ? formatSlice(shown)
+    : 'All heights, ' + formatHeight(range.highest - range.lowest)
 }
 
 /** The saved area the current area came from, and whether it changed since. */
@@ -1315,6 +1416,9 @@ function renderUi() {
   reset.disabled = color.disabled = scale.disabled = instanceField.disabled = !loaded
   areasButton.disabled = !loaded
   if (!loaded) closeAreasMenu()
+  heightButton.disabled = !loaded
+  if (!loaded) closeHeightPanel()
+  renderHeight()
   renderAreasList()
   renderNeighbourAction()
   tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
@@ -1947,7 +2051,7 @@ function canSelectStrayParts() {
 /**
  * Search only for the focused instance, and restart when its labels change. The parts are
  * those of the whole instance, as in the review list, whatever is hidden or outside the
- * area; the row says how many of their points are in view when not all are.
+ * height slice; the row says how many of their points are in view when not all are.
  */
 function renderStrayParts() {
   const edits = activeEdits
@@ -2016,8 +2120,8 @@ function selectStrayParts() {
   const points = strayPointsInView()
   const hidden = result.points.length - points.length
   if (!points.length) {
-    notify('None of the ' + counts.format(result.points.length) + ' stray points is in view: they are hidden '
-      + 'or outside the area.')
+    notify('None of the ' + counts.format(result.points.length) + ' stray points is in view: they are hidden, '
+      + 'outside the height slice or outside the area.')
     return
   }
   const draft: StepDraft = {
@@ -2027,7 +2131,7 @@ function selectStrayParts() {
   showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected stray parts', draft)
   if (hidden) notify('Selected the ' + counts.format(points.length) + ' stray points in view; ' + counts.format(hidden)
-    + ' more are hidden or outside the area.')
+    + ' more are hidden, outside the height slice or outside the area.')
 }
 
 /** The stray part `selectNextStrayPart` takes next: the first, or the one after the last it took. */
@@ -2055,7 +2159,7 @@ function selectNextStrayPart() {
   const points = all.filter(point => viewport.canSelect(point))
   const name = 'stray part ' + (part + 1) + ' of ' + counts.format(result.count)
   if (!points.length) {
-    notify('The ' + counts.format(all.length) + ' points of ' + name + ' are hidden or outside the area.')
+    notify('The ' + counts.format(all.length) + ' points of ' + name + ' are hidden, outside the height slice or outside the area.')
     renderStrayParts()
     return
   }
@@ -2072,11 +2176,11 @@ function selectNextStrayPart() {
   if (box) {
     const min = [0, 1, 2].map(axis => Math.min(box.min[axis], (box.min[axis] + box.max[axis]) / 2 - STRAY_FRAME))
     const max = [0, 1, 2].map(axis => Math.max(box.max[axis], (box.min[axis] + box.max[axis]) / 2 + STRAY_FRAME))
-    viewport.frameBox(min, max)
+    frameInSlice({ min, max })
   }
   renderStrayParts()
   if (points.length < all.length) notify('Selected the ' + counts.format(points.length) + ' points of ' + name + ' in view; '
-    + counts.format(all.length - points.length) + ' more are hidden or outside the area.')
+    + counts.format(all.length - points.length) + ' more are hidden, outside the height slice or outside the area.')
 }
 
 function canSelectOrphans() {
@@ -2323,7 +2427,7 @@ function selectCrown() {
   const points = crownPointsInView(found)
   const hidden = left - points.length
   if (!points.length) {
-    notify('None of the ' + counts.format(left) + ' crown points is in view: they are hidden or outside the area.')
+    notify('None of the ' + counts.format(left) + ' crown points is in view: they are hidden, outside the height slice or outside the area.')
     return
   }
   const draft: StepDraft = {
@@ -2333,7 +2437,7 @@ function selectCrown() {
   showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected crown points', draft)
   notify('Selected ' + counts.format(points.length) + ' crown points'
-    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden or outside the area' : '')
+    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden, outside the height slice or outside the area' : '')
     + '. Check them, then Move to… (M) instance ' + to + '.'
     + (shown ? ' Instances ' + label + ' and ' + to + ' are shown alone, side by side; A shows the whole plot.' : ''))
 }
@@ -2451,7 +2555,7 @@ function fixStems(choice: 0 | 1) {
   if (!moveSelection) return
   finishMove(target)
   // The tree it went into may stand mostly out of view, below the top that was in focus.
-  if (activeGroup === target) viewport.focusTree(target)
+  if (activeGroup === target) frameInstance(target)
 }
 
 /** Flags per group of the edited field: 1 for the groups that hold no instance. */
@@ -2498,8 +2602,8 @@ function selectOrphans() {
   const points = orphansInView()
   const hidden = result.points.length - points.length
   if (!points.length) {
-    notify('None of the ' + counts.format(result.points.length) + ' points with no instance is in view: they are hidden '
-      + 'or outside the area.')
+    notify('None of the ' + counts.format(result.points.length) + ' points with no instance is in view: they are hidden, '
+      + 'outside the height slice or outside the area.')
     return
   }
   const draft: StepDraft = {
@@ -2509,7 +2613,7 @@ function selectOrphans() {
   showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected points with no instance', draft)
   notify('Selected ' + counts.format(points.length) + ' points with no instance'
-    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden or outside the area' : '')
+    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden, outside the height slice or outside the area' : '')
     + '. Move to… (M) offers instance ' + label + ' first.')
 }
 
@@ -2548,11 +2652,29 @@ function cycleFocus() {
 function frameView() {
   tutorial.event('framed')
   const box = viewport.selectionBox() ?? scopeBox()
-  if (box) return viewport.frameBox(box.min, box.max)
+  if (box) return frameInSlice(box)
   const focused = focusTarget && instanceBoxes ? boxOf(instanceBoxes, focusTarget) : undefined
-  if (focused) return viewport.frameBox(focused.min, focused.max)
-  if (activeGroup) return viewport.focusTree(activeGroup)
+  if (focused) return frameInSlice(focused)
+  if (activeGroup) return frameInstance(activeGroup)
   viewport.reset()
+}
+
+/** Frames an instance, or with a height slice, the part of it the slice shows. */
+function frameInstance(group: number) {
+  if (!heightSlice) return viewport.focusTree(group)
+  if (!instanceBoxes) computeInstanceBoxes()
+  const box = instanceBoxes && boxOf(instanceBoxes, group)
+  if (box) frameInSlice(box)
+  else viewport.focusTree(group)
+}
+
+/** Frames a box, cut to the height slice if one is set, so F shows what the slice shows. */
+function frameInSlice(box: { min: readonly number[]; max: readonly number[] }) {
+  const limits = heightSlice && heightRange && sliceLimits(heightSlice, heightRange)
+  const min = Math.max(box.min[2], limits ? limits.min : -Infinity)
+  const max = Math.min(box.max[2], limits ? limits.max : Infinity)
+  if (!limits || min > max) return viewport.frameBox(box.min, box.max)
+  viewport.frameBox([box.min[0], box.min[1], min], [box.max[0], box.max[1], max])
 }
 
 /** The box around the scope, if part of the cloud is isolated. */
@@ -3179,7 +3301,7 @@ function focusReviewTree(group: number) {
     changeArea(undefined, 'Ended the isolation: instance ' + label + ' is outside it', NO_POINTS, NO_POINTS)
     notify('Ended the isolation to show instance ' + label + ', which is outside it. A or Ctrl+Z brings it back.')
   }
-  viewport.focusTree(group)
+  frameInstance(group)
   showInstance(edits, group)
   if (!instanceBoxes) computeInstanceBoxes()
   setFocus(focusMode === 'isolated' ? 'isolated' : 'neighbours', group)
@@ -3298,6 +3420,7 @@ function selectionContext(): SelectionContext {
   const context: SelectionContext = { selectable: viewport.selectableCount() }
   const far = viewport.activeFarLimit()
   if (far !== undefined) context.farLimit = far
+  if (heightSlice) context.height = { min: heightSlice.from, max: heightSlice.to }
   if (hiddenPoints) context.hidden = { points: hiddenPoints.count, key: hiddenPoints.others ? 'Shift+H' : 'H' }
   const classes = classSource()
   const hidden = classes && hiddenClasses.get(classes.field)
@@ -4579,8 +4702,12 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     segmenter?.reset()
     viewport.setCloud(new Float32Array(positions), dataset.bounds, colors && new Uint8Array(colors))
     if (dataset.camera) viewport.setCameraView(dataset.camera)
-    // A distance from one plot rarely suits another.
+    // A distance from one plot rarely suits another, nor do heights. The viewport drops its slice with the cloud.
     setFarLimit(undefined)
+    heightRange = heightRangeOf(viewport.positions!)
+    heightSlice = undefined
+    window.clearTimeout(heightReplay)
+    heightReplay = undefined
     if (cloud?.id !== dataset.id) hiddenClasses.clear()
     cloud = dataset
     compactable = dataset.compactable
@@ -4952,6 +5079,7 @@ function stepBack() {
   if (!menu.hidden) closeMenu()
   else if (!areasMenu.hidden) closeAreasMenu()
   else if (openShadingPanel()) setShadingPanel(undefined)
+  else if (!heightPanel.hidden) closeHeightPanel()
   else if (drafting()) lasso.cancelDraft()
   else if (moveSelection) cancelMove()
   else if (segmenting()) segmenter!.cancel()
@@ -5181,7 +5309,7 @@ function showPalette() {
         section: 'Go to', label: 'Instance ' + label,
         run: () => {
           if (!activeEdits || !groupCount(activeEdits, group)) return notify('Instance ' + label + ' has no points.')
-          viewport.focusTree(group)
+          frameInstance(group)
           showInstance(activeEdits, group)
         },
       })
@@ -5231,7 +5359,7 @@ function registerCommands() {
       id: 'back',
       keys: ['Escape'],
       help: { text: 'Step back: cancel the polygon, leave the tool, clear the selection, show hidden points, …' },
-      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || wandTool() || selectedCount() > 0
+      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || !heightPanel.hidden || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || wandTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || extending || cutting || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
@@ -5348,6 +5476,8 @@ function registerCommands() {
     })),
     { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
     { id: 'far-limit-off', keys: [], label: 'Depth limit: off', enabled: () => farLimit !== undefined, run: () => setFarLimit(undefined) },
+    { id: 'height-slice', keys: [], label: 'Height slice…', enabled: () => !heightButton.disabled, run: () => openHeightPanel(true) },
+    { id: 'height-slice-off', keys: [], label: 'Height slice: off', enabled: () => !!heightSlice, run: () => setHeightSlice(undefined) },
     { id: 'edl', keys: [], label: 'Eye-dome lighting (EDL) on / off', enabled: () => !!cloud, run: toggleEdl },
     { id: 'ssao', keys: [], label: 'Ambient occlusion (SSAO) on / off', enabled: () => !!cloud, run: toggleSsao },
     { id: 'points-smaller', keys: [], label: 'Points: smaller', run: () => display.set({ pointSize: stepPointSize(display.get().pointSize, -1) }) },
