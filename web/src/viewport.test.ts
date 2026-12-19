@@ -23,6 +23,7 @@ function makeViewport(positions = new Float32Array([-0.7, 0, -1, -0.3, 0, -1, 0.
   const count = positions.length / 3
   const geometry = new BufferGeometry()
   geometry.setAttribute('position', new BufferAttribute(positions, 3))
+  geometry.setAttribute('group', new BufferAttribute(Uint32Array.from({ length: count }, (_, point) => point), 1))
   geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(VISIBLE), 1))
   geometry.setAttribute('lassoSelected', new BufferAttribute(new Uint8Array(count), 1))
   const viewport: Viewport = Object.create(Viewport.prototype)
@@ -33,7 +34,8 @@ function makeViewport(positions = new Float32Array([-0.7, 0, -1, -0.3, 0, -1, 0.
     lassoMask: {}, lassoPolygons: [], lassoCount: 0,
     visibilityRevision: 0, selectionRevision: 0, contextSelectable: false,
     camera, viewCamera: camera.clone(), viewRotation: new Quaternion(),
-    display: { uniforms: { contextStrength: { value: 0 } } }, draw: () => {},
+    display: { uniforms: { contextStrength: { value: 0 }, reviewedProtection: { value: null }, protectedGroupCount: { value: 0 } } },
+    protectionFocus: 0, draw: () => {},
   })
   return viewport
 }
@@ -136,6 +138,48 @@ it('replays from restored points when replacing or removing a Segment result', (
   viewport.clearLasso()
   expect(stroke(viewport, 6, 8, 'add')).toBe(1)
   expect([...viewport.lassoSelection()]).toEqual([3])
+})
+
+it('applies protection to lasso, brush and point sets, with a single skipped count per gesture', () => {
+  const viewport = makeViewport()
+  const skipped = vi.fn()
+  viewport.setVisibility(Uint8Array.of(VISIBLE, VISIBLE, HIDDEN, VISIBLE, VISIBLE))
+  viewport.setProtectedGroups(Uint8Array.of(0, 1, 1, 0), 3)
+
+  expect(viewport.selectableCount()).toBe(3)
+  expect(viewport.canSelect(1)).toBe(false)
+  expect(viewport.canSelect(3)).toBe(true)
+  expect(viewport.setSelection(Uint32Array.of(0, 1, 2, 3, 4))).toBe(3)
+  viewport.clearLasso()
+  expect(viewport.applyLasso(rectangle(0, 10), 'replace', skipped)).toBe(3)
+  expect([...viewport.lassoSelection()]).toEqual([0, 3, 4])
+  expect(skipped.mock.calls).toEqual([[1]])
+
+  viewport.clearLasso()
+  viewport.beginStroke()
+  viewport.paintStroke(strip(0, 4), 'add')
+  viewport.paintStroke(strip(0, 6), 'add')
+  expect(skipped.mock.calls).toEqual([[1]])
+  expect(viewport.endStroke(strip(0, 10), 'add', skipped)).toBe(3)
+  expect([...viewport.lassoSelection()]).toEqual([0, 3, 4])
+  expect(skipped.mock.calls).toEqual([[1], [1]])
+  viewport.filterLasso()
+  expect(skipped).toHaveBeenCalledTimes(2)
+})
+
+it('invalidates cached selections and strokes when focus changes without reselecting old hits', () => {
+  const viewport = makeViewport()
+  viewport.setProtectedGroups(Uint8Array.of(0, 0, 1), 1)
+  expect(stroke(viewport, 0, 10, 'add')).toBe(4)
+  const revision = viewport.selectabilityRevision
+
+  expect(viewport.setProtectedGroups(Uint8Array.of(0, 1), 2)).toBe(3)
+  expect(viewport.selectabilityRevision).toBeGreaterThan(revision)
+  expect([...viewport.lassoSelection()]).toEqual([0, 3, 4])
+  expect(stroke(viewport, 0, 10, 'add')).toBe(4)
+  expect([...viewport.lassoSelection()]).toEqual([0, 2, 3, 4])
+  expect(viewport.setProtectedGroups(undefined)).toBe(4)
+  expect([...viewport.lassoSelection()]).toEqual([0, 2, 3, 4])
 })
 
 it('keeps late stroke releases about as quick as early ones', () => {

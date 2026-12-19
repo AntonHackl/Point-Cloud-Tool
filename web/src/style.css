@@ -434,6 +434,7 @@ kbd {
 /* While a click on a row moves points there, each row shows where they would go. */
 .neighbour-list.moves .class-name::before { content: '→'; color: var(--accent); margin-right: 2px; }
 .stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
+#protect-reviewed[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .palette-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; }
 
 /* Command search (Ctrl+K) */
