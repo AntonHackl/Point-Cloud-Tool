@@ -133,6 +133,7 @@
         <p><button id="empty-choose" type="button" class="empty-choose">Choose a plot</button> (Ctrl+O), or drop a LAS/LAZ file here.</p>
       </div>
       <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
+      <div id="slice-drag-label" class="slice-drag-label" aria-hidden="true" hidden></div>
       <div class="tools">
         <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>
@@ -220,20 +221,28 @@
           <div id="areas-menu" class="menu-list areas-menu" role="menu" aria-label="Saved areas" hidden></div>
         </div>
         <div class="menu">
-          <button id="height-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false" aria-controls="height-panel" title="Height slice: show and select only the points between two heights above the plot's lowest point" disabled>Height</button>
+          <button id="height-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false" aria-controls="height-panel" title="Height slice: show and select only the points between two heights" disabled>Height</button>
           <div id="height-panel" class="menu-list shading-options height-panel" role="dialog" aria-label="Height slice" hidden>
-            <p class="height-note">Metres above the plot's lowest point. Points outside are not drawn and can't be selected.</p>
+            <label class="shading-option height-base" title="What the heights are measured from: the plot's lowest point, one level across the plot, or the ground, the lowest points around, so on a slope the slice follows the terrain.">
+              <span>Above</span>
+              <select id="height-base" aria-label="Measure heights above">
+                <option value="lowest">the plot's lowest point</option>
+                <option value="ground">the ground</option>
+              </select>
+            </label>
+            <p id="height-note" class="height-note"></p>
             <label class="shading-option" title="The lowest height shown">
               <span>From</span>
               <input id="height-from" type="range" min="0" max="1" step="1" value="0" aria-label="Height slice from">
-              <output id="height-from-value" for="height-from"></output>
+              <span class="height-number"><input id="height-from-value" type="number" min="0" step="0.1" inputmode="decimal" aria-label="Height slice from, in metres" title="Type a height, then Enter"> m</span>
             </label>
             <label class="shading-option" title="The highest height shown">
               <span>To</span>
               <input id="height-to" type="range" min="0" max="1" step="1" value="1" aria-label="Height slice to">
-              <output id="height-to-value" for="height-to"></output>
+              <span class="height-number"><input id="height-to-value" type="number" min="0" step="0.1" inputmode="decimal" aria-label="Height slice to, in metres" title="Type a height, then Enter"> m</span>
             </label>
             <div class="height-foot">
+              <label class="height-on" title="Turn the slice off and on again; its heights stay"><input id="height-on" type="checkbox"> On</label>
               <span id="height-summary" role="status"></span>
               <button id="height-reset" type="button" title="Show all heights again">Reset</button>
             </div>

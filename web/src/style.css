@@ -250,10 +250,20 @@ kbd {
 .shading-option output { color: #e6eef2; text-align: right; font-variant-numeric: tabular-nums; }
 .view-tools [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0d2a22; }
 .height-panel { min-width: 19rem; }
-.height-panel .shading-option { grid-template-columns: 3rem 1fr 3.6rem; }
+.height-panel .shading-option { grid-template-columns: 3rem 1fr 4.6rem; }
+.height-number { display: flex; align-items: center; gap: .25rem; white-space: nowrap; }
+.height-number input { width: 3.6rem; padding: .15rem .3rem; font: inherit; font-variant-numeric: tabular-nums; }
+.height-panel .height-base { grid-template-columns: 3rem 1fr; }
 .height-note { margin: 0; max-width: 18rem; color: var(--muted); font-size: .8rem; }
 .height-foot { display: flex; align-items: center; gap: .6rem; font-size: .85rem; font-variant-numeric: tabular-nums; }
 .height-foot span { color: #e6eef2; }
+.height-on { display: inline-flex; align-items: center; gap: .3rem; cursor: pointer; }
+/* The height of a face of the slice being dragged in the view, next to the pointer. */
+.slice-drag-label {
+  position: absolute; left: 0; top: 0; z-index: 2; padding: .15rem .45rem; border: 1px solid #4da3ff; border-radius: 4px;
+  background: rgb(13 23 29 / .92); color: #e6eef2; font-size: .85rem; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.slice-drag-label[hidden] { display: none; }
 .menu-list .height-foot button { margin-left: auto; border: 1px solid var(--line); padding: .3rem .7rem; }
 .point-size output { min-width: 2.8rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
 /* While the history drawer is open, the bars in the middle center on the space left of it. */

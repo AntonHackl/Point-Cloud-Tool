@@ -26,6 +26,7 @@ function makeViewport(positions = new Float32Array([-0.7, 0, -1, -0.3, 0, -1, 0.
   geometry.setAttribute('group', new BufferAttribute(Uint32Array.from({ length: count }, (_, point) => point), 1))
   geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(VISIBLE), 1))
   geometry.setAttribute('lassoSelected', new BufferAttribute(new Uint8Array(count), 1))
+  geometry.setAttribute('aboveGround', new BufferAttribute(new Uint16Array(count), 1))
   const viewport: Viewport = Object.create(Viewport.prototype)
   // Run selection and projection without creating a WebGL renderer.
   const camera = new PerspectiveCamera(90, 1)
@@ -34,8 +35,13 @@ function makeViewport(positions = new Float32Array([-0.7, 0, -1, -0.3, 0, -1, 0.
     lassoMask: {}, lassoPolygons: [], lassoCount: 0,
     visibilityRevision: 0, selectionRevision: 0, contextSelectable: false,
     camera, viewCamera: camera.clone(), viewRotation: new Quaternion(),
-    display: { uniforms: { contextStrength: { value: 0 }, reviewedProtection: { value: null }, protectedGroupCount: { value: 0 }, sliceMin: { value: 0 }, sliceMax: { value: 0 } } },
-    picking: { uniforms: { sliceMin: { value: 0 }, sliceMax: { value: 0 } } },
+    display: {
+      uniforms: {
+        contextStrength: { value: 0 }, reviewedProtection: { value: null }, protectedGroupCount: { value: 0 },
+        sliceMin: { value: 0 }, sliceMax: { value: 0 }, sliceGround: { value: false },
+      },
+    },
+    picking: { uniforms: { sliceMin: { value: 0 }, sliceMax: { value: 0 }, sliceGround: { value: false } } },
     protectionFocus: 0, draw: () => {},
   })
   return viewport
@@ -138,6 +144,27 @@ it('selects only points inside the height slice, and gives them back when it wid
   expect(viewport.canSelect(1)).toBe(true)
   expect(viewport.replaySelection()).toBe(2)
   expect([...viewport.lassoSelection()]).toEqual([0, 1])
+})
+
+it('measures the height slice from the ground under each point when given its heights', () => {
+  // Screen x = 1.5, 3.5, 5.5 and 7.5; on a slope, so the lowest z is not the lowest above the ground.
+  const viewport = makeViewport(new Float32Array([-0.6, 0, -1.1, -0.6, 0, -2, 0.3, 0, -3, 2, 0, -4]))
+  const ground = Uint16Array.of(50, 250, 120, 300)
+  expect(viewport.applyLasso(rectangle(0, 10), 'add')).toBe(4)
+  // 1 to 2.5 m above the ground: centimetres, ends included, whatever the z.
+  expect(viewport.setHeightLimits({ min: 1.2, max: 2.5 }, true, ground)).toBe(2)
+  expect([...viewport.lassoSelection()]).toEqual([1, 2])
+  expect([0, 1, 2, 3].map(point => viewport.canSelect(point))).toEqual([false, true, true, false])
+  const uniforms = (viewport as unknown as { display: { uniforms: Record<string, { value: unknown }> } }).display.uniforms
+  expect([uniforms.sliceMin.value, uniforms.sliceMax.value, uniforms.sliceGround.value]).toEqual([120, 250, true])
+  // The same numbers without the heights are z values again.
+  expect(viewport.setHeightLimits({ min: -3.5, max: -1.5 })).toBe(2)
+  expect([0, 1, 2, 3].map(point => viewport.canSelect(point))).toEqual([false, true, true, false])
+  expect(uniforms.sliceGround.value).toBe(false)
+  // An open end keeps everything beyond it; the point selected before it left the slice comes back.
+  expect(viewport.setHeightLimits({ min: 2, max: Infinity }, true, ground)).toBe(2)
+  expect([0, 1, 2, 3].map(point => viewport.canSelect(point))).toEqual([false, true, false, true])
+  expect([...viewport.lassoSelection()]).toEqual([1, 3])
 })
 
 it('freezes the selection before changing area or context selectability', () => {
