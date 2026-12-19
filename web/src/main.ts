@@ -53,6 +53,7 @@ import type { StrayParts } from './stray-parts.worker'
 import { MAX_SEEDS, NO_PART, SPLIT_VOXEL } from './tree-split'
 import type { SplitAnswer } from './tree-split.worker'
 import { TreeSplitter } from './tree-splitter'
+import { findTouching, TOUCH_REACH, type TouchingResult } from './touching'
 import type { TreeSplit as TreeSplitSource } from './api-types/TreeSplit'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
@@ -400,6 +401,13 @@ type OrphanSearch = {
 let orphanCache: OrphanSearch | undefined
 /** Which classes of the paired class field are those of instance points, for the labels they were counted at. */
 let instanceClassCache: { key: string; flags: Uint8Array } | undefined
+/**
+ * The instances that touch the selection, for Move to. The search starts a moment after the
+ * selection or the labels last changed, never during a brush stroke, and is keyed on both.
+ */
+let touchSearch: { key: string; controller: AbortController; timer: number; result?: TouchingResult } | undefined
+/** How long the selection must stay the same before the touching instances are searched. */
+const TOUCH_DELAY = 250
 /** The instances of the edited field that fall apart, for the review list; searched a moment after the labels change. */
 /** Stray parts with fewer points than this are marked quietly in the review list. */
 const STRAY_MARKED = 50
@@ -1470,6 +1478,16 @@ function actionModel(): ActionBarModel {
         color: (edits.instances.get(group)?.color ?? GREY) as [number, number, number],
         key: String(index + 1),
       })),
+      touching: touchingSelection()?.touches.flatMap(({ group, touching }) => {
+        const instance = edits.instances.get(group)
+        if (!instance) return []
+        const neighbour = neighbours.slice(0, NEIGHBOUR_KEYS).findIndex(entry => entry.group === group)
+        return [{
+          group, label: instance.label, color: (instance.color ?? GREY) as [number, number, number],
+          touching, of: selectedCount(), reach: TOUCH_REACH, about: touchSearch?.result?.sampled,
+          key: neighbour < 0 ? undefined : String(neighbour + 1),
+        }]
+      }),
     }
   }
   if (mode === 'instances' && activeGroup) {
@@ -1477,6 +1495,49 @@ function actionModel(): ActionBarModel {
     if (label !== undefined) return { kind: 'instance', label, count: groupCount(edits, activeGroup), splitTrees: canSplitTrees() }
   }
   return { kind: 'hidden' }
+}
+
+/**
+ * The instances that touch the selection, once the search for the current selection and labels
+ * is done; until then none. Starts the search when either changed.
+ */
+function touchingSelection() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  if (mode !== 'instances' || !edits || !positions || !cloud || activeField === undefined || !selectedCount()) {
+    stopTouchSearch()
+    return undefined
+  }
+  const key = [cloud.id, activeField, viewport.selectionRevision, editRevision].join(':')
+  if (touchSearch?.key === key) return touchSearch.result
+  stopTouchSearch()
+  const controller = new AbortController()
+  const search = { key, controller, timer: 0, result: undefined as TouchingResult | undefined }
+  const start = () => {
+    if (controller.signal.aborted) return
+    // A stroke still changes the selection: wait for it to end.
+    if (brush.active || drafting()) {
+      search.timer = window.setTimeout(start, TOUCH_DELAY)
+      return
+    }
+    void findTouching(positions, edits.groups, viewport.lassoSelection(), controller.signal).then(result => {
+      if (controller.signal.aborted || touchSearch !== search) return
+      search.result = result
+      renderActionBar(actionBar, actionModel())
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }
+  search.timer = window.setTimeout(start, TOUCH_DELAY)
+  touchSearch = search
+  return undefined
+}
+
+function stopTouchSearch() {
+  if (!touchSearch) return
+  touchSearch.controller.abort()
+  window.clearTimeout(touchSearch.timer)
+  touchSearch = undefined
 }
 
 /** What the selection is made of, for the action bar. */

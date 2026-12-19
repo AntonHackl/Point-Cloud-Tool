@@ -1,10 +1,10 @@
 import type { StrayInput, StrayParts } from './stray-parts.worker'
-import type { GroupParts } from './connected'
+import { STRAY_GAP, type GroupParts } from './connected'
 import type { PartsInput } from './instance-parts.worker'
 import type { OrphanInput } from './orphans.worker'
 import { ORPHAN_GAP } from './orphans'
 
-export const STRAY_GAP = 0.5
+export { STRAY_GAP }
 
 /** Copies only this instance's selectable points and runs the flood fill off the UI thread. */
 export async function findStrayParts(

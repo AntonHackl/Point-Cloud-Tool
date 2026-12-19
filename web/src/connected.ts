@@ -1,3 +1,6 @@
+/** The gap, in metres, at which an instance falls apart into parts for the review list and Select stray parts. */
+export const STRAY_GAP = 0.5
+
 /**
  * The part of a label that hangs together, for the Wand's connected mode: from the clicked
  * point, every point of the same group that can be reached in steps across gaps of about
