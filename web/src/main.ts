@@ -2782,7 +2782,10 @@ function renderReview() {
       + (split ? counts.format(split.stray) + (split.stray === 1 ? ' stray point, ' : ' stray points, ') : '')
       + (missing ? counts.format(missing.points) + ' points with no instance next to it, ' : '') + (done ? 'reviewed' : 'not reviewed'))
     if (tree.group === activeGroup) selected = button
-    label.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
+    const name = document.createElement('span')
+    name.className = 'review-name'
+    name.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
+    label.append(name)
     detail.className = 'muted'
     detail.textContent = counts.format(tree.pointCount)
     if (split) {
