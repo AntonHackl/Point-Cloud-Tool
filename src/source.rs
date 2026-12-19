@@ -226,6 +226,20 @@ pub struct SelectionContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub area: Option<AreaContext>,
+    /// The height slice, if one was set: points outside it could not be selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub height: Option<HeightContext>,
+}
+
+/// The height slice, in metres above the plot's lowest point (the lowest z among its
+/// points). Up is +z. An end at the bottom or top of the plot keeps everything beyond it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HeightContext {
+    pub min: f64,
+    pub max: f64,
 }
 
 /// Points hidden with H or Shift+H.
@@ -457,5 +471,26 @@ mod tests {
         .unwrap();
         assert_eq!(source.steps.as_ref().unwrap().len(), 5);
         assert!(matches!(source.steps.unwrap()[0].by, StepKind::Snap { .. }));
+    }
+
+    #[test]
+    fn reads_contexts_with_and_without_a_height_slice() {
+        // Logs written before the height slice have no `height`.
+        let old: SelectionContext = serde_json::from_value(serde_json::json!({ "selectable": 10, "farLimit": 30 })).unwrap();
+        assert_eq!(old.height, None);
+        assert_eq!(serde_json::to_value(&old).unwrap(), serde_json::json!({ "selectable": 10, "farLimit": 30.0 }));
+
+        let sliced = serde_json::json!({ "selectable": 10, "height": { "min": 1.0, "max": 6.5 } });
+        let context: SelectionContext = serde_json::from_value(sliced.clone()).unwrap();
+        assert_eq!(context.height, Some(HeightContext { min: 1.0, max: 6.5 }));
+        assert_eq!(serde_json::to_value(&context).unwrap(), sliced);
+
+        // An edit whose steps were made with a slice keeps its source.
+        let mut step = step(2, 0);
+        step["context"] = sliced;
+        let mut op = edit(source(vec![step]));
+        let mut points = vec![1, 2, 3, 4];
+        assert_eq!(fit_source(&mut op, &mut points, 10), None);
+        assert!(op.source.is_some());
     }
 }

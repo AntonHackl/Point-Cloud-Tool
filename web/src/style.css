@@ -235,6 +235,12 @@ kbd {
 .shading-option input { width: 100%; accent-color: var(--accent); }
 .shading-option output { color: #e6eef2; text-align: right; font-variant-numeric: tabular-nums; }
 .view-tools [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0d2a22; }
+.height-panel { min-width: 19rem; }
+.height-panel .shading-option { grid-template-columns: 3rem 1fr 3.6rem; }
+.height-note { margin: 0; max-width: 18rem; color: var(--muted); font-size: .8rem; }
+.height-foot { display: flex; align-items: center; gap: .6rem; font-size: .85rem; font-variant-numeric: tabular-nums; }
+.height-foot span { color: #e6eef2; }
+.menu-list .height-foot button { margin-left: auto; border: 1px solid var(--line); padding: .3rem .7rem; }
 .point-size output { min-width: 2.8rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
 /* While the history drawer is open, the bars in the middle center on the space left of it. */
 .history-open { --drawer-space: calc(20rem + 20px); }

@@ -53,6 +53,9 @@ const forceSubsampling = switches.has('subsample')
 /** How long after the first move of a drag its frames count as the drag start. */
 const dragStartWindowMs = 400
 
+/** The bounds of the height slice uniforms while there is none: the largest 32-bit float, about. */
+const NO_SLICE = 3e38
+
 /** How much of their color context points keep while they can be selected, at least. */
 const CONTEXT_SELECTABLE_STRENGTH = 0.55
 
@@ -65,6 +68,9 @@ const vertex = /* glsl */ `
   in vec3 position;
   // 255 visible, 128 context (drawn faded), 0 hidden.
   in float visibility;
+  // The height slice: points with z outside are hidden.
+  uniform float sliceMin;
+  uniform float sliceMax;
   #ifdef PICKING
     flat out uint pointId;
   #else
@@ -100,15 +106,17 @@ const vertex = /* glsl */ `
     #ifdef LINEAR_DEPTH
       viewDepth = -viewPosition.z;
     #endif
+    bool sliced = position.z < sliceMin || position.z > sliceMax;
     #ifdef PICKING
       pointId = uint(gl_VertexID) + 1u;
       // Hidden and context points can't be clicked and don't count for the orbit pivot.
-      if (visibility < 200.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      if (visibility < 200.0 || sliced) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     #else
       bool marking = showMarked && marked > 0.5;
       // Context at strength 0 is not drawn, except points that are selected or highlighted.
       bool gone = visibility < 200.0 && contextStrength <= 0.0 && !marking && lassoSelected < 0.5;
-      if ((visibility < 0.5 && !(marking && markHidden)) || gone) {
+      // Points outside the height slice are hidden like hidden points.
+      if (((visibility < 0.5 || sliced) && !(marking && markHidden)) || gone) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
       }
@@ -315,6 +323,8 @@ export class Viewport {
   private pointSize = 3
   /** The depth limit of the Lasso and Brush tools in metres, if any. */
   private farLimit: number | undefined
+  /** The z values the height slice keeps, as 32-bit floats like the positions; undefined keeps all. */
+  private heightLimits: { min: number; max: number } | undefined
   /** Called when the camera moves, for controls that depend on the view. */
   onViewChange: (() => void) | undefined
 
@@ -475,6 +485,8 @@ export class Viewport {
         contextStrength: { value: 0.32 },
         showMarked: { value: false },
         markHidden: { value: false },
+        sliceMin: { value: -NO_SLICE },
+        sliceMax: { value: NO_SLICE },
       },
     })
   }
@@ -556,6 +568,8 @@ export class Viewport {
     this.selectionCache = undefined
     this.lassoCount = 0
     this.strokeCache = undefined
+    this.heightLimits = undefined
+    this.applyHeightLimits()
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
     this.display.uniforms.useColors.value = colors !== undefined
     this.display.uniforms.selectedGroup.value = 0
@@ -632,11 +646,9 @@ export class Viewport {
     if (!this.geometry) return 0
     const visibility = this.geometry.getAttribute('visibility').array
     const groups = this.geometry.getAttribute('group').array
-    const protectedGroups = this.protectedGroups
+    const xyz = this.positions
     let count = 0
-    for (let i = 0; i < visibility.length; i++) {
-      if (!protectedGroups?.[groups[i]] && this.visibleForSelection(visibility[i])) count++
-    }
+    if (xyz) for (let i = 0; i < visibility.length; i++) if (this.selectable(visibility, xyz, groups, i)) count++
     return count
   }
 
@@ -919,19 +931,66 @@ export class Viewport {
 
   /** Whether the lasso, the brush and the Wand may take this point now. */
   canSelect(point: number) {
-    if (!this.geometry || this.isProtected(point)) return false
-    return this.visibleForSelection(this.geometry.getAttribute('visibility').array[point])
+    const xyz = this.positions
+    if (!this.geometry || !xyz) return false
+    return this.selectable(this.geometry.getAttribute('visibility').array, xyz, this.geometry.getAttribute('group').array, point)
   }
 
   isProtected(point: number) {
     return !!this.geometry && !!this.protectedGroups?.[this.geometry.getAttribute('group').array[point]]
   }
 
-  /** Changes whenever the rules for canSelect change. */
+  /** Changes whenever the visibility, context, protection or height slice rules for canSelect change. */
   get selectabilityRevision() { return this.visibilityRevision }
 
-  private visibleForSelection(visibility: number) {
-    return visibility === VISIBLE || (this.contextSelectable && visibility === CONTEXT)
+  /**
+   * Whether the lasso and the brush may take point `i`: by its visibility, its instance not
+   * being protected, and inside the height slice.
+   */
+  private selectable(visibility: ArrayLike<number>, xyz: ArrayLike<number>, groups: ArrayLike<number>, i: number) {
+    return !this.protectedGroups?.[groups[i]] && this.reachable(visibility, xyz, i)
+  }
+
+  /** Whether point `i` could be selected if its instance were not protected: visible, and inside the height slice. */
+  private reachable(visibility: ArrayLike<number>, xyz: ArrayLike<number>, i: number) {
+    const state = visibility[i]
+    if (state !== VISIBLE && !(this.contextSelectable && state === CONTEXT)) return false
+    const limits = this.heightLimits
+    if (!limits) return true
+    const z = xyz[3 * i + 2]
+    return z >= limits.min && z <= limits.max
+  }
+  /**
+   * Sets the z values the height slice keeps, in the coordinates of the positions, or
+   * none. Points outside are not drawn, clicked or selected, like hidden points, and
+   * the selection keeps only points that stay selectable. Returns the selected count.
+   * Without `replay`, the selection waits for `replaySelection`, so a slider can be
+   * dragged quickly while a lasso over millions of points is selected.
+   */
+  setHeightLimits(limits: { min: number; max: number } | undefined, replay = true) {
+    // Compared as the shader compares them, so drawn and selectable points are the same.
+    const next = limits && { min: Math.fround(limits.min), max: Math.fround(limits.max) }
+    const current = this.heightLimits
+    if (next?.min === current?.min && next?.max === current?.max) return this.lassoCount
+    this.heightLimits = next
+    this.applyHeightLimits()
+    if (!this.geometry) return 0
+    this.visibilityRevision++
+    this.draw()
+    return replay ? this.replaySelection() : this.lassoCount
+  }
+
+  /** Keeps the selection to what can be selected now, replaying its steps; returns the selected count. */
+  replaySelection() {
+    return this.lassoPolygons.length || this.selectionBase ? this.filterLasso() : this.lassoCount
+  }
+
+  private applyHeightLimits() {
+    const limits = this.heightLimits
+    for (const material of [this.display, this.picking]) {
+      material.uniforms.sliceMin.value = Math.max(-NO_SLICE, limits?.min ?? -NO_SLICE)
+      material.uniforms.sliceMax.value = Math.min(NO_SLICE, limits?.max ?? NO_SLICE)
+    }
   }
 
   /** In the Lasso and Brush tools the left button draws, so only the middle button orbits. */
@@ -1012,13 +1071,12 @@ export class Viewport {
     const xyz = this.geometry.getAttribute('position').array
     const visibility = this.geometry.getAttribute('visibility').array
     const groups = this.geometry.getAttribute('group').array
-    const protectedGroups = this.protectedGroups
     const count = visibility.length
     const screen = new Float32Array(2 * count)
     const ids = new Uint32Array(count)
     let shown = 0
     for (let i = 0; i < count; i++) {
-      if (protectedGroups?.[groups[i]] || !this.visibleForSelection(visibility[i])) continue
+      if (!this.selectable(visibility, xyz, groups, i)) continue
       if (!project(matrix, width, height, xyz, i, screenPoint)) continue
       const [x, y] = screenPoint
       if (x < 0 || x >= width || y < 0 || y >= height) continue
@@ -1173,7 +1231,7 @@ export class Viewport {
     const visibility = this.geometry.getAttribute('visibility').array
     const groups = this.geometry.getAttribute('group').array
     const protectedGroups = this.protectedGroups
-    const allowed = (i: number) => !protectedGroups?.[groups[i]] && this.visibleForSelection(visibility[i])
+    const allowed = (i: number) => this.selectable(visibility, xyz, groups, i)
     let count = 0
     let skipped = 0
     const base = this.selectionBase
@@ -1200,7 +1258,7 @@ export class Viewport {
         const hits = (i: number) => project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
         inside = onSkipped && protectedGroups && polygon === last && polygon.op !== 'subtract'
           ? i => {
-            if (!this.visibleForSelection(visibility[i]) || !hits(i)) return false
+            if (!this.reachable(visibility, xyz, i) || !hits(i)) return false
             if (!protectedGroups[groups[i]]) return true
             skipped++
             return false

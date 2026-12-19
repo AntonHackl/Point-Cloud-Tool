@@ -200,6 +200,26 @@
           <button id="areas-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="areas-menu" title="Saved areas: save the isolated area, or go back to one. A switches between the area and the whole plot." disabled>Areas</button>
           <div id="areas-menu" class="menu-list areas-menu" role="menu" aria-label="Saved areas" hidden></div>
         </div>
+        <div class="menu">
+          <button id="height-button" type="button" aria-pressed="false" aria-haspopup="dialog" aria-expanded="false" aria-controls="height-panel" title="Height slice: show and select only the points between two heights above the plot's lowest point" disabled>Height</button>
+          <div id="height-panel" class="menu-list shading-options height-panel" role="dialog" aria-label="Height slice" hidden>
+            <p class="height-note">Metres above the plot's lowest point. Points outside are not drawn and can't be selected.</p>
+            <label class="shading-option" title="The lowest height shown">
+              <span>From</span>
+              <input id="height-from" type="range" min="0" max="1" step="1" value="0" aria-label="Height slice from">
+              <output id="height-from-value" for="height-from"></output>
+            </label>
+            <label class="shading-option" title="The highest height shown">
+              <span>To</span>
+              <input id="height-to" type="range" min="0" max="1" step="1" value="1" aria-label="Height slice to">
+              <output id="height-to-value" for="height-to"></output>
+            </label>
+            <div class="height-foot">
+              <span id="height-summary" role="status"></span>
+              <button id="height-reset" type="button" title="Show all heights again">Reset</button>
+            </div>
+          </div>
+        </div>
         <button id="view-top" type="button" title="Look straight down">Top</button>
         <button id="view-side" type="button" title="Look horizontally from the current side">Side</button>
         <button id="reset" type="button" title="Frame the whole plot. F frames the selection or the instance in focus." disabled>Reset view</button>
