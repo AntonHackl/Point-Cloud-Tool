@@ -140,9 +140,10 @@ Points that already have the destination label are left out. A step or commit th
 **Order:** `seq` counts edits per plot, starting at 1. [`PlotDetails`](../web/src/api-types/PlotDetails.ts) `editSeq` is the last stored one.
 
 - `seq = last + 1`: the edit is written to the log, then applied. Response: [`EditAccepted`](../web/src/api-types/EditAccepted.ts).
-- `seq ≤ last`: already applied. The server answers the same way, so resending after a lost response is harmless.
+- `seq ≤ last`, and the same operation and points as the stored edit with that `seq`: already applied. The server answers the same way, so resending after a lost response is harmless.
+- `seq ≤ last` with a different operation or points: `409` with `expectedSeq`. Another viewer, such as a second tab on the same plot, stored that `seq` first.
 - `seq > last + 1`: `409` with `expectedSeq`.
-- An invalid edit: `400`. The viewer then reloads the plot.
+- An invalid edit: `400`. The viewer reloads the plot after a `400` or `409`.
 
 ### Edit sources
 

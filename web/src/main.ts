@@ -17,6 +17,7 @@ import {
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import { EditQueue } from './edit-sync'
+import { PlotTabs } from './plot-tabs'
 import { Edit, revertPlan, type Commit, type FieldChange } from './history'
 import { Editing, OutOfSync, type EditTool, type Moved, type View } from './editing'
 import { boxOf, CONTEXT, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
@@ -133,7 +134,13 @@ const areaSaver = new Autosaver(() => saveArea(), 300)
 /** Stores where the camera is, once it has been still for a moment. */
 const cameraSaver = new Autosaver(() => saveCamera(), 2000)
 /** Sends every edit to the server as it happens. */
-const editQueue = new EditQueue(message => editRejected(message))
+const editQueue = new EditQueue((message, conflict) => editRejected(message, conflict))
+const plotTabs = new PlotTabs(plot => {
+  if (cloud?.id === plot) {
+    warn('This plot is also open in another tab or window of this browser. Edit it in only one of them: '
+      + 'when both store edits, the later one is refused and its tab reloads the plot.')
+  }
+})
 /** A field's commits and open transaction: edits become steps that back and forward move over, and a commit turns them into one entry of its history. */
 function createEditing(field: number) {
   return new Editing({
@@ -2292,17 +2299,30 @@ function clearSelectionStep() {
   recordSelection(previous, 'Cleared the selection')
 }
 
-/** Commits the open transaction with the message typed in its bar, or one made from its steps. */
-async function commitTransaction() {
+/**
+ * A commit drops the commits that could be redone, checkpoints among them: asks
+ * first when committing the open edits of `targets` would drop one.
+ */
+async function confirmDroppedCheckpoints(targets: readonly Editing[]) {
+  const dropped = targets.flatMap(target => target.droppedCheckpoints.map(commit => {
+    const field = target === editing ? undefined : cloud?.fields.find(field => field.id === target.field)?.name
+    return '“' + commit.name + '”' + (field ? ' (' + field + ')' : '')
+  }))
+  if (!dropped.length) return true
+  return askConfirm('Committing drops the commits you undid, including the checkpoint'
+    + (dropped.length > 1 ? 's ' : ' ') + dropped.join(', ') + '.', 'Commit', true)
+}
+
+/**
+ * Commits the open transaction with the message typed in its bar, or one made from its steps.
+ * `confirmed` when the caller already asked about dropped checkpoints.
+ */
+async function commitTransaction(confirmed = false) {
   const dataset = cloud
   const open = editing.transaction
   if (!dataset || opening || !open || pending()) return false
-  // A commit drops the commits that could be redone, checkpoints among them.
-  const dropped = editing.history.commits.slice(editing.history.head).filter(commit => commit.name)
-  if (dropped.length && editing.changesLabels) {
-    const names = dropped.map(commit => '“' + commit.name + '”').join(', ')
-    const sure = await askConfirm('Committing drops the commits you undid, including the checkpoint'
-      + (dropped.length > 1 ? 's ' : ' ') + names + '.', 'Commit', true)
+  if (!confirmed) {
+    const sure = await confirmDroppedCheckpoints([editing])
     if (!sure || cloud !== dataset || editing.transaction !== open || pending()) return false
   }
   try {
@@ -2332,16 +2352,17 @@ async function revertCommit(commit: Commit) {
   const index = editing.history.commits.indexOf(commit)
   if (!dataset || opening || index < 0 || index >= editing.history.head || editing.transaction || pending() || drafting()) return
   const target = editing
-  let changes: FieldChange[] | undefined
+  let changes: FieldChange[][] | undefined
   try {
-    changes = await target.changesOf(commit)
+    // The commit's changes, and those of later commits, whose points keep their labels.
+    changes = await target.changesSince(commit)
   } catch (error) {
     editingFailed(dataset, error, 'revert the commit')
     return
   }
   const labels = fieldLabels.get(target.field)
   if (!changes || !labels || cloud !== dataset || editing !== target) return
-  const plan = revertPlan(changes, labels.groups)
+  const plan = revertPlan(changes[0], labels.groups, changes.slice(1))
   const what = '“' + (commit.name ?? commit.message) + '”'
   if (!plan.reverted) {
     warn('Nothing to revert: later edits changed every point of ' + what + ' again.')
@@ -2449,9 +2470,11 @@ async function settleTransaction(what: string) {
   if (!open.length) return true
   const text = open.length === 1 ? 'The open edit is' : open.length + ' fields have open edits that are'
   if (!await askConfirm(text + ' not committed yet. Commit before ' + what + '?', 'Commit')) return false
+  // Every field's commit may drop checkpoints, not only the one in view.
+  if (!await confirmDroppedCheckpoints(open)) return false
   for (const other of open) {
     if (other === editing) {
-      if (!await commitTransaction()) return false
+      if (!await commitTransaction(true)) return false
     } else {
       try {
         if (!await other.commit(commitDrafts.get(other))) return false
@@ -2583,21 +2606,29 @@ function showSaveState() {
   const edits = editQueue.state.get()
   const savers = [autosaver.state.get(), areaSaver.state.get()]
   const failedSave = savers.find(state => state.status === 'error')
-  const failed = edits.retrying || !!failedSave
+  // An error without retrying is a refused edit; the plot reloads from the server.
+  const failed = edits.error !== undefined || !!failedSave
   const saving = edits.pending > 0 || savers.some(state => state.status === 'pending' || state.status === 'saving')
   const saved = edits.savedAt !== undefined || savers.some(state => state.status === 'saved')
   const state = failed ? 'error' : saving ? 'saving' : saved ? 'saved' : 'idle'
   saveState.dataset.state = state
   saveState.textContent = { error: '⚠ Not saved', saving: 'Saving…', saved: '✓ Saved', idle: '' }[state]
-  saveState.title = failed ? ((edits.retrying ? edits.error : failedSave?.error) ?? '') + ' Retrying…'
+  saveState.title = failed ? (edits.error !== undefined ? edits.error + (edits.retrying ? ' Retrying…' : '')
+    : (failedSave?.error ?? '') + ' Retrying…')
     : saved && !saving ? 'All changes are stored on the server.' : ''
 }
 
-/** The server refused an edit, so its labels and the viewer's differ. Reload them from the server. */
-function editRejected(message: string) {
+/**
+ * The server refused an edit, so its labels and the viewer's differ. Reload them from the server.
+ * A conflict means another tab or window stored edits since this one loaded the plot.
+ */
+function editRejected(message: string, conflict: boolean) {
   const dataset = cloud
   if (!dataset) return
-  void openPlot(dataset.id, 'An edit was not saved (' + message + '). The plot was reloaded from the server.')
+  void openPlot(dataset.id, conflict
+    ? 'This plot was changed in another tab or window, so your latest edits were not saved. '
+      + 'The plot was reloaded with the stored edits: make your edits again, and edit the plot in only one tab or window.'
+    : 'An edit was not saved (' + message + '). The plot was reloaded from the server.')
 }
 
 async function downloadCloud(kind: 'project' | 'laz') {
@@ -2610,7 +2641,13 @@ async function downloadCloud(kind: 'project' | 'laz') {
   renderUi()
   try {
     if (!await editQueue.flush()) throw Error('Some edits are not stored on the server yet. Try again in a moment.')
-    await autosaver.flush()
+    // The project takes review progress and class lists from the server's copy of the session.
+    if (!await autosaver.flush() && project) {
+      throw Error('Review progress and class lists are not stored on the server ('
+        + (autosaver.state.get().error ?? 'the save failed') + '), so the project would miss recent changes. '
+        + 'The viewer keeps trying; save the project again in a moment.')
+    }
+    if (cloud !== dataset) return
     const response = await request(cloudUrl(dataset) + (project ? '/project.pctproject' : '/export.laz'))
     const file = await response.blob()
     const download = document.createElement('a')
@@ -3164,6 +3201,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     void segmenter?.prepare()
     for (const saver of [autosaver, areaSaver, cameraSaver]) saver.reset()
     editQueue.reset(url + '/edits', dataset.editSeq)
+    plotTabs.show(dataset.id)
     toasts.clear()
     try {
       localStorage.setItem(LAST_PLOT, dataset.id)
