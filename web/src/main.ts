@@ -437,6 +437,8 @@ let instanceOrphans: { field: string; key: string; controller: AbortController; 
 let instanceStems: {
   field: string; key: string; controller: AbortController; timer: number
   result?: Map<number, GroupStems>; crowns?: Map<number, GroupCrown>
+  /** The key the result was found for: until it is `key`, the result is from before the last edit. */
+  found?: string
 } | undefined
 /** Every point's height above the ground, for the stem check: the same for each search of a plot. */
 /** Each point's height above the ground, for the positions they were found for. */
@@ -2406,8 +2408,11 @@ function updateInstanceStems() {
       if (controller.signal.aborted || instanceStems?.controller !== controller) return
       instanceStems.result = new Map(result.stems.map(entry => [entry.group, entry]))
       instanceStems.crowns = new Map(result.crowns.map(entry => [entry.group, entry]))
+      instanceStems.found = key
       if (activeEdits === edits) separateColors(edits, result.touching)
       renderReview()
+      renderStemCheck()
+      renderCrownCheck()
     }).catch(error => {
       if (!controller.signal.aborted) report(error)
     })
@@ -2416,6 +2421,18 @@ function updateInstanceStems() {
   const same = previous?.field === field
   instanceStems = { field, key, controller, timer, result: same ? previous.result : undefined, crowns: same ? previous.crowns : undefined }
   return instanceStems.result
+}
+
+/**
+ * While the stem and crown checks run again after an edit, their rows in Neighbours still show
+ * what they found before it: they say so, and their buttons wait, as the edit may have fixed it.
+ */
+function markChecking(row: HTMLElement, text: HTMLElement, buttons: readonly HTMLButtonElement[]) {
+  const checking = !row.hidden && instanceStems?.found !== instanceStems?.key
+  row.dataset.checking = String(checking)
+  if (!checking) return
+  text.textContent += ' · checking again after the edit…'
+  for (const button of buttons) button.disabled = true
 }
 
 /**
@@ -2477,6 +2494,11 @@ function canSelectCrown() {
  * branch of the instance's own, so the row asks to look before moving it.
  */
 function renderCrownCheck() {
+  renderCrownRow()
+  markChecking(crownRow, crownText, [crownButton])
+}
+
+function renderCrownRow() {
   const found = focusedCrown()
   const edits = activeEdits
   const to = found && edits?.instances.get(found.to)?.label
@@ -2498,14 +2520,16 @@ function selectCrown() {
   pickRequest++
   segmenter?.finish()
   const previous = selectionNow()
+  const left = found.points.filter(point => edits.groups[point] === found.group).length
+  if (!left) {
+    notify('These crown points no longer belong to instance ' + label + '.')
+    return
+  }
   const shown = showPair(found.group, found.to, found.stem, found.toStem, previous)
   const points = crownPointsInView(found)
-  const left = found.points.filter(point => edits.groups[point] === found.group).length
   const hidden = left - points.length
   if (!points.length) {
-    notify(left
-      ? 'None of the ' + counts.format(left) + ' crown points is in view: they are hidden, outside the height slice or outside the area.'
-      : 'These crown points no longer belong to instance ' + label + '.')
+    notify('None of the ' + counts.format(left) + ' crown points is in view: they are hidden, outside the height slice or outside the area.')
     return
   }
   const draft: StepDraft = {
@@ -2568,6 +2592,11 @@ function canMergeBelow() {
  * a seed on each; or one with no stem, and the instance whose stem stands below it, to merge into.
  */
 function renderStemCheck() {
+  renderStemRow()
+  markChecking(stemRow, stemText, [stemButton, stemOtherButton])
+}
+
+function renderStemRow() {
   const found = focusedStems()
   const edits = activeEdits
   stemRow.hidden = !found

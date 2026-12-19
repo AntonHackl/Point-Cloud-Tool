@@ -458,6 +458,7 @@ kbd {
 /* While a click on a row moves points there, each row shows where they would go. */
 .neighbour-list.moves .class-name::before { content: '→'; color: var(--accent); margin-right: 2px; }
 .stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
+.stray-parts[data-checking="true"] > span { opacity: .6; }
 .instance-tools { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .35rem; }
 #split-trees[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 /* The numbers of the seeds of Split into trees, next to their markers in the view. */
