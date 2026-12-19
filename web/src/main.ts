@@ -42,6 +42,9 @@ import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
 import { connectedPart } from './connected'
+import { findPartsPerInstance, findStrayParts, STRAY_GAP } from './stray-parts'
+import type { GroupParts } from './connected'
+import type { StrayParts } from './stray-parts.worker'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
@@ -83,6 +86,9 @@ const farLimitControl = element<HTMLLabelElement>('far-limit')
 const farLimitSlider = element<HTMLInputElement>('far-limit-slider')
 const farLimitValue = element<HTMLOutputElement>('far-limit-value')
 const focusButton = element<HTMLButtonElement>('focus-mode')
+const strayPartsRow = element('stray-parts')
+const strayPartsCount = element('stray-parts-count')
+const selectStrayPartsButton = element<HTMLButtonElement>('select-stray-parts')
 const classToggles = element('class-toggles')
 const undoButton = element<HTMLButtonElement>('undo-move')
 const redoButton = element<HTMLButtonElement>('redo-move')
@@ -359,6 +365,19 @@ let neighbours: Neighbour[] = []
 let neighbourCache: { key: string; result: ReturnType<typeof neighbourhood> } | undefined
 /** Counts edits, so cached neighbour searches know when the labels changed. */
 let editRevision = 0
+type StraySearch = {
+  key: string
+  edits: InstanceEdits
+  controller: AbortController
+  result?: StrayParts
+  /** How many stray points can be selected now, for the selectability revision it was counted at. */
+  inView?: { revision: number; points: Uint32Array }
+}
+let strayCache: StraySearch | undefined
+/** The instances of the edited field that fall apart, for the review list; searched a moment after the labels change. */
+/** Stray parts with fewer points than this are marked quietly in the review list. */
+const STRAY_MARKED = 50
+let instanceParts: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupParts> } | undefined
 const NEIGHBOUR_KEYS = 5
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
 let baseColors = 'grey'
@@ -495,6 +514,7 @@ try {
     event.preventDefault()
   })
   focusButton.addEventListener('click', cycleFocus)
+  selectStrayPartsButton.addEventListener('click', selectStrayParts)
   element('neighbour-list').addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
     if (!row || !activeEdits) return
@@ -1278,6 +1298,7 @@ function renderUi() {
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
   focusButton.hidden = mode !== 'instances'
+  renderStrayParts()
   // While a move waits for its destination, the other instances keep their colors, so the target can be told apart.
   viewport.setDimOthers(!moveSelection)
   // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
@@ -1780,6 +1801,87 @@ function renderNeighbourAction() {
   }
 }
 
+function canSelectStrayParts() {
+  return !!strayCache?.result?.count && !opening && !pending() && !drafting() && !brush.active
+    && !moveSelection && !extending && !cutting
+}
+
+/**
+ * Search only for the focused instance, and restart when its labels change. The parts are
+ * those of the whole instance, as in the review list, whatever is hidden or outside the
+ * area; the row says how many of their points are in view when not all are.
+ */
+function renderStrayParts() {
+  const edits = activeEdits
+  const group = activeGroup
+  const positions = viewport.positions
+  if (mode !== 'instances' || opening || !group || !edits || !positions) {
+    strayCache?.controller.abort()
+    strayCache = undefined
+    strayPartsRow.hidden = true
+    return
+  }
+  const key = group + ':' + editRevision
+  if (strayCache?.key !== key || strayCache.edits !== edits) {
+    strayCache?.controller.abort()
+    const cache: StraySearch = { key, edits, controller: new AbortController() }
+    strayCache = cache
+    const { signal } = cache.controller
+    void findStrayParts(positions, edits.groups, group, () => true, signal).then(result => {
+      if (signal.aborted) return
+      cache.result = result
+      renderStrayParts()
+    }).catch(error => {
+      if (!signal.aborted) report(error)
+    })
+  }
+  const result = strayCache.result
+  strayPartsRow.hidden = !result?.count
+  selectStrayPartsButton.disabled = !canSelectStrayParts()
+  if (result?.count) {
+    const inView = strayPointsInView().length
+    strayPartsCount.textContent = counts.format(result.count) + (result.count === 1 ? ' stray part' : ' stray parts')
+      + ' · ' + counts.format(result.points.length) + (result.points.length === 1 ? ' point' : ' points')
+      + (inView < result.points.length ? ' · ' + counts.format(inView) + ' in view' : '')
+  }
+}
+
+/** The stray points of the focused instance that can be selected now: not hidden, in the slice and the area. */
+function strayPointsInView() {
+  const cache = strayCache
+  if (!cache?.result) return new Uint32Array(0)
+  const revision = viewport.selectabilityRevision
+  if (cache.inView?.revision !== revision) {
+    const points = cache.result.points.filter(point => viewport.canSelect(point))
+    cache.inView = { revision, points }
+  }
+  return cache.inView.points
+}
+
+function selectStrayParts() {
+  const result = strayCache?.result
+  const label = activeEdits?.instances.get(activeGroup)?.label
+  if (!result || label === undefined || !canSelectStrayParts()) return
+  pickRequest++
+  segmenter?.finish()
+  const previous = selectionNow()
+  const points = strayPointsInView()
+  const hidden = result.points.length - points.length
+  if (!points.length) {
+    notify('None of the ' + counts.format(result.points.length) + ' stray points is in view: they are hidden '
+      + 'or outside the area.')
+    return
+  }
+  const draft: StepDraft = {
+    kind: 'other', reason: 'stray parts of instance ' + label + ' (' + STRAY_GAP + ' m gap)',
+    mode: 'replace', start: Date.now(),
+  }
+  showLassoCount(viewport.setSelection(points))
+  recordSelection(previous, 'Selected stray parts', draft)
+  if (hidden) notify('Selected the ' + counts.format(points.length) + ' stray points in view; ' + counts.format(hidden)
+    + ' more are hidden or outside the area.')
+}
+
 /** Moves the selected points to an instance, as with Move to… and a click on it. */
 function moveSelectionTo(group: number, quick = false) {
   const edits = activeEdits
@@ -2236,22 +2338,36 @@ function renderReview() {
   const items = document.createDocumentFragment()
   let selected: HTMLButtonElement | undefined
   let reviewed = 0
+  const parts = updateInstanceParts()
   for (const tree of reviewRows) {
     const item = document.createElement('li')
     const button = document.createElement('button')
     const label = document.createElement('span')
     const detail = document.createElement('span')
     const done = progress.reviewed.has(tree.label)
+    const split = parts?.get(tree.group)
     if (done) reviewed++
     button.type = 'button'
     button.dataset.group = String(tree.group)
     button.dataset.label = tree.label
     button.setAttribute('aria-current', String(tree.group === activeGroup))
-    button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, ' + (done ? 'reviewed' : 'not reviewed'))
+    button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, '
+      + (split ? counts.format(split.stray) + (split.stray === 1 ? ' stray point, ' : ' stray points, ') : '') + (done ? 'reviewed' : 'not reviewed'))
     if (tree.group === activeGroup) selected = button
     label.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
     detail.className = 'muted'
     detail.textContent = counts.format(tree.pointCount)
+    if (split) {
+      const marker = document.createElement('span')
+      marker.className = 'review-parts'
+      // A few lone points are common; a chunk of another tree is what needs fixing.
+      if (split.stray < STRAY_MARKED) marker.dataset.minor = 'true'
+      marker.textContent = counts.format(split.stray) + ' stray'
+      marker.title = (split.parts - 1) + (split.parts === 2 ? ' stray part' : ' stray parts') + ', '
+        + counts.format(split.stray) + (split.stray === 1 ? ' point' : ' points') + ' outside the largest connected part ('
+        + STRAY_GAP + ' m cubes). Select the instance, then Select stray parts.'
+      label.append(marker)
+    }
     button.append(label, detail)
     item.append(button)
     items.append(item)
@@ -2277,6 +2393,35 @@ function renderReview() {
   element('review-progress-text').textContent = counts.format(reviewed) + ' / ' + counts.format(total) + ' reviewed'
   element('review-progress-bar').style.width = (total ? reviewed / total * 100 : 0) + '%'
   renderUi()
+}
+
+/**
+ * The parts of every instance that falls apart, once the search for the current labels is done.
+ * Starts the search a moment after the labels last changed, so a run of edits searches once.
+ */
+function updateInstanceParts() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  if (mode !== 'instances' || !edits || !positions || activeField === undefined || !cloud) return
+  const field = cloud.id + ':' + activeField
+  const key = field + ':' + editRevision
+  if (instanceParts?.key === key) return instanceParts.result
+  const previous = instanceParts
+  previous?.controller.abort()
+  window.clearTimeout(previous?.timer)
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => {
+    void findPartsPerInstance(positions, edits.groups, controller.signal).then(result => {
+      if (controller.signal.aborted || instanceParts?.controller !== controller) return
+      instanceParts.result = new Map(result.map(entry => [entry.group, entry]))
+      renderReview()
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }, 800)
+  // Until the new search is done, the last result stays, so the markers don't flicker after each edit.
+  instanceParts = { field, key, controller, timer, result: previous?.field === field ? previous.result : undefined }
+  return instanceParts.result
 }
 
 function focusReviewTree(group: number) {
@@ -4370,6 +4515,7 @@ function registerCommands() {
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || isolatesInstance()) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
+    { id: 'select-stray-parts', keys: [], label: 'Select the stray parts of the instance', enabled: canSelectStrayParts, run: selectStrayParts },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
     { id: 'peek', keys: ['v'], label: 'Peek: hold to see the colors under the selection', enabled: () => selectedCount() > 0 && !peeking, run: () => setPeek(true) },
     { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },

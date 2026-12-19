@@ -173,6 +173,8 @@ kbd {
 .tutorial-step button { justify-self: start; padding: .15rem .5rem; font-size: .78rem; }
 .review-card { display: grid; gap: 7px; padding: 8px; border: 1px solid #3a5a58; border-radius: 8px; background: #17282d; margin-bottom: 8px; }
 .review-current { font-weight: 650; }
+.review-parts { margin-left: .45rem; padding: 0 .35rem; border-radius: 999px; background: #33291c; color: #ffd08a; font-size: .75rem; white-space: nowrap; }
+.review-parts[data-minor="true"] { background: none; color: var(--muted); }
 .no-field { margin: 0; line-height: 1.45; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
@@ -423,7 +425,7 @@ kbd {
 .frame-rate-bars > span { flex: 0 0 3px; background: var(--accent); border-right: 1px solid #0d171d; }
 
 /*
- * The Neighbours section keeps one height, about six rows, whatever
+ * The Neighbours section keeps one height, about six rows, or four and the stray parts line, whatever
  * the instance in focus has: the list takes what is left and scrolls. So the review's Done,
  * Back and Skip below it stay where they were from one instance to the next.
  */
@@ -431,6 +433,7 @@ kbd {
 .neighbour-list { flex: 1 1 0; min-height: 0; overflow: auto; align-content: start; }
 /* While a click on a row moves points there, each row shows where they would go. */
 .neighbour-list.moves .class-name::before { content: '→'; color: var(--accent); margin-right: 2px; }
+.stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
 .palette-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; }
 
 /* Command search (Ctrl+K) */

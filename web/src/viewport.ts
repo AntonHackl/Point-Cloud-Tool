@@ -874,6 +874,9 @@ export class Viewport {
     return !!visibility && this.selectable(visibility[point])
   }
 
+  /** Changes whenever the visibility or context rules for canSelect change. */
+  get selectabilityRevision() { return this.visibilityRevision }
+
   /** Whether the lasso and the brush may take a point with this visibility. */
   private selectable(visibility: number) {
     return visibility === VISIBLE || (this.contextSelectable && visibility === CONTEXT)
