@@ -423,6 +423,7 @@ kbd {
 
 .neighbour-list { max-height: 30vh; overflow: auto; }
 .stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
+#protect-reviewed[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .palette-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; }
 
 /* Command search (Ctrl+K) */

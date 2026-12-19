@@ -112,6 +112,7 @@ const ssaoRadiusValue = element<HTMLOutputElement>('ssao-radius-value')
 const previousTreeButton = element<HTMLButtonElement>('review-previous')
 const nextTreeButton = element<HTMLButtonElement>('review-next')
 const markReviewedButton = element<HTMLButtonElement>('review-done')
+const protectReviewedButton = element<HTMLButtonElement>('protect-reviewed')
 const reviewList = element('review-trees')
 const pivotCrosshair = element('pivot-crosshair')
 const editClassesButton = element<HTMLButtonElement>('edit-classes')
@@ -406,7 +407,7 @@ try {
       const previous = selectionNow()
       const corners = path.map(({ x, y }): [number, number] => [tenth(x), tenth(y)])
       const draft: StepDraft = { kind: 'lasso', corners, mode: op, start: started, view: viewport.stepView(), context: selectionContext() }
-      showLassoCount(viewport.applyLasso(path, op))
+      showLassoCount(viewport.applyLasso(path, op, notifyProtectedSkipped))
       recordSelection(previous, LASSO_NAMES[op], draft)
     },
     change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
@@ -422,7 +423,7 @@ try {
     },
     paint: (mask, op) => viewport.paintStroke(mask, op),
     end: (mask, op, stroke) => {
-      showLassoCount(viewport.endStroke(mask, op))
+      showLassoCount(viewport.endStroke(mask, op, notifyProtectedSkipped))
       const draft: StepDraft = { kind: 'brush', dabs: stroke.dabs, mode: op, start: stroke.started, ...strokeView }
       // Without the selection the stroke began with, its points can't be told apart from
       // earlier steps', so the change is recorded as unexplained rather than as the brush's.
@@ -594,6 +595,7 @@ try {
   previousTreeButton.addEventListener('click', () => stepReview(-1))
   nextTreeButton.addEventListener('click', () => stepReview(1))
   markReviewedButton.addEventListener('click', markReviewed)
+  protectReviewedButton.addEventListener('click', toggleProtectReviewed)
   reviewList.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
     if (row && !row.disabled) focusReviewTree(Number(row.dataset.group))
@@ -718,6 +720,11 @@ function report(error: unknown) {
 
 function notify(message: string) {
   toasts.show(message)
+}
+
+function notifyProtectedSkipped(count: number) {
+  toasts.show(counts.format(count) + (count === 1 ? ' point' : ' points') + ' of reviewed instances left out',
+    { kind: 'protect-reviewed' })
 }
 
 function warn(message: string) {
@@ -2178,6 +2185,35 @@ function reviewControls() {
   nextTreeButton.disabled = busy || !reviewProgress || index >= reviewRows.length - 1
   // Without a selected instance, Space starts with the next one to review.
   markReviewedButton.disabled = busy || !reviewProgress || (index < 0 && !nextToReview())
+  protectReviewedButton.disabled = !canToggleProtectReviewed()
+  protectReviewedButton.setAttribute('aria-pressed', String(display.get().protectReviewed))
+}
+
+function canToggleProtectReviewed() {
+  return mode === 'instances' && !!reviewProgress && !opening && !pending() && !moveSelection && !drafting() && !brush?.active
+}
+
+function toggleProtectReviewed() {
+  if (!canToggleProtectReviewed()) return
+  display.set({ protectReviewed: !display.get().protectReviewed })
+  syncReviewProtection()
+  reviewControls()
+  renderStrayParts()
+}
+
+/** Maps reviewed labels in this field to a compact mask of the groups the viewer draws. */
+function syncReviewProtection() {
+  const reviewed = mode === 'instances' && display.get().protectReviewed ? reviewProgress?.reviewed : undefined
+  let mask: Uint8Array | undefined
+  if (reviewed?.size) {
+    const groups = reviewRows.filter(row => row.group !== activeGroup && reviewed.has(row.label))
+    if (groups.length) {
+      mask = new Uint8Array(groups.reduce((last, row) => Math.max(last, row.group), 0) + 1)
+      for (const { group } of groups) mask[group] = 1
+    }
+  }
+  const count = viewport.setProtectedGroups(mask, reviewed ? activeGroup : 0)
+  if (count !== selectedCount()) showLassoCount(count)
 }
 
 function resetReview() {
@@ -2186,6 +2222,7 @@ function resetReview() {
   reviewList.replaceChildren()
   element('review-status').textContent = ''
   element('review-progress').hidden = true
+  syncReviewProtection()
 }
 
 /**
@@ -2223,6 +2260,7 @@ function updateReviewRows(edits: InstanceEdits) {
 }
 
 function renderReview() {
+  syncReviewProtection()
   const progress = reviewProgress
   if (!progress) {
     renderUi()
@@ -3072,6 +3110,11 @@ function startMove(quick = false) {
 function startMerge(quick = false) {
   const edits = activeEdits
   if (!edits || !activeGroup || mode !== 'instances') return
+  const label = edits.instances.get(activeGroup)!.label
+  if (display.get().protectReviewed && reviewProgress?.reviewed.has(label)) {
+    notify('Instance ' + label + ' is reviewed. Turn off Protect reviewed to merge it.')
+    return
+  }
   const points = new Uint32Array(edits.count(activeGroup))
   let count = 0
   // Only the part of the instance in scope moves; context can't be edited.
@@ -3084,7 +3127,7 @@ function startMerge(quick = false) {
   pickRequest++
   moveSelection = points.subarray(0, count)
   moveMerges = true
-  stepsOf.set(moveSelection, single({ kind: 'instance', field: activeField!, label: String(edits.instances.get(activeGroup)!.label), mode: 'replace', start: Date.now() }, moveSelection))
+  stepsOf.set(moveSelection, single({ kind: 'instance', field: activeField!, label, mode: 'replace', start: Date.now() }, moveSelection))
   quickMove = quick
   renderUi()
 }
@@ -3119,6 +3162,7 @@ function afterChanges(changes: readonly FieldChange[]) {
     if (reviewProgress) updateReviewRows(edits)
     if (mode === 'semantic') renderClasses(edits)
     viewport.setGroups(edits.groups)
+    syncReviewProtection()
     refreshLabelColors()
     if (mode === 'instances' && instanceBoxes) computeInstanceBoxes()
   }
@@ -3273,6 +3317,7 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
     const group = edits.groups[point]
     const label = group ? edits.instances.get(group)?.label : undefined
     if (label === undefined) return void notify('This point has no ' + what + '.')
+    if (viewport.isProtected(point)) return void notify('Instance ' + label + ' is reviewed and was left out of the selection.')
     const gap = wandGap()
     let taken: Uint32Array
     if (gap !== undefined && viewport.positions) {
@@ -3291,7 +3336,9 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
     } else {
       const points = new Uint32Array(edits.count(group))
       let count = 0
-      for (let index = 0; index < edits.groups.length; index++) if (edits.groups[index] === group) points[count++] = index
+      for (let index = 0; index < edits.groups.length; index++) {
+        if (edits.groups[index] === group && viewport.canSelect(index)) points[count++] = index
+      }
       taken = points.subarray(0, count)
     }
     const previous = selectionNow()
@@ -3873,13 +3920,13 @@ async function updateInstanceField(keepStatus = false) {
     if (labelsOption) labelsOption.disabled = false
     if (preferLabels) color.value = 'labels'
     refreshLabelColors()
+    if (!semantic) openReview(reviewByField.get(activeField))
     await updateColors()
     await loadPair(dataset, serial)
     if (serial === groupRequest) updateVisibility()
     if (serial !== groupRequest) return
     renderUi()
     if (!opening) status(note, noteIsError)
-    if (!semantic) openReview(reviewByField.get(activeField))
   } catch (error) {
     if (serial !== groupRequest) return
     instanceField.value = ''
@@ -4254,6 +4301,7 @@ function registerCommands() {
     { id: 'finish-polygon', keys: ['Enter'], label: 'Finish the polygon', enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
     { id: 'remove-corner', keys: ['Backspace'], help: { text: 'Lasso: remove the last corner' }, enabled: drafting, run: () => lasso.removeLastCorner() },
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
+    { id: 'protect-reviewed', keys: [], label: 'Protect reviewed instances on / off', enabled: canToggleProtectReviewed, run: toggleProtectReviewed },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
     { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled && !brush.active, run: () => void changeHistory('undo') },
