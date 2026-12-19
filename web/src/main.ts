@@ -67,6 +67,7 @@ const instanceField = element<HTMLSelectElement>('instance-field')
 const tabs = { semantic: element<HTMLButtonElement>('tab-semantic'), instances: element<HTMLButtonElement>('tab-instances') }
 const classList = element('class-list')
 const lassoButton = element<HTMLButtonElement>('lasso')
+const rectangleButton = element<HTMLButtonElement>('rectangle')
 const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
 const brushButton = element<HTMLButtonElement>('brush')
 const segmentButton = element<HTMLButtonElement>('segment')
@@ -180,12 +181,16 @@ function editingFor(field: number) {
 }
 
 type SelectionState = {
-  /** The Lasso tool is on. */
+  /** The Lasso or the Rectangle tool is on. */
   tool: boolean
+  /** The Rectangle tool is the one on. */
+  rectangleTool?: boolean
   /** Corners of the polygon being drawn, 0 when none. */
   corners: number
   /** How the polygon being drawn, or the next one, changes the selection. */
   op: SelectionOp
+  /** A press in the Rectangle tool is being dragged into a rectangle. */
+  rectangle?: boolean
   /** Selected points. */
   count: number
   /** The Brush tool is on. */
@@ -197,7 +202,11 @@ type SelectionState = {
 }
 /** The point selection. The UI re-renders whenever it changes. */
 const selection = createStore<SelectionState>({ tool: false, corners: 0, op: 'replace', count: 0, brush: false, erasing: false, brushRadius: 0 })
+/** The Lasso or the Rectangle tool is on: both draw outlines that select through the depth of the view. */
 const lassoTool = () => selection.get().tool
+const rectangleTool = () => !!selection.get().rectangleTool
+/** The Lasso tool itself, which draws polygons. */
+const polygonTool = () => lassoTool() && !rectangleTool()
 const brushTool = () => selection.get().brush
 const drafting = () => selection.get().corners > 0
 const selectedCount = () => selection.get().count
@@ -387,7 +396,10 @@ try {
       showLassoCount(viewport.applyLasso(path, op))
       recordSelection(previous, LASSO_NAMES[op], draft)
     },
-    change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
+    change: ({ tool, shape, corners, op, rectangle }) => selection.set({ tool, rectangleTool: tool && shape === 'rectangle', corners, op, rectangle }),
+    dragWhileDrafting: () => toasts.show('The view stays still while a polygon is open. Finish it (Enter or double-click) '
+      + 'or cancel it (right-click) to move the view.', { kind: 'lasso-drag' }),
+    rectangleTooThin: () => toasts.show('The rectangle had no width, so the selection stays as it was.', { kind: 'lasso-drag' }),
   })
   brush = new Brush(viewportContainer, {
     canStart: () => !!cloud && !opening && !pending() && !moveSelection,
@@ -449,7 +461,8 @@ try {
   // Whether SNAP runs decides how the Segment button looks; a plot opened meanwhile is prepared once it does.
   void segmenter.checkService()
   selection.subscribe(() => renderUi())
-  lassoButton.addEventListener('click', () => setTool(lassoTool() ? 'view' : 'lasso'))
+  lassoButton.addEventListener('click', () => setTool(polygonTool() ? 'view' : 'lasso'))
+  rectangleButton.addEventListener('click', () => setTool(rectangleTool() ? 'view' : 'rectangle'))
   brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
   wandButton.addEventListener('click', () => setTool(wandTool() ? 'view' : 'wand'))
   wandReach.value = readWandReach()
@@ -1162,7 +1175,8 @@ function renderUi() {
   tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
   tabs.instances.disabled = !loaded
   pivotCrosshair.hidden = !loaded || drafting()
-  lassoButton.setAttribute('aria-pressed', String(lassoTool()))
+  lassoButton.setAttribute('aria-pressed', String(polygonTool()))
+  rectangleButton.setAttribute('aria-pressed', String(rectangleTool()))
   brushButton.setAttribute('aria-pressed', String(brushTool()))
   segmentButton.setAttribute('aria-pressed', String(segmentTool()))
   wandButton.setAttribute('aria-pressed', String(wandTool()))
@@ -1211,7 +1225,7 @@ function renderUi() {
     : ''
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
-  lassoButton.disabled = brushButton.disabled = segmentButton.disabled = wandButton.disabled = busy || !cloud
+  lassoButton.disabled = rectangleButton.disabled = brushButton.disabled = segmentButton.disabled = wandButton.disabled = busy || !cloud
   focusButton.disabled = busy || !activeEdits
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
@@ -1283,6 +1297,11 @@ function renderHint() {
   if (moveSelection) {
     title = 'Move'
     parts.push(['Click', 'the destination instance'], ['Esc', 'cancel'])
+  } else if (selection.get().rectangle || (rectangleTool() && drafting())) {
+    const { op } = selection.get()
+    title = op === 'add' ? 'Rectangle +' : op === 'subtract' ? 'Rectangle −' : 'Rectangle'
+    parts.push(['Release', op === 'add' ? 'add what it covers' : op === 'subtract' ? 'remove what it covers' : 'select what it covers'],
+      ['Right-click / Esc', 'cancel'])
   } else if (drafting()) {
     const { op } = selection.get()
     title = op === 'add' ? 'Lasso +' : op === 'subtract' ? 'Lasso −' : 'Lasso'
@@ -1305,19 +1324,23 @@ function renderHint() {
     const gap = wandGap()
     title = gap === undefined ? 'Wand' : 'Wand · connected, gap ' + gap + ' m'
     const what = mode === 'semantic' ? 'class' : 'instance'
-    parts.push(['Click', gap === undefined ? 'select its ' + what : 'select the connected part of its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (mode === 'semantic' ? 'a class' : 'an instance')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
+    parts.push(['Click', gap === undefined ? 'select its ' + what : 'select the connected part of its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (gap === undefined ? (mode === 'semantic' ? 'a class' : 'an instance') : 'a connected part')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
       ['Scroll', 'zoom'], ['W', 'back to view'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
     parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['Esc', 'clear'], ['B', 'back to view'])
+  } else if (rectangleTool()) {
+    title = 'Rectangle'
+    parts.push(['Drag', 'select a rectangle'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
+      ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['Q / Esc', 'back to view'])
   } else if (lassoTool()) {
     title = 'Lasso'
     parts.push(['Click', 'start a polygon'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['X / Esc', 'back to view'])
   } else {
     title = 'View'
-    parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'], ['S', 'segment'],
+    parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['Q', 'rectangle'], ['B', 'brush'], ['S', 'segment'],
       ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot'], ...(currentOrigin() && !currentOrigin()!.changed ? [['Shift+A', 'done, next area']] : [])] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'], ['?', 'keys'])
     if (!markReviewedButton.disabled) parts.push(['Space', reviewRows.some(row => row.group === activeGroup) ? 'done, next' : 'start review'])
   }
@@ -2963,20 +2986,20 @@ function showInstance(edits: InstanceEdits, group: number) {
   renderUi()
 }
 
-/** Switches between the view and the Lasso, Brush, Segment and Wand tools. The selection stays either way. */
-function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment' | 'wand') {
-  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : wandTool() ? 'wand' : 'view'
+/** Switches between the view and the Lasso, Rectangle, Brush, Segment and Wand tools. The selection stays either way. */
+function setTool(tool: 'view' | 'lasso' | 'rectangle' | 'brush' | 'segment' | 'wand') {
+  const current = rectangleTool() ? 'rectangle' : lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : wandTool() ? 'wand' : 'view'
   if (tool === current) return
   if (tool !== 'view') {
     cancelMove()
     pickRequest++
   }
   wandOn = tool === 'wand'
-  lasso.setTool(tool === 'lasso')
+  lasso.setTool(tool === 'lasso' || tool === 'rectangle', tool === 'rectangle' ? 'rectangle' : 'polygon')
   brush.setTool(tool === 'brush')
   segmenter?.setTool(tool === 'segment')
   // The Segment tool and the Wand click like the view: the left button still rotates.
-  viewport.setLassoTool(tool === 'lasso' || tool === 'brush')
+  viewport.setLassoTool(tool === 'lasso' || tool === 'rectangle' || tool === 'brush')
   renderUi()
 }
 
@@ -4011,7 +4034,8 @@ function registerCommands() {
     },
     { id: 'discard-transaction', keys: [], label: 'Discard the open edit…', enabled: () => !!editing.transaction && !pending(), run: () => void discardTransaction() },
     { id: 'history', keys: [], label: 'History: show / hide', enabled: () => !!cloud, run: () => toggleHistory() },
-    { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
+    { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(polygonTool() ? 'view' : 'lasso') },
+    { id: 'rectangle', keys: ['q'], label: 'Rectangle tool on / off', enabled: () => !rectangleButton.disabled, run: () => setTool(rectangleTool() ? 'view' : 'rectangle') },
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
     { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => void toggleSegment() },
     { id: 'wand', keys: ['w'], label: 'Wand on / off: a click selects a class or instance, or its connected part', enabled: () => !wandButton.disabled, run: () => setTool(wandTool() ? 'view' : 'wand') },
