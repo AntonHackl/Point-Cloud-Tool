@@ -32,7 +32,10 @@ export type ActionBarModel =
     escLeavesTool?: boolean
     /** The instance in focus, offered first under Move to while the selection holds points of others. */
     focus?: ActionNeighbour
-    /** The instances that touch the selection most, offered before the others under Move to. */
+    /**
+     * The instances that touch the selection most, offered in a row above the bar, so the bar's
+     * buttons stay in place when they arrive; undefined while they are being found.
+     */
     touching?: ActionTouch[]
   }
   /** An instance is selected in the view, without a lasso. `splitTrees` offers Split into trees. */
@@ -190,6 +193,25 @@ function moveButton(entry: ActionNeighbour, focused: boolean) {
  * no key: the neighbour keys keep naming the neighbours, and the title says when one of them
  * moves there too.
  */
+/**
+ * The row above the bar: the instances the selection touches, most first, or while they are
+ * being found, a line that says so, so the row takes its place at once.
+ */
+function renderTouching(row: HTMLElement, model: ActionBarModel) {
+  const touching = model.kind === 'instances' ? model.touching : []
+  row.hidden = model.kind !== 'instances' || touching?.length === 0
+  if (row.hidden) return row.replaceChildren()
+  const label = document.createElement('span')
+  label.className = 'action-label'
+  if (!touching) {
+    label.textContent = 'Finding the instances the selection touches…'
+    return row.replaceChildren(label)
+  }
+  label.textContent = 'Touches'
+  const focus = model.kind === 'instances' ? model.focus?.group : undefined
+  row.replaceChildren(label, ...touching.map(entry => touchButton(entry, entry.group === focus)))
+}
+
 function touchButton(entry: ActionTouch, focused: boolean) {
   const amount = (entry.about ? 'about ' : '') + counts.format(entry.touching)
   const element = button('', 'neighbour', undefined, {
@@ -209,11 +231,13 @@ function touchButton(entry: ActionTouch, focused: boolean) {
 }
 
 /**
- * Renders the floating bar with the fixes that apply to the selection. Buttons
- * carry `data-action` (and `data-group` for classes); the caller handles clicks.
+ * Renders the floating bar with the fixes that apply to the selection, and above it, in
+ * `above`, the instances the selection touches. Buttons carry `data-action` (and
+ * `data-group` for classes); the caller handles clicks.
  */
-export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
+export function renderActionBar(bar: HTMLElement, model: ActionBarModel, above?: HTMLElement) {
   bar.hidden = model.kind === 'hidden'
+  if (above) renderTouching(above, model)
   const items: Node[] = []
   const separator = () => Object.assign(document.createElement('span'), { className: 'action-separator' })
   switch (model.kind) {
@@ -241,17 +265,14 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
     }
     case 'instances':
       items.push(...selectionCount(model.count, model.makeup), separator())
-      if (model.neighbours.length || model.focus || model.touching?.length) {
+      if (model.neighbours.length || model.focus) {
         const label = document.createElement('span')
         label.className = 'action-label'
         label.textContent = 'Move to'
         items.push(label)
-        // First what the selection touches, then the instance in focus (on its touching button
-        // when it is one of them), then, after "or", the focused instance's neighbours.
-        const touching = model.touching ?? []
-        const focusTouch = touching.some(entry => entry.group === model.focus?.group)
-        const lead = touching.map(entry => touchButton(entry, entry.group === model.focus?.group))
-        if (model.focus && !focusTouch) lead.push(moveButton(model.focus, true))
+        // First the instance in focus, then, after "or", its neighbours. What the selection
+        // touches is offered above the bar.
+        const lead = model.focus ? [moveButton(model.focus, true)] : []
         items.push(...lead)
         if (lead.length && model.neighbours.length) {
           const divider = document.createElement('span')

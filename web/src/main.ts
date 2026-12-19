@@ -150,6 +150,7 @@ const plotButton = element<HTMLButtonElement>('plot-button')
 /** The plot list as last loaded, for the command search and the start plot. */
 let plotList: PlotList | undefined
 const actionBar = element('action-bar')
+const touchBar = element('touch-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
@@ -710,10 +711,12 @@ try {
     if (row) chooseClass(Number(row.dataset.group), event.shiftKey)
   })
   editClassesButton.addEventListener('click', editClasses)
-  actionBar.addEventListener('click', event => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
-    if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
-  })
+  for (const bar of [actionBar, touchBar]) {
+    bar.addEventListener('click', event => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
+      if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
+    })
+  }
   previousTreeButton.addEventListener('click', () => stepReview(-1))
   nextTreeButton.addEventListener('click', () => stepReview(1))
   markReviewedButton.addEventListener('click', markReviewed)
@@ -1564,7 +1567,7 @@ function renderUi() {
   editClassesButton.disabled = busy || !activeEdits
   renderNoInstanceField()
   reviewControls()
-  renderActionBar(actionBar, actionModel())
+  renderActionBar(actionBar, actionModel(), touchBar)
   renderHint()
 }
 
@@ -1643,7 +1646,7 @@ function touchingSelection() {
     void findTouching(positions, edits.groups, viewport.lassoSelection(), controller.signal).then(result => {
       if (controller.signal.aborted || touchSearch !== search) return
       search.result = result
-      renderActionBar(actionBar, actionModel())
+      renderActionBar(actionBar, actionModel(), touchBar)
     }).catch(error => {
       if (!controller.signal.aborted) report(error)
     })

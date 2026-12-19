@@ -345,6 +345,8 @@ kbd {
   background: var(--raised);
   box-shadow: 0 6px 20px rgb(0 0 0 / .45);
 }
+/* The instances the selection touches, above the bar: one line high whether found or being found. */
+.touch-bar { min-height: calc(2rem + 10px); padding: 4px 5px; }
 .action-count { padding: 0 .4rem; color: var(--selection); font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .action-label { padding-left: .2rem; color: var(--muted); font-size: .85rem; }
 .action-separator { width: 1px; align-self: stretch; background: var(--line); }
