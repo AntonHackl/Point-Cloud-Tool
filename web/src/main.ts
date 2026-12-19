@@ -499,7 +499,9 @@ try {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
     if (!row || !activeEdits) return
     const group = Number(row.dataset.neighbour)
-    if (selectedCount() > 0) moveSelectionTo(group, event.shiftKey)
+    // While Move to… or Merge into… waits, the list picks the destination, as a click on the instance does.
+    if (moveSelection) finishMove(group, event.shiftKey)
+    else if (selectedCount() > 0) moveSelectionTo(group, event.shiftKey)
     else showInstance(activeEdits, group)
   })
   element('palette-button').addEventListener('click', showPalette)
@@ -594,7 +596,9 @@ try {
   markReviewedButton.addEventListener('click', markReviewed)
   reviewList.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
-    if (row && !row.disabled) focusReviewTree(Number(row.dataset.group))
+    if (!row || row.disabled) return
+    if (moveSelection) finishMove(Number(row.dataset.group), event.shiftKey)
+    else focusReviewTree(Number(row.dataset.group))
   })
   // Clicking a control keeps keyboard focus where it was, so shortcuts such as
   // Space keep working. Keyboard users still reach the controls with Tab.
@@ -1215,6 +1219,7 @@ function renderUi() {
   areasButton.disabled = !loaded
   if (!loaded) closeAreasMenu()
   renderAreasList()
+  renderNeighbourAction()
   tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
   tabs.instances.disabled = !loaded
   pivotCrosshair.hidden = !loaded || drafting()
@@ -1273,6 +1278,8 @@ function renderUi() {
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
   focusButton.hidden = mode !== 'instances'
+  // While a move waits for its destination, the other instances keep their colors, so the target can be told apart.
+  viewport.setDimOthers(!moveSelection)
   // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
   if (!selectedCount()) makeupOpen = makeupAll = false
   editClassesButton.disabled = busy || !activeEdits
@@ -1303,7 +1310,7 @@ function actionModel(): ActionBarModel {
       kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope, makeup,
       escLeavesTool: escLeavesTool(),
       focus: focusInstance && !allFocus
-        ? { group: activeGroup, label: focusInstance.label, color: focusInstance.color as [number, number, number] }
+        ? { group: activeGroup, label: focusInstance.label, color: focusInstance.color as [number, number, number], key: '0' }
         : undefined,
       neighbours: neighbours.slice(0, NEIGHBOUR_KEYS).map(({ group }, index) => ({
         group,
@@ -1403,8 +1410,8 @@ function renderHint() {
     return
   }
   if (moveSelection) {
-    title = 'Move'
-    parts.push(['Click', 'the destination instance'], ['Esc', 'cancel'])
+    title = moveMerges ? 'Merge' : 'Move'
+    parts.push(['Click', 'the destination instance'], ['1 – ' + NEIGHBOUR_KEYS + ' / list', 'a neighbour or listed instance'], ['Esc', 'cancel'])
   } else if (selection.get().rectangle || (rectangleTool() && drafting())) {
     const { op } = selection.get()
     title = op === 'add' ? 'Rectangle +' : op === 'subtract' ? 'Rectangle −' : 'Rectangle'
@@ -1722,7 +1729,6 @@ function renderNeighbours() {
   section.hidden = mode !== 'instances' || !activeGroup || !edits
   if (section.hidden || !edits) return
   const list = element('neighbour-list')
-  element('neighbour-count').textContent = neighbours.length ? 'within 1 m' : 'none within 1 m'
   list.replaceChildren(...neighbours.map(({ group, distance }, index) => {
     const item = document.createElement('li')
     const button = document.createElement('button')
@@ -1732,7 +1738,7 @@ function renderNeighbours() {
     const label = edits.instances.get(group)?.label ?? '?'
     button.type = 'button'
     button.dataset.neighbour = String(group)
-    button.title = 'With a selection, moves the points to instance ' + label + '; otherwise selects it.'
+    button.dataset.label = String(label)
     swatch.className = 'class-swatch'
     swatch.style.backgroundColor = hexColor((edits.instances.get(group)?.color ?? GREY) as [number, number, number])
     name.className = 'class-name'
@@ -1750,6 +1756,28 @@ function renderNeighbours() {
     item.append(button)
     return item
   }))
+  renderNeighbourAction()
+}
+
+/**
+ * A click on a Neighbours row moves the selection when there is one and shows the instance
+ * otherwise, so the heading and the rows' tooltips say which it will do. Updates in place.
+ */
+function renderNeighbourAction() {
+  const section = element('neighbour-section')
+  if (section.hidden) return
+  const list = element('neighbour-list')
+  const selected = moveSelection ? 0 : selectedCount()
+  const action = moveSelection ? (moveMerges ? 'click: merge into' : 'click: move to') : selected ? 'click: move selection' : ''
+  element('neighbour-count').textContent = !neighbours.length ? 'none within 1 m' : action || 'within 1 m'
+  list.classList.toggle('moves', !!action)
+  for (const button of list.querySelectorAll<HTMLButtonElement>('button[data-neighbour]')) {
+    const label = button.dataset.label
+    button.title = moveSelection
+      ? (moveMerges ? 'Merge the instance into instance ' : 'Move the points to instance ') + label + ' (Shift+click also commits)'
+      : selected ? 'Move the ' + counts.format(selected) + ' selected points to instance ' + label + ' (Shift+click also commits)'
+        : 'Show instance ' + label + '; with a selection, a click moves it there'
+  }
 }
 
 /** Moves the selected points to an instance, as with Move to… and a click on it. */
@@ -2027,7 +2055,7 @@ let hoverTimer: number | undefined
 let hoverRequest = 0
 
 /** Not while brushing, segmenting or drawing a polygon, where the label would be in the way. */
-const hoverAllowed = () => !!cloud && !opening && !brushTool() && !segmentTool() && !drafting() && !moveSelection
+const hoverAllowed = () => !!cloud && !opening && !brushTool() && !segmentTool() && !drafting()
 
 /** Hides the label under the pointer, and waits for the pointer to rest on the view again. */
 function hoverMoved(event: PointerEvent) {
@@ -2049,8 +2077,12 @@ async function showHover(x: number, y: number) {
   const edits = activeEdits
   const request = ++hoverRequest
   if (!edits || !hoverAllowed()) return
-  const point = await viewport.pickNear(x, y, 6)
-  if (request !== hoverRequest || point === undefined || edits !== activeEdits) return
+  // While a move waits for its destination, name the instance a click there would take.
+  const moving = !!moveSelection
+  const point = moving
+    ? await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    : await viewport.pickNear(x, y, 6)
+  if (request !== hoverRequest || point === undefined || edits !== activeEdits || moving !== !!moveSelection) return
   const group = edits.groups[point]
   const label = edits.instances.get(group)?.label
   const entry = label === undefined || mode !== 'semantic' ? undefined : activeClasses.get(label)
@@ -2060,7 +2092,7 @@ async function showHover(x: number, y: number) {
   const swatch = document.createElement('span')
   swatch.className = 'class-swatch'
   swatch.style.backgroundColor = hexColor(color as [number, number, number])
-  hoverLabel.replaceChildren(swatch, text)
+  hoverLabel.replaceChildren(...(moving && group ? ['→ '] : []), swatch, text)
   if (entry?.key) {
     const key = document.createElement('kbd')
     key.textContent = entry.key
@@ -3061,6 +3093,31 @@ function startMerge(quick = false) {
   renderUi()
 }
 
+/**
+ * Ends Move to… or Merge into… with `group` as the destination, picked by a click on it, a
+ * neighbour key or a click in the Neighbours or review list. `quick` also commits.
+ */
+function finishMove(group: number, quick = false) {
+  const edits = activeEdits
+  const field = activeField
+  const selection = moveSelection
+  if (!edits || field === undefined || !selection || opening || pending() || !edits.instances.has(group)) return
+  const edit = new Edit()
+  const changed = edit.assign(field, edits, selection, group)
+  if (!changed) {
+    notify('These points already belong to instance ' + edits.instances.get(group)!.label + '. Pick another instance.')
+    return
+  }
+  quick ||= quickMove
+  moveSelection = undefined
+  quickMove = false
+  pickRequest++
+  // A merge empties the instance in focus, so focus goes to where its points went. A move
+  // keeps the focus, as the number keys do, so the instance being fixed stays in view.
+  if (moveMerges || !activeGroup) activeGroup = group
+  recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), moveMerges ? 'merge' : 'move', quick)
+}
+
 function cancelMove() {
   if (!moveSelection) return
   moveSelection = undefined
@@ -3972,21 +4029,7 @@ async function selectPoint(x: number, y: number) {
       return
     }
     if (!edits.instances.has(group)) throw Error('This point has a label the viewer does not know. Reload the plot.')
-    if (moveSelection) {
-      const selection = moveSelection
-      const quick = quickMove
-      const edit = new Edit()
-      const changed = edit.assign(field, edits, selection, group)
-      if (!changed) {
-        notify('These points already belong to instance ' + edits.instances.get(group)!.label + '. Click another instance.')
-        return
-      }
-      moveSelection = undefined
-      quickMove = false
-      activeGroup = group
-      recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), moveMerges ? 'merge' : 'move', quick)
-      return
-    }
+    if (moveSelection) return finishMove(group)
     if (activeGroup !== group) clearSelectionStep()
     showInstance(edits, group)
     if (mode === 'instances') tutorial.event('instance-selected')
@@ -4386,9 +4429,17 @@ function registerCommands() {
         keys: (quick ? 'Shift+' : '') + '1 – ' + NEIGHBOUR_KEYS,
         text: 'Instances: move the selection to that neighbour' + (quick ? ', and commit' : ''),
       },
-      enabled: () => instances() && selectedCount() > 0 && !drafting() && !moveSelection && !!neighbours[index],
-      run: () => moveSelectionTo(neighbours[index].group, quick),
+      enabled: () => instances() && !drafting() && !!neighbours[index] && (!!moveSelection || selectedCount() > 0),
+      run: () => moveSelection ? finishMove(neighbours[index].group, quick) : moveSelectionTo(neighbours[index].group, quick),
     }))).flat(),
+    ...[false, true].map(quick => ({
+      id: 'move-to-focus' + (quick ? '-commit' : ''),
+      keys: [(quick ? 'Shift+' : '') + '0'],
+      label: 'Move the selection to the instance in focus' + (quick ? ', and commit' : ''),
+      enabled: () => instances() && !drafting() && !moveMerges && !!activeEdits?.instances.get(activeGroup)
+        && (!!moveSelection || selectedCount() > 0),
+      run: () => moveSelection ? finishMove(activeGroup, quick) : moveSelectionTo(activeGroup, quick),
+    })),
     { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
     { id: 'far-limit-off', keys: [], label: 'Depth limit: off', enabled: () => farLimit !== undefined, run: () => setFarLimit(undefined) },
     { id: 'edl', keys: [], label: 'Eye-dome lighting (EDL) on / off', enabled: () => !!cloud, run: toggleEdl },
