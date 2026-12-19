@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { connectedPart, connectedParts, partsPerGroup } from './connected'
+import { connectedPart, connectedParts, partsPerGroup, strayParts } from './connected'
 
 /** Points along x at the given positions, all in group 1 unless `groups` says otherwise. */
 function line(xs: number[], groups = xs.map(() => 1)) {
@@ -77,6 +77,18 @@ describe('connectedParts', () => {
     const { labels, sizes } = connectedParts(positions, 0.5)
     expect([...labels]).toEqual([0, 0, 1])
     expect(sizes).toEqual([2, 1])
+  })
+
+  it('lists the stray parts largest first, and all stray points in plot order', () => {
+    // Parts: 0 (3 points, the largest), 1 (1 point), 2 (2 points).
+    const labels = [0, 1, 2, 0, 2, 0]
+    const stray = strayParts(labels, [3, 1, 2], [10, 11, 12, 13, 14, 15])
+    expect(stray.count).toBe(2)
+    expect([...stray.points]).toEqual([11, 12, 14])
+    expect([...stray.starts]).toEqual([0, 2, 3])
+    expect([...stray.parts]).toEqual([12, 14, 11])
+    expect(strayParts([0, 0], [2], [4, 5]).count).toBe(0)
+    expect(strayParts([], [], []).starts.length).toBe(1)
   })
 
   it('handles an empty instance and an invalid gap', () => {

@@ -102,6 +102,7 @@ const focusButton = element<HTMLButtonElement>('focus-mode')
 const strayPartsRow = element('stray-parts')
 const strayPartsCount = element('stray-parts-count')
 const selectStrayPartsButton = element<HTMLButtonElement>('select-stray-parts')
+const nextStrayPartButton = element<HTMLButtonElement>('next-stray-part')
 const orphanRow = element('orphan-points')
 const orphanCount = element('orphan-points-count')
 const selectOrphansButton = element<HTMLButtonElement>('select-orphan-points')
@@ -398,6 +399,8 @@ type StraySearch = {
   edits: InstanceEdits
   controller: AbortController
   result?: StrayParts
+  /** The stray part last selected on its own (`selectNextStrayPart`), counted largest first. */
+  part?: number
   /** How many stray points can be selected now, for the selectability revision it was counted at. */
   inView?: { revision: number; points: Uint32Array }
 }
@@ -623,6 +626,7 @@ try {
   })
   focusButton.addEventListener('click', cycleFocus)
   selectStrayPartsButton.addEventListener('click', selectStrayParts)
+  nextStrayPartButton.addEventListener('click', selectNextStrayPart)
   selectOrphansButton.addEventListener('click', selectOrphans)
   stemButton.addEventListener('click', fixStems)
   crownButton.addEventListener('click', selectCrown)
@@ -2176,6 +2180,16 @@ function renderStrayParts() {
   const result = strayCache.result
   strayPartsRow.hidden = !result?.count
   selectStrayPartsButton.disabled = !canSelectStrayParts()
+  // With several parts, a button takes them one at a time and names the part it takes next.
+  nextStrayPartButton.hidden = !result || result.count < 2
+  nextStrayPartButton.disabled = !canSelectStrayParts()
+  if (result && result.count >= 2) {
+    const next = nextStrayPart(strayCache)
+    const size = result.starts[next + 1] - result.starts[next]
+    nextStrayPartButton.textContent = 'Part ' + (next + 1) + ' of ' + counts.format(result.count) + ' ›'
+    nextStrayPartButton.title = 'Select stray part ' + (next + 1) + ' alone (' + counts.format(size) + (size === 1 ? ' point' : ' points')
+      + ', the parts go largest first) and frame it with its surroundings, so the row above the bar names the instances it touches'
+  }
   if (result?.count) {
     const inView = strayPointsInView().length
     strayPartsCount.textContent = counts.format(result.count) + (result.count === 1 ? ' stray part' : ' stray parts')
@@ -2218,6 +2232,55 @@ function selectStrayParts() {
   recordSelection(previous, 'Selected stray parts', draft)
   if (hidden) notify('Selected the ' + counts.format(points.length) + ' stray points in view; ' + counts.format(hidden)
     + ' more are hidden, outside the height slice or outside the area.')
+}
+
+/** The stray part `selectNextStrayPart` takes next: the first, or the one after the last it took. */
+function nextStrayPart(cache: StraySearch | undefined) {
+  const count = cache?.result?.count ?? 0
+  return cache?.part === undefined || !count ? 0 : (cache.part + 1) % count
+}
+
+/** Half the side of the smallest box a stray part is framed in, so its surroundings show too. */
+const STRAY_FRAME = 4
+
+/**
+ * Selects one stray part, the next one largest first, and frames it with its surroundings: a
+ * stray part may be the instance's own stem section below a gap or a piece of another tree, and
+ * the row above the bar then names the instances that part alone touches.
+ */
+function selectNextStrayPart() {
+  const cache = strayCache
+  const result = cache?.result
+  const label = activeEdits?.instances.get(activeGroup)?.label
+  if (!cache || !result?.count || label === undefined || !canSelectStrayParts()) return
+  const part = nextStrayPart(cache)
+  cache.part = part
+  const all = result.parts.subarray(result.starts[part], result.starts[part + 1])
+  const points = all.filter(point => viewport.canSelect(point))
+  const name = 'stray part ' + (part + 1) + ' of ' + counts.format(result.count)
+  if (!points.length) {
+    notify('The ' + counts.format(all.length) + ' points of ' + name + ' are hidden, outside the height slice or outside the area.')
+    renderStrayParts()
+    return
+  }
+  pickRequest++
+  segmenter?.finish()
+  const previous = selectionNow()
+  const draft: StepDraft = {
+    kind: 'other', reason: name + ' of instance ' + label + ' (' + STRAY_GAP + ' m gap)',
+    mode: 'replace', start: Date.now(),
+  }
+  showLassoCount(viewport.setSelection(points))
+  recordSelection(previous, 'Selected ' + name, draft)
+  const box = viewport.selectionBox()
+  if (box) {
+    const min = [0, 1, 2].map(axis => Math.min(box.min[axis], (box.min[axis] + box.max[axis]) / 2 - STRAY_FRAME))
+    const max = [0, 1, 2].map(axis => Math.max(box.max[axis], (box.min[axis] + box.max[axis]) / 2 + STRAY_FRAME))
+    frameInSlice({ min, max })
+  }
+  renderStrayParts()
+  if (points.length < all.length) notify('Selected the ' + counts.format(points.length) + ' points of ' + name + ' in view; '
+    + counts.format(all.length - points.length) + ' more are hidden, outside the height slice or outside the area.')
 }
 
 function canSelectOrphans() {
@@ -5689,6 +5752,10 @@ function registerCommands() {
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || isolatesInstance()) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
     { id: 'select-stray-parts', keys: [], label: 'Select the stray parts of the instance', enabled: canSelectStrayParts, run: selectStrayParts },
+    {
+      id: 'select-next-stray-part', keys: [], label: 'Select the next stray part of the instance alone',
+      enabled: () => canSelectStrayParts() && (strayCache?.result?.count ?? 0) >= 2, run: selectNextStrayPart,
+    },
     { id: 'select-orphan-points', keys: [], label: 'Select the points with no instance that touch the instance (stem, branches…)', enabled: canSelectOrphans, run: selectOrphans },
     { id: 'select-crown-piece', keys: [], label: 'Select the crown points that stand nearer another instance\'s stem', enabled: canSelectCrown, run: selectCrown },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },

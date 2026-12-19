@@ -45,7 +45,7 @@ export async function findStrayParts(
       count++
     }
   }
-  if (count < 2) return { count: 0, points: new Uint32Array(0) }
+  if (count < 2) return { count: 0, points: new Uint32Array(0), parts: new Uint32Array(0), starts: new Uint32Array(1) } satisfies StrayParts
 
   const worker = new Worker(new URL('./stray-parts.worker.ts', import.meta.url), { type: 'module' })
   const input: StrayInput = { indices: indices.subarray(0, count), positions: xyz.subarray(0, count * 3), gap: STRAY_GAP }
