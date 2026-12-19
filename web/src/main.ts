@@ -675,6 +675,11 @@ try {
   reset.addEventListener('click', () => {
     lasso.cancelDraft()
     viewport.reset()
+    // The whole plot, as when it opened: a focus on one instance ends too.
+    if (focusMode !== 'normal') {
+      setFocus('normal')
+      renderUi()
+    }
   })
   input.addEventListener('change', () => {
     const files = [...input.files ?? []]
@@ -1135,9 +1140,23 @@ function enterArea(points: Uint32Array, camera: CameraView, message: string, ori
   if (origin) areaOrigins.set(points, origin)
   // A new area, not a refinement of the current one: it keeps only an origin of its own.
   changeArea(points, message, selectionNow(), NO_POINTS, false)
+  endFocusOutsideArea()
   viewport.setCameraView(camera)
   cameraSaver.markDirty()
   renderUi()
+}
+
+/**
+ * Ends a focus on an instance with no point in the area, which would leave the view empty,
+ * such as when A brings back an area whose points have since moved to another instance.
+ */
+function endFocusOutsideArea() {
+  const instances = instanceSource()
+  if (!scope || !instanceFocus() || !focusTarget || !instances) return
+  for (const point of scope.points) if (instances[point] === focusTarget) return
+  const label = activeEdits?.instances.get(focusTarget)?.label ?? focusTarget
+  setFocus('normal')
+  notify('Instance ' + label + ' has no points in this area, so the whole area shows.')
 }
 
 /** A: from the area to the whole plot, and back to the same area and view. */
@@ -2229,12 +2248,21 @@ function renderReview() {
 }
 
 function focusReviewTree(group: number) {
-  if (!activeEdits || opening || pending() || moveSelection) return
+  const edits = activeEdits
+  if (!edits || opening || pending() || moveSelection) return
   pickRequest++
   setTool('view')
   clearLasso()
+  // An instance outside the isolated area would be reviewed unseen: end the isolation
+  // instead, as A or Ctrl+Z bring it back.
+  const area = scope
+  if (area && !edits.groups.some((value, point) => value === group && area.mask[point] === 1)) {
+    const label = edits.instances.get(group)?.label ?? group
+    changeArea(undefined, 'Ended the isolation: instance ' + label + ' is outside it', NO_POINTS, NO_POINTS)
+    notify('Ended the isolation to show instance ' + label + ', which is outside it. A or Ctrl+Z brings it back.')
+  }
   viewport.focusTree(group)
-  showInstance(activeEdits, group)
+  showInstance(edits, group)
   if (!instanceBoxes) computeInstanceBoxes()
   setFocus(focusMode === 'isolated' ? 'isolated' : 'neighbours', group)
 }
@@ -2242,7 +2270,20 @@ function focusReviewTree(group: number) {
 function stepReview(direction: -1 | 1) {
   const index = reviewRows.findIndex(row => row.group === activeGroup)
   const tree = reviewRows[index + direction]
-  if (tree) focusReviewTree(tree.group)
+  if (tree) reviewStep(tree.group)
+}
+
+/**
+ * Goes to the next instance of the review and, if the panel was scrolled past Neighbours (down to
+ * Classes, say), brings it back into view, so the new instance's marks and buttons show. A click
+ * on a review row doesn't scroll, so the list stays under the pointer.
+ */
+function reviewStep(group: number) {
+  focusReviewTree(group)
+  requestAnimationFrame(() => {
+    const section = element('neighbour-section')
+    if (!section.hidden && activeGroup === group) section.scrollIntoView({ block: 'nearest' })
+  })
 }
 
 function markReviewed() {
@@ -2251,14 +2292,14 @@ function markReviewed() {
   if (!progress || markReviewedButton.disabled) return
   if (index < 0) {
     const next = nextToReview()
-    if (next) focusReviewTree(next.group)
+    if (next) reviewStep(next.group)
     return
   }
   progress.reviewed.add(reviewRows[index].label)
   sessionChanged()
   const unfinished = (tree: ReviewTree) => !progress.reviewed.has(tree.label)
   const next = reviewRows.find((tree, i) => i > index && unfinished(tree)) ?? reviewRows.find(unfinished)
-  if (next) focusReviewTree(next.group)
+  if (next) reviewStep(next.group)
   else {
     progress.current = undefined
     renderReview()
@@ -2426,9 +2467,26 @@ function toggleIsolation() {
   const before = scope?.points
   if (selected.length && !(before && sameSelection(selected, before))) {
     changeArea(selected, (before ? 'Narrowed the area' : 'Isolated') + ' · ' + counts.format(selected.length) + ' points', selected, selected)
+  } else if (!selected.length && !before && isolatesInstance()) {
+    // An instance shown without a selection: its bar offers Isolate for the instance itself.
+    const points = instancePoints(activeEdits!, activeGroup)
+    changeArea(points, 'Isolated instance ' + activeEdits!.instances.get(activeGroup)!.label + ' · ' + counts.format(points.length) + ' points', selected, selected)
   } else if (before) {
     endIsolation()
   }
+}
+
+/** Whether Isolate takes the instance shown, as nothing is selected and no area is isolated. */
+function isolatesInstance() {
+  return mode === 'instances' && !!activeGroup && !!activeEdits?.instances.has(activeGroup) && !selectedCount() && !scope
+}
+
+/** Every point of an instance, in ascending order. */
+function instancePoints(edits: InstanceEdits, group: number) {
+  const points = new Uint32Array(edits.count(group))
+  let count = 0
+  for (let point = 0; point < edits.groups.length; point++) if (edits.groups[point] === group) points[count++] = point
+  return points.subarray(0, count)
 }
 
 /** Ctrl+A: selects every point that can be selected, the points in the area that aren't hidden. */
@@ -3099,6 +3157,7 @@ function moveArea(direction: 'undo' | 'redo') {
   showLassoCount(viewport.setSelection(selection))
   restoreSteps(selection)
   notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + change.message)
+  endFocusOutsideArea()
   renderUi()
 }
 
@@ -3902,8 +3961,14 @@ async function selectPoint(x: number, y: number) {
     if (serial !== pickRequest) return
     const group = point === undefined ? 0 : edits.groups[point]
     if (point === undefined || !group) {
+      const missed = point === undefined ? '' : 'This point has no ' + (mode === 'semantic' ? 'class' : 'instance') + '.'
       if (moveSelection) notify('Click a point that belongs to an instance.')
-      else clearSelection(point === undefined ? '' : 'This point has no ' + (mode === 'semantic' ? 'class' : 'instance') + '.')
+      else if (mode === 'instances' && reviewProgress && activeGroup) {
+        // While reviewing, a click that misses, as one easily does while turning the view, keeps
+        // the instance in focus and only drops the selection. Esc leaves the instance.
+        if (selectedCount() > 0) clearSelectionStep()
+        if (missed) notify(missed)
+      } else clearSelection(missed)
       return
     }
     if (!edits.instances.has(group)) throw Error('This point has a label the viewer does not know. Reload the plot.')
@@ -4260,7 +4325,7 @@ function registerCommands() {
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
-    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope) && !drafting() && !pending(), run: toggleIsolation },
+    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || isolatesInstance()) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
     { id: 'peek', keys: ['v'], label: 'Peek: hold to see the colors under the selection', enabled: () => selectedCount() > 0 && !peeking, run: () => setPeek(true) },
