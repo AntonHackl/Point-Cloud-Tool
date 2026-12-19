@@ -2352,12 +2352,25 @@ function updateInstanceCrowns() {
   return instanceStems?.crowns
 }
 
+/**
+ * The crown piece of a group, unless most of its points have left the group since the search,
+ * so the marks go as soon as the piece is moved rather than when the next search ends.
+ */
+function crownOf(crowns: Map<number, GroupCrown> | undefined, group: number) {
+  const found = crowns?.get(group)
+  const groups = activeEdits?.groups
+  if (!found || !groups) return
+  let left = 0
+  for (const point of found.points) if (groups[point] === group) left++
+  return left * 2 > found.points.length ? found : undefined
+}
+
 /** The crown piece of the instance in focus in another tree's space, if any. */
 function focusedCrown() {
   const edits = activeEdits
   const group = activeGroup
   if (mode !== 'instances' || opening || !edits || !group || edits.instances.get(group)?.label === undefined) return
-  return updateInstanceCrowns()?.get(group)
+  return crownOf(updateInstanceCrowns(), group)
 }
 
 /** The points of the crown piece still in the instance in focus that can be selected now. */
@@ -3076,7 +3089,7 @@ function renderReview() {
     const missing = orphans?.get(tree.group)?.points ?? 0
     // Two trees in one, or a top without its stem: the whole instance needs fixing.
     const whole = stems?.has(tree.group) ? tree.pointCount : 0
-    const crown = crowns?.get(tree.group)?.points.length ?? 0
+    const crown = crownOf(crowns, tree.group)?.points.length ?? 0
     return (count >= STRAY_SHOWN ? count : 0) + (missing >= STRAY_SHOWN ? missing : 0) + whole + crown
   }
   reviewRows.sort(strayFirst ? (a, b) => stray(b) - stray(a) || compareTreeIds(a, b) : compareTreeIds)
@@ -3091,7 +3104,7 @@ function renderReview() {
     const loose = orphans?.get(tree.group)
     const missing = loose && loose.points >= STRAY_SHOWN ? loose : undefined
     const stemCheck = stems?.get(tree.group)
-    const crown = crowns?.get(tree.group)
+    const crown = crownOf(crowns, tree.group)
     const crownTo = crown && activeEdits?.instances.get(crown.to)?.label
     if (done) reviewed++
     button.type = 'button'
