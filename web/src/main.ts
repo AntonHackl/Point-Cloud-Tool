@@ -304,6 +304,17 @@ let moveSelection: Uint32Array | undefined
 let colorRequest = 0
 let groupRequest = 0
 let pickRequest = 0
+/** The pick of a click that will change the selection (Wand, or a click on a class or instance), while it runs. */
+let selectionPick: Promise<unknown> | undefined
+
+/** Tracks a pick that will change the selection, so keys pressed meanwhile wait for it. */
+function trackPick<T>(pick: Promise<T>): Promise<T> {
+  const tracked = pick.finally(() => {
+    if (selectionPick === tracked) selectionPick = undefined
+  })
+  selectionPick = tracked
+  return tracked
+}
 /** The class field paired with the edited instance field, for hiding classes in Instances mode. */
 let pair: { id: number; groups: Uint32Array; labels: LabelEntry[] } | undefined
 let focusMode: FocusMode = 'normal'
@@ -335,6 +346,15 @@ let farLimit: number | undefined
 let farLimitScrolled = false
 
 try {
+  // Focus the view before the selection tools claim the pointer event.
+  viewportContainer.addEventListener('pointerdown', event => {
+    if (!(event.target instanceof HTMLCanvasElement)) return
+    viewportContainer.setAttribute('data-pointer-focus', '')
+    viewportContainer.focus({ preventScroll: true })
+  }, { capture: true })
+  viewportContainer.addEventListener('blur', () => {
+    viewportContainer.removeAttribute('data-pointer-focus')
+  })
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y, event) => {
     if (segmentTool()) void segmentClick(x, y, event)
     else if (wandTool()) void wandClick(x, y, event)
@@ -540,19 +560,15 @@ try {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
     if (row && !row.disabled) focusReviewTree(Number(row.dataset.group))
   })
-  viewportContainer.addEventListener('pointerdown', event => {
-    if (!(event.target instanceof HTMLCanvasElement)) return
-    viewportContainer.setAttribute('data-pointer-focus', '')
-    viewportContainer.focus({ preventScroll: true })
-  })
-  viewportContainer.addEventListener('blur', () => {
-    viewportContainer.removeAttribute('data-pointer-focus')
-  })
   // Clicking a control keeps keyboard focus where it was, so shortcuts such as
   // Space keep working. Keyboard users still reach the controls with Tab.
   document.addEventListener('mousedown', event => {
     const target = event.target as Element
     if (target.closest('button, input[type="checkbox"]')) event.preventDefault()
+    // Buttons keep the focus where it was, so after a slider a click on a review row left the arrow
+    // keys with the slider (they changed the Point size instead of stepping the review). Not any more.
+    const active = document.activeElement
+    if (active instanceof HTMLInputElement && active.type === 'range' && active !== target) active.blur()
     if (!menu.hidden && !menu.parentElement!.contains(target)) closeMenu()
     if (openShadingPanel() && !openShadingPanel()!.parentElement!.contains(target)) setShadingPanel(undefined)
     if (!areasMenu.hidden && !areasMenu.parentElement!.contains(target)) closeAreasMenu()
@@ -571,7 +587,17 @@ try {
     if ((event.target as Element).closest('button')) closeMenu()
   })
   registerCommands()
-  window.addEventListener('keydown', event => { commands.handle(event) })
+  window.addEventListener('keydown', event => {
+    const pick = selectionPick
+    if (pick && commands.matches(event)) {
+      // A click is still finding its point: the key is meant for the selection that click makes,
+      // not for the one before it, so it waits for the pick.
+      event.preventDefault()
+      void pick.catch(() => undefined).then(() => setTimeout(() => commands.handle(event, true)))
+      return
+    }
+    commands.handle(event)
+  })
   const overlays = new ResizeObserver(placeOverlays)
   for (const observed of [viewportContainer, element('view-tools'), document.querySelector<HTMLElement>('.tools')!]) {
     overlays.observe(observed)
@@ -1804,7 +1830,7 @@ function renderClasses(edits: InstanceEdits) {
 
 /** Assigns the class to the lassoed points, or selects the class in the view without a lasso. */
 function chooseClass(group: number, quick = false) {
-  if (!activeEdits || opening || !classCatalog.some(entry => entry.group === group)) return
+  if (!activeEdits || opening || brush.active || !classCatalog.some(entry => entry.group === group)) return
   if (selectedCount() > 0) assignClass(group, quick)
   else showInstance(activeEdits, group)
 }
@@ -2893,7 +2919,7 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
   const start = Date.now()
   try {
     // Picked like a click in the view, so a click between the points of a tree still takes the tree.
-    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    const point = await trackPick(viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0))
     if (serial !== pickRequest || !wandTool() || edits !== activeEdits) return
     const what = mode === 'semantic' ? 'class' : 'instance'
     if (point === undefined) return void notify('Click on a point.')
@@ -3495,7 +3521,7 @@ async function selectPoint(x: number, y: number) {
   const start = performance.now()
   try {
     // Picked like the orbit pivot, so a click between the points of a tree still takes the tree.
-    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    const point = await trackPick(viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0))
     if (serial !== pickRequest) return
     const group = point === undefined ? 0 : edits.groups[point]
     if (point === undefined || !group) {
@@ -3782,7 +3808,7 @@ function showPalette() {
 }
 
 function registerCommands() {
-  const canEdit = () => !!activeEdits && !opening && !pending()
+  const canEdit = () => !!activeEdits && !opening && !pending() && !brush.active
   const instances = () => canEdit() && mode === 'instances'
   commands.register(
     {
@@ -3801,14 +3827,14 @@ function registerCommands() {
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
-    { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled, run: () => void changeHistory('undo') },
-    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo / forward', enabled: () => !redoButton.disabled, run: () => void changeHistory('redo') },
+    { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled && !brush.active, run: () => void changeHistory('undo') },
+    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo / forward', enabled: () => !redoButton.disabled && !brush.active, run: () => void changeHistory('redo') },
     {
       id: 'commit',
       keys: ['Mod+Enter'],
       label: 'Commit the edit',
       whileTyping: true,
-      enabled: () => !!editing.transaction && !!cloud && !opening && !pending(),
+      enabled: () => !!editing.transaction && !!cloud && !opening && !pending() && !brush.active,
       run: () => void commitTransaction(),
     },
     { id: 'discard-transaction', keys: [], label: 'Discard the open edit…', enabled: () => !!editing.transaction && !pending(), run: () => void discardTransaction() },
