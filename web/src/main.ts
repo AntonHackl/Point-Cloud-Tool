@@ -2458,6 +2458,9 @@ function separateColors(edits: InstanceEdits, touching: Uint32Array) {
   if (!changed.size) return
   for (const [group, color] of changed) edits.instances.get(group)!.color = color
   refreshLabelColors()
+  // The swatches in Neighbours and in the selection's make-up show the new colors too.
+  makeupCache = undefined
+  renderNeighbours()
   renderUi()
 }
 
