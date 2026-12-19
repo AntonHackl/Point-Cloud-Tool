@@ -530,7 +530,7 @@ try {
   classList.addEventListener('click', event => {
     if (classVisibilityClick(event)) return
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
-    if (row) chooseClass(Number(row.dataset.group))
+    if (row) chooseClass(Number(row.dataset.group), event.shiftKey)
   })
   editClassesButton.addEventListener('click', editClasses)
   actionBar.addEventListener('click', event => {
