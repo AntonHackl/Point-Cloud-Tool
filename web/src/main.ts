@@ -392,6 +392,8 @@ try {
       recordSelection(previous, LASSO_NAMES[op], draft)
     },
     change: ({ tool, corners, op }) => selection.set({ tool, corners, op }),
+    dragWhileDrafting: () => toasts.show('The view stays still while a polygon is open. Finish it (Enter or double-click) '
+      + 'or cancel it (right-click) to move the view.', { kind: 'lasso-drag' }),
   })
   brush = new Brush(viewportContainer, {
     canStart: () => !!cloud && !opening && !pending() && !moveSelection,

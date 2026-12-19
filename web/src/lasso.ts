@@ -48,6 +48,8 @@ export type LassoHandlers = {
   /** A polygon closed; `started` is when its first corner was placed (`Date.now()`). */
   finish(path: readonly LassoPoint[], op: SelectionOp, started: number): void
   change(state: LassoState): void
+  /** A press was dragged while a polygon is open, as if to move the view, which stays still. */
+  dragWhileDrafting?(): void
 }
 
 const colors: Record<SelectionOp, { line: string; fill: string }> = {
@@ -80,6 +82,8 @@ export class Lasso {
   private rightDown?: { x: number; y: number; id: number }
   /** The press that placed the first corner, while its button is held; `rect` once it moved enough. */
   private press?: { id: number; rect: boolean }
+  /** A press while a polygon is open: where, and whether it placed a corner. */
+  private draftPress?: { id: number; x: number; y: number; corner: boolean }
 
   constructor(private readonly container: HTMLElement, private readonly handlers: LassoHandlers) {
     this.canvas.className = 'lasso-overlay'
@@ -147,6 +151,7 @@ export class Lasso {
     this.points = []
     this.rightDown = undefined
     this.press = undefined
+    this.draftPress = undefined
   }
 
   /** The rectangle from the first corner to the cursor, while a press is dragged. */
@@ -179,8 +184,11 @@ export class Lasso {
     if (this.drafting) {
       // The view stays still while corners are being placed.
       this.claim(event)
-      if (event.button === 0) this.addCorner(this.position(event), event.detail >= 2)
-      else if (event.button === 2) this.rightDown = { x: event.clientX, y: event.clientY, id: event.pointerId }
+      if (event.button === 0) {
+        const before = this.points.length
+        this.addCorner(this.position(event), event.detail >= 2)
+        this.draftPress = { id: event.pointerId, x: event.clientX, y: event.clientY, corner: this.drafting && this.points.length > before }
+      } else if (event.button === 2) this.rightDown = { x: event.clientX, y: event.clientY, id: event.pointerId }
       return
     }
     if (event.button !== 0) return
@@ -201,6 +209,7 @@ export class Lasso {
   }
 
   private pointerUp(event: PointerEvent) {
+    if (this.draftPress?.id === event.pointerId && event.button === 0) this.draftPress = undefined
     const press = this.press
     if (press && event.button === 0 && press.id === event.pointerId) {
       if (!press.rect) {
@@ -228,6 +237,14 @@ export class Lasso {
   }
 
   private pointerMove(event: PointerEvent) {
+    const draftPress = this.draftPress
+    if (draftPress && draftPress.id === event.pointerId && (event.buttons & 1)
+      && Math.hypot(event.clientX - draftPress.x, event.clientY - draftPress.y) > DRAG_THRESHOLD) {
+      // A drag is meant to move the view, not to place a corner: take the corner back and say why nothing moves.
+      this.draftPress = undefined
+      if (draftPress.corner && this.drafting) this.removeLastCorner()
+      this.handlers.dragWhileDrafting?.()
+    }
     const press = this.press
     if (press && press.id === event.pointerId && (event.buttons & 1)) {
       const point = this.position(event)
