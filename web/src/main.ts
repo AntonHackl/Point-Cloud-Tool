@@ -648,7 +648,7 @@ try {
   redoButton.addEventListener('click', () => changeHistory('redo'))
   transactionBar.addEventListener('submit', event => {
     event.preventDefault()
-    void commitTransaction()
+    commitByUser()
   })
   element('discard-transaction').addEventListener('click', () => { void discardTransaction() })
   commitMessage.addEventListener('keydown', event => {
@@ -5414,8 +5414,28 @@ function renderTransaction() {
   element('show-changes').setAttribute('aria-pressed', String(showingChanges))
   commitMessage.placeholder = editing.changesLabels ? editing.autoMessage() : 'Commit message'
   const busy = pending()
-  element<HTMLButtonElement>('commit').disabled = busy
+  const commit = element<HTMLButtonElement>('commit')
+  commit.disabled = busy
+  // Until a step changes labels there is nothing to commit, and a commit would only drop the selection.
+  const empty = !editing.changesLabels
+  commit.setAttribute('aria-disabled', String(empty))
+  commit.title = empty ? NOTHING_TO_COMMIT : COMMIT_TITLE
   element<HTMLButtonElement>('discard-transaction').disabled = busy
+}
+
+const COMMIT_TITLE = 'Commit the steps as one change (Ctrl+Enter). Shift with an edit\u2019s key commits at once.'
+const NOTHING_TO_COMMIT = 'Nothing to commit yet: no labels changed. Give the selection a label first, with a class key or Move to\u2026; Esc closes the edit.'
+
+/**
+ * Commit from the button, Enter in the message or Ctrl+Enter. An edit whose steps changed no labels
+ * holds only selections: it stays open with its selection, and the bar says what to do instead.
+ */
+function commitByUser() {
+  if (editing.transaction && !editing.changesLabels && !pending()) {
+    notify(NOTHING_TO_COMMIT)
+    return
+  }
+  void commitTransaction()
 }
 
 function readHistoryOpen() {
@@ -5652,7 +5672,7 @@ function registerCommands() {
       label: 'Commit the edit',
       whileTyping: true,
       enabled: () => !!editing.transaction && !!cloud && !opening && !pending() && !brush.active,
-      run: () => void commitTransaction(),
+      run: commitByUser,
     },
     { id: 'discard-transaction', keys: [], label: 'Discard the open edit…', enabled: () => !!editing.transaction && !pending(), run: () => void discardTransaction() },
     { id: 'history', keys: [], label: 'History: show / hide', enabled: () => !!cloud, run: () => toggleHistory() },
