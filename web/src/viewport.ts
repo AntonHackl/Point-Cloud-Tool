@@ -88,6 +88,8 @@ const vertex = /* glsl */ `
     uniform sampler2D reviewedProtection;
     uniform uint protectedGroupCount;
     uniform uint selectedGroup;
+    // Groups from here on are the parts of a preview (Split into trees), shown like the selected group; 0 for none.
+    uniform uint previewFrom;
     // A lasso, brush or Segment selection exists and is shown: it is tinted, the rest dimmed.
     uniform bool selectionShown;
     // Whether the points outside the selection are dimmed; not while a move waits for its destination.
@@ -144,7 +146,8 @@ const vertex = /* glsl */ `
         } else if (selectedGroup != 0u) {
           // Label colors already tell instances apart, so the selected one keeps its color.
           vec3 selected = useLabels ? pointColor : vec3(1.0, 0.83, 0.37);
-          pointColor = group == selectedGroup ? selected : pointColor * 0.40;
+          bool focused = group == selectedGroup || (previewFrom != 0u && group >= previewFrom);
+          pointColor = focused ? selected : pointColor * 0.40;
         }
       }
       if (marking) {
@@ -277,6 +280,13 @@ export class Viewport {
   /** Context points can be selected, to extend the scope. */
   private contextSelectable = false
   private protectedGroups?: Uint8Array
+  /** The label colors as last set, RGBA per group. */
+  private labelColorBytes: Uint8Array = new Uint8Array(4)
+  /**
+   * The preview of `showParts`: its points with their parts and real groups, the parts' colors,
+   * the first group standing for a part, and whether label colors were shown before.
+   */
+  private partsPreview?: { points: Uint32Array; parts: Uint8Array; groups: Uint32Array; colors: Uint8Array; from: number; labels: boolean }
   private protectionFocus = 0
   /** How much of their color context points keep, from 0 (not drawn) to 1. */
   private contextStrength = 0.32
@@ -479,6 +489,7 @@ export class Viewport {
         reviewedProtection: { value: null as DataTexture | null },
         protectedGroupCount: { value: 0 },
         selectedGroup: { value: 0 },
+        previewFrom: { value: 0 },
         selectionShown: { value: false },
         dimOthers: { value: true },
         flash: { value: 0 },
@@ -573,6 +584,9 @@ export class Viewport {
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
     this.display.uniforms.useColors.value = colors !== undefined
     this.display.uniforms.selectedGroup.value = 0
+    if (this.partsPreview) this.display.uniforms.useLabels.value = this.partsPreview.labels
+    this.partsPreview = undefined
+    this.display.uniforms.previewFrom.value = 0
     this.display.uniforms.showMarked.value = false
     this.points = new Points(this.geometry, this.display)
     this.pickPoints = new Points(this.geometry, this.picking)
@@ -639,6 +653,17 @@ export class Viewport {
     return {
       camera: this.cameraView(), matrix: [...matrix], width, height, fov: camera.fov, near: camera.near, far: camera.far,
     }
+  }
+
+  /** Where a point is drawn, in CSS pixels from the view's top left; undefined when it is behind the camera. */
+  screenPoint(point: number): [number, number] | undefined {
+    const xyz = this.positions
+    if (!xyz) return undefined
+    const camera = this.syncViewCamera()
+    camera.updateMatrixWorld()
+    const matrix = new Matrix4().multiplyMatrices(camera.projectionMatrix, camera.matrixWorldInverse).elements
+    const out = new Float64Array(2)
+    return project(matrix, this.container.clientWidth, this.container.clientHeight, xyz, point, out) ? [out[0], out[1]] : undefined
   }
 
   /** How many points the lasso and the brush could select now. */
@@ -718,6 +743,19 @@ export class Viewport {
    * points in their group's color. The colors follow every later `setGroups`.
    */
   setLabelColors(colors: Uint8Array) {
+    this.labelColorBytes = colors
+    if (this.partsPreview) {
+      const joined = new Uint8Array(colors.length + this.partsPreview.colors.length)
+      joined.set(colors)
+      joined.set(this.partsPreview.colors, colors.length)
+      this.partsPreview.from = colors.length / 4
+      this.relabelPreview()
+      colors = joined
+    }
+    this.setLabelTexture(colors)
+  }
+
+  private setLabelTexture(colors: Uint8Array) {
     const groups = Math.max(1, colors.length / 4)
     const width = Math.min(groups, labelTextureWidth)
     const height = Math.ceil(groups / labelTextureWidth)
@@ -731,8 +769,53 @@ export class Viewport {
     this.draw()
   }
 
+  /**
+   * Shows how points would be divided, as Split into trees previews it: each of `points` in the
+   * color of its part (RGB bytes per part in `colors`; part 255 keeps the point as it is), the
+   * rest as usual. Label colors are shown meanwhile. Without points, the preview ends.
+   */
+  showParts(points?: Uint32Array, parts?: Uint8Array, colors?: Uint8Array) {
+    const geometry = this.geometry
+    if (!geometry) return
+    const groups = geometry.getAttribute('group')
+    const values = groups.array as Uint32Array
+    const preview = this.partsPreview
+    if (preview) for (let index = 0; index < preview.points.length; index++) values[preview.points[index]] = preview.groups[index]
+    this.partsPreview = undefined
+    this.display.uniforms.previewFrom.value = 0
+    if (points && parts && colors) {
+      const rgba = new Uint8Array((colors.length / 3) * 4)
+      for (let part = 0; part < colors.length / 3; part++) rgba.set([colors[part * 3], colors[part * 3 + 1], colors[part * 3 + 2], 255], part * 4)
+      this.partsPreview = {
+        points, parts, colors: rgba, from: 0, groups: Uint32Array.from(points, point => values[point]),
+        labels: preview?.labels ?? this.display.uniforms.useLabels.value,
+      }
+      this.display.uniforms.useLabels.value = true
+    } else if (preview) {
+      this.display.uniforms.useLabels.value = preview.labels
+    }
+    groups.needsUpdate = true
+    this.setLabelColors(this.labelColorBytes)
+  }
+
+  /** Gives the points of the preview the groups of their parts' colors. */
+  private relabelPreview() {
+    const preview = this.partsPreview!
+    const values = this.geometry!.getAttribute('group').array as Uint32Array
+    for (let index = 0; index < preview.points.length; index++) {
+      const part = preview.parts[index]
+      values[preview.points[index]] = part === 255 ? preview.groups[index] : preview.from + part
+    }
+    this.display.uniforms.previewFrom.value = preview.from
+  }
+
   /** Switches between label colors and the per-point colors from `setColors`. */
   showLabels(show: boolean) {
+    if (this.partsPreview) {
+      // The preview needs label colors; this applies once it ends.
+      this.partsPreview.labels = show
+      return
+    }
     const usable = show && this.display.uniforms.labelColors.value !== null
     if (this.display.uniforms.useLabels.value === usable) return
     this.display.uniforms.useLabels.value = usable
@@ -810,6 +893,8 @@ export class Viewport {
 
   setGroups(groups: Uint32Array) {
     if (!this.geometry) return
+    // New groups end a preview of parts.
+    if (this.partsPreview) this.showParts()
     const attribute = this.geometry.getAttribute('group')
     attribute.array.set(groups)
     attribute.needsUpdate = true

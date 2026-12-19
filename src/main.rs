@@ -868,13 +868,29 @@ async fn groups(
     Ok(response)
 }
 
+#[derive(Deserialize)]
+struct FreeLabelQuery {
+    /// How many free labels to list, for an edit that makes several instances at once.
+    count: Option<usize>,
+}
+
+/// The most labels one request for free labels lists.
+const MAX_FREE_LABELS: usize = 256;
+
 async fn free_label(
     State(app): State<Arc<App>>,
     Path((id, field)): Path<(String, usize)>,
+    Query(query): Query<FreeLabelQuery>,
 ) -> Result<Response, ApiError> {
     let plot = plot(&app, &id).await?;
+    let count = query.count.unwrap_or(1);
+    if count > MAX_FREE_LABELS {
+        return Err(ApiError::invalid(format!(
+            "At most {MAX_FREE_LABELS} free labels can be asked for at once."
+        )));
+    }
     let labels = blocking(move || {
-        plot.free_labels(field).ok_or_else(|| {
+        plot.free_labels(field, count).ok_or_else(|| {
             ApiError::invalid("Split and Unassign need an integer LAS Extra Bytes field.")
         })
     })

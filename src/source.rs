@@ -61,6 +61,41 @@ pub struct EditSource {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub context: Option<SelectionContext>,
+    /// For a split into trees: the clicked seeds and how the instance was divided. The
+    /// selection is then the instance's points the split took.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub trees: Option<TreeSplit>,
+}
+
+/// How Split into trees divided an instance: each point went to the seed it reaches by the
+/// shortest path through the instance's cubes of `voxel` metres (comparative shortest path).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TreeSplit {
+    /// The clicked seeds, one per tree, in the order clicked. The first tree keeps the
+    /// instance's label.
+    pub seeds: Vec<TreeSeed>,
+    /// The edge of the cubes, in metres.
+    pub voxel: f64,
+    /// Points in parts that no path from a seed reaches. Each such part went, whole, to the
+    /// tree with the reached point nearest to it.
+    pub unreached: u32,
+}
+
+/// One seed of a split into trees.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct TreeSeed {
+    pub point: u32,
+    /// The point's position, in the coordinates of `…/positions`.
+    pub xyz: [f64; 3],
+    /// The label of the tree's instance after the split.
+    pub label: String,
+    /// How many points the tree took.
+    pub points: u32,
 }
 
 /// The kind of edit, as the viewer's tools name it.
@@ -492,5 +527,30 @@ mod tests {
         let mut points = vec![1, 2, 3, 4];
         assert_eq!(fit_source(&mut op, &mut points, 10), None);
         assert!(op.source.is_some());
+    }
+
+    #[test]
+    fn reads_sources_with_and_without_a_split_into_trees() {
+        // Sources written before Split into trees have no `trees`.
+        let old: EditSource = serde_json::from_value(serde_json::json!({
+            "v": 1, "at": 5, "session": "s", "tool": "split", "selected": 0,
+        }))
+        .unwrap();
+        assert_eq!(old.trees, None);
+
+        let split = serde_json::json!({
+            "v": 1, "at": 5, "session": "s", "tool": "split", "selected": 0,
+            "trees": {
+                "seeds": [
+                    { "point": 3, "xyz": [1.0, 2.0, 0.5], "label": "7", "points": 40 },
+                    { "point": 9, "xyz": [4.0, 2.0, 0.75], "label": "12", "points": 25 },
+                ],
+                "voxel": 0.15, "unreached": 2,
+            },
+        });
+        let source: EditSource = serde_json::from_value(split.clone()).unwrap();
+        let trees = source.trees.as_ref().unwrap();
+        assert_eq!(trees.seeds[1].label, "12");
+        assert_eq!(serde_json::to_value(&source).unwrap(), split);
     }
 }

@@ -27,13 +27,18 @@ export type ActionBarModel =
     /** The instance in focus, offered first under Move to while the selection holds points of others. */
     focus?: ActionNeighbour
   }
-  /** An instance is selected in the view, without a lasso. */
-  | { kind: 'instance'; label: string; count: number }
+  /** An instance is selected in the view, without a lasso. `splitTrees` offers Split into trees. */
+  | { kind: 'instance'; label: string; count: number; splitTrees?: boolean }
+  /**
+   * Split into trees runs on an instance: its trees in seed order, with their point counts once
+   * the preview has them, and the points no path reached, which went to the nearest tree.
+   */
+  | { kind: 'trees'; label: string; seeds: number; trees: { color: Rgb; count?: number }[]; unreached: number; working: boolean; canApply: boolean }
   /** A move waits for its destination. */
   | { kind: 'move'; count: number }
 
 export type Action = 'assign' | 'neighbour' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others' | 'isolate' | 'cut'
-  | 'makeup' | 'makeup-more' | 'keep-only' | 'drop'
+  | 'makeup' | 'makeup-more' | 'keep-only' | 'drop' | 'split-trees' | 'apply-trees' | 'cancel-trees'
 
 const counts = new Intl.NumberFormat()
 
@@ -232,9 +237,41 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
       items.push(
         count('Instance ' + model.label + ' · ' + counts.format(model.count) + ' points'), separator(),
         button('Merge into…', 'merge', 'M', { title: 'Move all points of this instance to another instance' }),
+        ...(model.splitTrees ? [button('Split into trees…', 'split-trees', undefined, {
+          title: 'Click a point on the stem of each tree this instance holds; each point goes to the tree it reaches by the shortest path',
+        })] : []),
         button('Isolate', 'isolate', 'Shift+H', { title: "Work on this instance only: the rest of the cloud fades and can't be edited" }),
       )
       break
+    case 'trees': {
+      items.push(count('Split instance ' + model.label), separator())
+      if (model.seeds < 2) {
+        const help = document.createElement('span')
+        help.className = 'action-label'
+        help.textContent = model.seeds ? 'Click the stem of the next tree' : 'Click a point on the stem of each tree; the first keeps the ID'
+        items.push(help)
+      }
+      model.trees.forEach((tree, index) => {
+        const entry = document.createElement('span')
+        entry.className = 'tree-count'
+        entry.append(swatch(tree.color), 'Tree ' + (index + 1) + (tree.count === undefined ? '' : ': ' + counts.format(tree.count)))
+        if (tree.count === 0) entry.title = 'No point goes to this seed: it shares a cube with an earlier seed, or lies too close to one.'
+        items.push(entry)
+      })
+      if (model.working) items.push(count('working…'))
+      else if (model.unreached && model.seeds >= 2) {
+        const loose = document.createElement('span')
+        loose.className = 'action-label'
+        loose.title = 'Parts of the instance that no path from a seed reaches go, whole, to the tree with the nearest point.'
+        loose.textContent = counts.format(model.unreached) + ' in loose parts → nearest tree'
+        items.push(loose)
+      }
+      items.push(separator(), button('Apply', 'apply-trees', 'Enter', {
+        disabled: !model.canApply,
+        title: model.canApply ? 'Split the instance as shown, as one edit' : 'Click at least two stems first',
+      }), button('Cancel', 'cancel-trees', 'Esc'))
+      break
+    }
     case 'move':
       items.push(
         count('Click the instance that gets the ' + counts.format(model.count) + ' points, or pick it in a list'), separator(),

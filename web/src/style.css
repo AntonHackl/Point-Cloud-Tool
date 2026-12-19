@@ -429,6 +429,16 @@ kbd {
 
 .neighbour-list { max-height: 30vh; overflow: auto; }
 .stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
+.instance-tools { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .35rem; }
+#split-trees[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+/* The numbers of the seeds of Split into trees, next to their markers in the view. */
+.tree-seeds { position: absolute; inset: 0; z-index: 1; overflow: hidden; pointer-events: none; }
+.tree-seed {
+  position: absolute; left: 0; top: 0; min-width: 1.3rem; padding: 0 .3rem; border: 2px solid; border-radius: 999px;
+  background: rgb(13 23 29 / .9); font-size: .8rem; font-weight: 650; line-height: 1.2rem; text-align: center;
+}
+.tree-seed[hidden] { display: none; }
+.tree-count { display: inline-flex; align-items: center; gap: .3rem; padding: 0 .3rem; font-variant-numeric: tabular-nums; white-space: nowrap; }
 #protect-reviewed[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .review-list-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin: 0 0 4px; }
 .review-list-head button { padding: .15rem .55rem; font-size: .8rem; }

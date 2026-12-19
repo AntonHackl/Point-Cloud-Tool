@@ -77,6 +77,9 @@
       </section>
       <section id="neighbour-section" class="panel-section" hidden>
         <div class="panel-head"><h2>Neighbours</h2><span id="neighbour-count" class="muted"></span></div>
+        <div class="instance-tools">
+          <button id="split-trees" type="button" aria-pressed="false" title="Two or more trees in this instance? Click a point on the stem of each; each point goes to the tree it reaches by the shortest path through the points (Ctrl+K: Split into trees)">Split into trees…</button>
+        </div>
         <div id="stray-parts" class="stray-parts" hidden>
           <span id="stray-parts-count" class="muted"></span>
           <button id="select-stray-parts" type="button" title="Select all but the largest connected part (0.5 m cubes)">Select stray parts</button>
@@ -119,6 +122,7 @@
         <p>Choose a plot (Ctrl+O), or drop a LAS/LAZ file here.</p>
       </div>
       <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
+      <div id="tree-seeds" class="tree-seeds" aria-hidden="true"></div>
       <div class="tools">
         <button id="lasso" type="button" aria-pressed="false" aria-keyshortcuts="X" disabled>Lasso <kbd aria-hidden="true">X</kbd></button>
         <button id="finish-lasso" type="button" hidden disabled>Finish</button>

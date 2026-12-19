@@ -2,6 +2,7 @@
 import type { EditTool } from "./EditTool";
 import type { SelectionContext } from "./SelectionContext";
 import type { SelectionStep } from "./SelectionStep";
+import type { TreeSplit } from "./TreeSplit";
 
 /**
  * Where an operation came from. `at` and `session` come with every operation; the
@@ -47,4 +48,9 @@ steps?: Array<SelectionStep>,
 /**
  * For an edit: what the lasso and the brush could select when it was made.
  */
-context?: SelectionContext, };
+context?: SelectionContext, 
+/**
+ * For a split into trees: the clicked seeds and how the instance was divided. The
+ * selection is then the instance's points the split took.
+ */
+trees?: TreeSplit, };
