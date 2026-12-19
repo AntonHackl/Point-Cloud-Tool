@@ -4345,7 +4345,7 @@ function registerCommands() {
     { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
     { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => void toggleSegment() },
-    { id: 'wand', keys: ['w'], label: 'Wand on / off: a click selects a whole class or instance', enabled: () => !wandButton.disabled, run: () => setTool(wandTool() ? 'view' : 'wand') },
+    { id: 'wand', keys: ['w'], label: 'Wand on / off: a click selects a class or instance, or its connected part', enabled: () => !wandButton.disabled, run: () => setTool(wandTool() ? 'view' : 'wand') },
     { id: 'wand-reach', keys: [], label: 'Wand: take the whole label / only the connected part', enabled: () => !!cloud, run: toggleWandReach },
     { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
