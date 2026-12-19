@@ -2015,7 +2015,7 @@ let hoverTimer: number | undefined
 let hoverRequest = 0
 
 /** Not while brushing, segmenting or drawing a polygon, where the label would be in the way. */
-const hoverAllowed = () => !!cloud && !opening && !brushTool() && !segmentTool() && !drafting() && !moveSelection
+const hoverAllowed = () => !!cloud && !opening && !brushTool() && !segmentTool() && !drafting()
 
 /** Hides the label under the pointer, and waits for the pointer to rest on the view again. */
 function hoverMoved(event: PointerEvent) {
@@ -2037,8 +2037,12 @@ async function showHover(x: number, y: number) {
   const edits = activeEdits
   const request = ++hoverRequest
   if (!edits || !hoverAllowed()) return
-  const point = await viewport.pickNear(x, y, 6)
-  if (request !== hoverRequest || point === undefined || edits !== activeEdits) return
+  // While a move waits for its destination, name the instance a click there would take.
+  const moving = !!moveSelection
+  const point = moving
+    ? await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    : await viewport.pickNear(x, y, 6)
+  if (request !== hoverRequest || point === undefined || edits !== activeEdits || moving !== !!moveSelection) return
   const group = edits.groups[point]
   const label = edits.instances.get(group)?.label
   const entry = label === undefined || mode !== 'semantic' ? undefined : activeClasses.get(label)
@@ -2048,7 +2052,7 @@ async function showHover(x: number, y: number) {
   const swatch = document.createElement('span')
   swatch.className = 'class-swatch'
   swatch.style.backgroundColor = hexColor(color as [number, number, number])
-  hoverLabel.replaceChildren(swatch, text)
+  hoverLabel.replaceChildren(...(moving && group ? ['→ '] : []), swatch, text)
   if (entry?.key) {
     const key = document.createElement('kbd')
     key.textContent = entry.key
@@ -3865,7 +3869,9 @@ async function selectPoint(x: number, y: number) {
       }
       moveSelection = undefined
       quickMove = false
-      activeGroup = group
+      // A merge empties the instance in focus, so focus goes to where its points went. A move
+      // keeps the focus, as the number keys do, so the instance being fixed stays in view.
+      if (moveMerges || !activeGroup) activeGroup = group
       recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), moveMerges ? 'merge' : 'move', quick)
       return
     }
