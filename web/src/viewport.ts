@@ -56,6 +56,9 @@ const dragStartWindowMs = 400
 /** How much of their color context points keep while they can be selected, at least. */
 const CONTEXT_SELECTABLE_STRENGTH = 0.55
 
+/** How far above the horizon `frameAcross` looks from, in radians (15°). */
+const ACROSS_TILT = Math.PI / 12
+
 const vertex = /* glsl */ `
   precision highp float;
   precision highp int;
@@ -836,6 +839,24 @@ export class Viewport {
     const radius = Math.max(new Vector3(...max).sub(new Vector3(...min)).length() / 2, this.radius / 50)
     const direction = this.syncViewCamera().getWorldDirection(new Vector3()).negate()
     this.frame(center, radius, direction)
+  }
+
+  /**
+   * Frames a box from the side, looking across the line from `a` to `b` (x, y), so that two
+   * stems there stand side by side rather than one behind the other: from the side the camera
+   * is on, a little from above.
+   */
+  frameAcross(min: readonly number[], max: readonly number[], a: readonly number[], b: readonly number[]) {
+    const along = new Vector3(b[0] - a[0], b[1] - a[1], 0)
+    if (along.lengthSq() < 1e-6) return this.frameBox(min, max)
+    along.normalize()
+    const side = new Vector3(-along.y, along.x, 0)
+    const toCamera = this.syncViewCamera().getWorldDirection(new Vector3()).negate()
+    if (side.dot(toCamera) < 0) side.negate()
+    const direction = side.multiplyScalar(Math.cos(ACROSS_TILT)).add(new Vector3(0, 0, Math.sin(ACROSS_TILT)))
+    const center = new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5)
+    const radius = Math.max(new Vector3(...max).sub(new Vector3(...min)).length() / 2, this.radius / 50)
+    this.frame(center, radius, direction.normalize())
   }
 
   /** Looks straight down at the orbit target, or horizontally from the current side. */

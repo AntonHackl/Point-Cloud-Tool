@@ -4,6 +4,9 @@ import type { PartsInput } from './instance-parts.worker'
 import type { OrphanInput } from './orphans.worker'
 import { ORPHAN_GAP, type GroupOrphans } from './orphans'
 import type { InstanceOrphansInput } from './instance-orphans.worker'
+import type { GroupStems } from './stems'
+import type { StemsInput } from './stems.worker'
+import type { GroupCrown } from './crowns'
 
 export { STRAY_GAP }
 
@@ -175,6 +178,34 @@ export async function findOrphansPerInstance(
       worker.onmessage = ({ data }: MessageEvent<GroupOrphans[]>) => resolve(data)
       worker.onerror = event => reject(Error(event.message || 'Could not find the points with no instance.'))
       worker.postMessage(input, [input.positions.buffer, input.groups.buffer, orphan.buffer])
+    })
+  } finally {
+    signal.removeEventListener('abort', cancel!)
+    worker.terminate()
+  }
+}
+
+/**
+ * For the review list: the instances with no stem or more than one (stems.ts), found off the
+ * UI thread. `heights` (above the ground) come back with the result, to pass to the next
+ * search of the same plot.
+ */
+type StemsResult = { stems: GroupStems[]; crowns: GroupCrown[]; heights: Float32Array }
+
+export async function findStems(
+  positions: Float32Array, heights: Float32Array | undefined, groups: Uint32Array, unassigned: Uint8Array, signal: AbortSignal,
+) {
+  const worker = new Worker(new URL('./stems.worker.ts', import.meta.url), { type: 'module' })
+  // Copies, so later edits of the labels don't race the search.
+  const input: StemsInput = { positions, heights, groups: groups.slice(), unassigned }
+  let cancel: () => void
+  try {
+    return await new Promise<StemsResult>((resolve, reject) => {
+      cancel = () => reject(signal.reason)
+      signal.addEventListener('abort', cancel, { once: true })
+      worker.onmessage = ({ data }: MessageEvent<StemsResult>) => resolve(data)
+      worker.onerror = event => reject(Error(event.message || 'Could not check the stems.'))
+      worker.postMessage(input, [input.groups.buffer])
     })
   } finally {
     signal.removeEventListener('abort', cancel!)
