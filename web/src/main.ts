@@ -5709,18 +5709,21 @@ function renderTransaction() {
   const open = editing.transaction
   transactionBar.hidden = !open || !cloud || opening
   if (!open || transactionBar.hidden) return
-  const steps = open.steps.length
   const net = editing.changesLabels ? editing.netPoints() : 0
   // After a reload, the changes of earlier steps come from the server first.
   if (net === undefined) editing.loadSummary()
-  // Until an edit changes labels, the steps are only selections; say so, so they don't read as edits.
-  const selecting = !open.steps.some(step => step.kind === 'edit')
-  const noun = selecting ? (steps === 1 ? ' selection step' : ' selection steps') : (steps === 1 ? ' step' : ' steps')
-  const parts = [open.cursor === steps ? steps + noun : open.cursor + ' of ' + steps + noun]
-  if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : selecting ? 'no labels changed yet' : 'no label changes')
+  // Only the steps that change labels are counted: selections are steps too, which Undo takes
+  // back, but counted they read as edits ("3 steps" for one fix).
+  const edits = open.steps.filter(step => step.kind === 'edit').length
+  const applied = open.steps.slice(0, open.cursor).filter(step => step.kind === 'edit').length
+  const noun = edits === 1 ? ' change' : ' changes'
+  const parts = edits ? [applied === edits ? edits + noun : applied + ' of ' + edits + noun] : []
+  if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : edits ? 'no label changes' : 'no labels changed yet')
   // The highlight's colors need a word: changed points keep their new class color, the rest turns grey.
   if (showingChanges && net) parts.push('shown in their new colors')
-  element('transaction-summary').textContent = parts.join(' · ')
+  const summary = element('transaction-summary')
+  summary.textContent = parts.join(' · ')
+  summary.title = 'Selections are steps of the edit too: Ctrl+Z takes them back, but only changes to labels are counted here.'
   element('show-changes').setAttribute('aria-pressed', String(showingChanges))
   commitMessage.placeholder = editing.changesLabels ? editing.autoMessage() : 'Commit message'
   const busy = pending()
