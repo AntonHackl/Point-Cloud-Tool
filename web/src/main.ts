@@ -2579,7 +2579,9 @@ function showPair(group: number, other: number, stem: readonly number[], otherSt
     changeArea(points, 'Isolated instances ' + label + ' and ' + otherLabel + ' · ' + counts.format(points.length) + ' points',
       selection, selection, false)
   }
-  if (focusMode === 'isolated') setFocus('neighbours', group)
+  // Both must show: Neighbours focus hides the other instance when it doesn't touch this one,
+  // and inside their area the two are all there is anyway.
+  if (instanceFocus()) setFocus(neighbourhoodOf(group)?.shown?.[other] === 1 ? 'neighbours' : 'normal', group)
   if (!instanceBoxes) computeInstanceBoxes()
   const a = boxOf(instanceBoxes!, group), b = boxOf(instanceBoxes!, other)
   if (a && b) {
