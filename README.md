@@ -32,7 +32,7 @@ The viewer opens the plot you used last in this browser. Set `POINT_CLOUD_DEFAUL
 
 The tutorial is a small scene of a street and a wood that a model labelled, with mistakes to fix (see [tutorial/README.md](tutorial/README.md) for how it is built). **Start the tutorial** on the start screen, in the **?** overlay, or *Help: start the tutorial* in **Ctrl+K** opens it. A checklist at the top of the left panel shows one step at a time, with its keys; it ticks a step off by itself once the labels are right or once you did what it asks, such as rotating the view. **Skip this step** moves on, **Hide** folds the list, and **Restart** discards all edits to the plot and starts again. The browser keeps the progress, so a reload resumes where you were. The last step asks a few questions about the tool; please send your answers to whoever gave it to you.
 
-**?** shows every key and what the mouse does. The list comes from the same registry as the keys themselves, so it always matches.
+**?** shows every key and what the mouse does, and says in a line each what the words the keys use mean: area, context, focus, review, peek and commit. The list comes from the same registry as the keys themselves, so it always matches.
 
 ### Plots
 
