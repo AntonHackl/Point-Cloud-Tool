@@ -134,12 +134,13 @@ kbd {
 
 /* Left panel */
 .panel { display: flex; flex-direction: column; gap: 14px; padding: 12px; overflow-x: hidden; overflow-y: auto; background: var(--panel); border-right: 1px solid var(--line); }
-.panel-section { display: grid; gap: 8px; }
+/* One column no wider than the panel, so a long row wraps instead of being cut off at the panel's edge. */
+.panel-section { display: grid; grid-template-columns: minmax(0, 1fr); gap: 8px; }
 .panel-head { display: flex; align-items: baseline; justify-content: space-between; gap: .5rem; min-width: 0; }
 .panel-head .muted { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .selection { padding: .5rem .6rem; border-radius: 6px; background: #0d171d; color: var(--accent); font-variant-numeric: tabular-nums; }
 .selection:empty { display: none; }
-.list { list-style: none; padding: 0; margin: 0; display: grid; gap: 3px; }
+.list { list-style: none; padding: 0; margin: 0; display: grid; grid-template-columns: minmax(0, 1fr); gap: 3px; }
 .list button { width: 100%; justify-content: space-between; text-align: left; padding: .35rem .5rem; }
 .list [aria-current="true"] { border-color: var(--accent); background: #1f3a3a; }
 .list .class-name { display: flex; align-items: center; gap: .45rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; }
@@ -173,6 +174,19 @@ kbd {
 .tutorial-step button { justify-self: start; padding: .15rem .5rem; font-size: .78rem; }
 .review-card { display: grid; gap: 7px; padding: 8px; border: 1px solid #3a5a58; border-radius: 8px; background: #17282d; margin-bottom: 8px; }
 .review-current { font-weight: 650; }
+.review-parts { margin-left: .45rem; padding: 0 .35rem; border-radius: 999px; background: #33291c; color: #ffd08a; font-size: .75rem; white-space: nowrap; }
+.review-parts[data-minor="true"] { background: none; color: var(--muted); }
+/* Markers wrap under the name rather than widen the panel. */
+#review-trees button { white-space: normal; gap: .4rem; }
+#review-trees button > span:first-child { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; }
+#review-trees button > span:last-child, .review-name { white-space: nowrap; }
+/* Points to add, beside the stray points to take out. */
+.review-parts[data-kind="missing"]:not([data-minor]) { background: #1c3330; color: #8adfd0; }
+/* Two trees in one, or a top without its stem. */
+.review-parts[data-kind="stems"] { background: #2a2340; color: #cdb8ff; }
+/* A piece of the crown in another tree's space. */
+.review-parts[data-kind="crown"] { background: #1f2f1c; color: #b5e09a; }
+.no-field { margin: 0; line-height: 1.45; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
 /* Viewport */
@@ -187,6 +201,9 @@ kbd {
 .empty { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1.5rem; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
 .start-tutorial { display: grid; justify-items: center; gap: 0.75rem; max-width: 26rem; pointer-events: auto; }
 .start-tutorial[hidden] { display: none; }
+/* The welcome line's "Choose a plot" opens the plot browser, like the button at the top left. */
+.empty-choose { pointer-events: auto; padding: 0.1rem 0.4rem; color: var(--accent); background: none; border-color: transparent; font: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.empty-choose:hover { border-color: var(--accent); }
 .start-tutorial h2 { margin: 0; color: var(--text); font-size: 1.25rem; }
 .start-tutorial p { margin: 0; }
 .start-tutorial button { padding: 0.5rem 1.25rem; font-size: 1rem; }
@@ -232,6 +249,22 @@ kbd {
 .shading-option input { width: 100%; accent-color: var(--accent); }
 .shading-option output { color: #e6eef2; text-align: right; font-variant-numeric: tabular-nums; }
 .view-tools [aria-pressed="true"] { background: var(--accent); border-color: var(--accent); color: #0d2a22; }
+.height-panel { min-width: 19rem; }
+.height-panel .shading-option { grid-template-columns: 3rem 1fr 4.6rem; }
+.height-number { display: flex; align-items: center; gap: .25rem; white-space: nowrap; }
+.height-number input { width: 3.6rem; padding: .15rem .3rem; font: inherit; font-variant-numeric: tabular-nums; }
+.height-panel .height-base { grid-template-columns: 3rem 1fr; }
+.height-note { margin: 0; max-width: 18rem; color: var(--muted); font-size: .8rem; }
+.height-foot { display: flex; align-items: center; gap: .6rem; font-size: .85rem; font-variant-numeric: tabular-nums; }
+.height-foot span { color: #e6eef2; }
+.height-on { display: inline-flex; align-items: center; gap: .3rem; cursor: pointer; }
+/* The height of a face of the slice being dragged in the view, next to the pointer. */
+.slice-drag-label {
+  position: absolute; left: 0; top: 0; z-index: 2; padding: .15rem .45rem; border: 1px solid #4da3ff; border-radius: 4px;
+  background: rgb(13 23 29 / .92); color: #e6eef2; font-size: .85rem; font-variant-numeric: tabular-nums; pointer-events: none;
+}
+.slice-drag-label[hidden] { display: none; }
+.menu-list .height-foot button { margin-left: auto; border: 1px solid var(--line); padding: .3rem .7rem; }
 .point-size output { min-width: 2.8rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
 /* While the history drawer is open, the bars in the middle center on the space left of it. */
 .history-open { --drawer-space: calc(20rem + 20px); }
@@ -261,6 +294,9 @@ kbd {
 .context-options[hidden] { display: none; }
 .context-options input { width: 5.5rem; }
 
+/* While a polygon is drawn, the notices fade and let clicks through to the points under them. */
+#viewport[data-drafting] .notices > * { opacity: .25; pointer-events: none; }
+.notices > * { transition: opacity .15s; }
 .status[data-error="true"], .gpu-warning { background: var(--error-bg); color: var(--error); }
 .transaction-bar {
   display: grid;
@@ -323,10 +359,25 @@ kbd {
   background: var(--raised);
   box-shadow: 0 6px 20px rgb(0 0 0 / .45);
 }
+/* The instances the selection touches, above the bar: one line high whether found or being found. */
+.touch-bar { min-height: calc(2rem + 10px); padding: 4px 5px; }
 .action-count { padding: 0 .4rem; color: var(--selection); font-weight: 650; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .action-label { padding-left: .2rem; color: var(--muted); font-size: .85rem; }
 .action-separator { width: 1px; align-self: stretch; background: var(--line); }
 .action-class { padding: .3rem .55rem; }
+.makeup-all { display: inline-flex; align-items: center; gap: .35rem; color: var(--muted); font-size: .85rem; white-space: nowrap; }
+.action-class[data-focus="true"] { border-color: var(--selection); }
+.action-class[data-touch="true"] { white-space: nowrap; }
+.touch-count { color: var(--muted); font-size: .85em; font-variant-numeric: tabular-nums; }
+/* A suggestion that few selected points touch (WEAK_TOUCH) is a guess: faint, with a dashed border. */
+.action-class[data-weak="true"] { opacity: .6; border-style: dashed; }
+.makeup-toggle { padding: .2rem .5rem; color: var(--muted); font-size: .85rem; white-space: nowrap; }
+.makeup-toggle[data-warning="true"] { color: #ffd08a; border-color: #7a5a2a; background: #33291c; }
+.makeup-list { order: -1; flex-basis: 100%; display: grid; grid-template-columns: minmax(0, 24rem); justify-content: center; gap: 3px; max-height: 40vh; overflow: auto; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.makeup-list .makeup-more { justify-self: start; padding: .1rem .45rem; color: var(--muted); font-size: .78rem; }
+.makeup-row { display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 6px; }
+.makeup-row button { padding: .1rem .45rem; font-size: .78rem; }
+.makeup-name { display: flex; align-items: center; gap: .45rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toasts { display: grid; justify-items: center; gap: 6px; }
 .toast {
   display: flex;
@@ -356,6 +407,24 @@ kbd {
   pointer-events: none;
 }
 .hint:empty { display: none; }
+
+/* The class or instance under the resting pointer. */
+.hover-label {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  padding: .15rem .5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgb(13 23 29 / .92);
+  font-size: .8rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.hover-label[hidden] { display: none; }
+.hover-label kbd { font-size: .7rem; }
 .hint b { color: var(--accent); font-weight: 600; }
 .hint[data-mode="lasso"] b { color: var(--selection); }
 
@@ -388,7 +457,21 @@ kbd {
 .frame-rate-bars { grid-area: 1 / 1 / 3 / 2; display: flex; align-items: end; justify-content: flex-end; background: #0d171d; border-bottom: 1px solid var(--line); }
 .frame-rate-bars > span { flex: 0 0 3px; background: var(--accent); border-right: 1px solid #0d171d; }
 
-.neighbour-list { max-height: 30vh; overflow: auto; }
+/*
+ * The Neighbours section keeps one height, about six rows, or four and the stray parts line, whatever
+ * the instance in focus has: the list takes what is left and scrolls. So the review's Done,
+ * Back and Skip below it stay where they were from one instance to the next.
+ */
+#neighbour-section:not([hidden]) { display: flex; flex: none; flex-direction: column; gap: 8px; height: 21rem; }
+.neighbour-list { flex: 1 1 0; min-height: 0; overflow: auto; align-content: start; }
+/* While a click on a row moves points there, each row shows where they would go. */
+.neighbour-list.moves .class-name::before { content: '→'; color: var(--accent); margin-right: 2px; }
+.stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
+.stray-parts[data-checking="true"] > span { opacity: .6; }
+#protect-reviewed[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
+.review-list-head { display: flex; align-items: center; justify-content: space-between; gap: .5rem; margin: 0 0 4px; }
+.review-list-head button { padding: .15rem .55rem; font-size: .8rem; }
+#review-stray-first[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
 .palette-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; }
 
 /* Command search (Ctrl+K) */

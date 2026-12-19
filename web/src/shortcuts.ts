@@ -13,6 +13,19 @@ const MOUSE: ShortcutRow[] = [
 ]
 
 /**
+ * The words the keys use, which a newcomer can't guess from the rows: a tester read
+ * "Context: tap to show / hide" without knowing what context was.
+ */
+export const WORDS: ShortcutRow[] = [
+  { keys: 'Area', text: 'The part of the plot you isolated (Shift+H): the rest is hidden, and selections take only points in the area. A goes back to the whole plot.' },
+  { keys: 'Context', text: 'The rest of the plot, shown faded around an area so you can see what it borders.' },
+  { keys: 'Focus', text: 'In Instances mode: the selected instance with its neighbours within 1 m, or the instance alone.' },
+  { keys: 'Review', text: 'In Instances mode: going through the instances one by one and marking each as done.' },
+  { keys: 'Peek', text: 'While V is held, the selection shows the label colors under it.' },
+  { keys: 'Commit', text: 'Ends the open edit and adds it to the history (Ctrl+Enter); until then it can be discarded.' },
+]
+
+/**
  * The overlay's rows: every command with keys, in the order registered, so the list follows
  * the registry. A command's `help` can rename its row or stand for a family, such as the digits.
  */
@@ -27,14 +40,14 @@ export function shortcutRows(commands: readonly Command[], mac?: boolean): Short
   return rows
 }
 
-function table(title: string, rows: readonly ShortcutRow[]) {
+function table(title: string, rows: readonly ShortcutRow[], terms = false) {
   const section = document.createElement('section')
   const heading = document.createElement('h3')
   heading.textContent = title
   const list = document.createElement('dl')
   for (const row of rows) {
     const keys = document.createElement('dt')
-    const kbd = document.createElement('kbd')
+    const kbd = document.createElement(terms ? 'strong' : 'kbd')
     kbd.textContent = row.keys
     keys.append(kbd)
     const text = document.createElement('dd')
@@ -64,7 +77,7 @@ export function openShortcuts({ rows, startTutorial }: ShortcutOptions) {
     + formatChord('Mod+k') + ' searches every command, also those without a key.'
   const body = document.createElement('div')
   body.className = 'shortcuts-body'
-  body.append(table('Mouse', MOUSE), table('Keys', rows))
+  body.append(table('Mouse', MOUSE), table('Words', WORDS, true), table('Keys', rows))
   const actions = document.createElement('div')
   actions.className = 'dialog-actions'
   const left = document.createElement('div')

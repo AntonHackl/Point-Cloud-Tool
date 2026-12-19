@@ -128,6 +128,12 @@ export class Editing {
   /** True when applied steps of the open transaction changed labels. */
   get changesLabels() { return this.appliedEdits().length > 0 }
 
+  /** The checkpoints committing the open transaction would drop: named commits that could be redone. */
+  get droppedCheckpoints(): Commit[] {
+    if (!this.open || !this.changesLabels) return []
+    return this.history.commits.slice(this.history.head).filter(commit => commit.name)
+  }
+
   /** The selection at the open transaction's cursor; undefined without one. */
   get view(): View | undefined {
     return this.open ? this.viewAt(this.open, this.open.cursor) : undefined
@@ -235,8 +241,16 @@ export class Editing {
     if (this.changedCache?.version === version) return this.changedCache.points
     const edits = this.appliedEdits(open)
     if (!await this.ensure(edits) || this.version !== version) return undefined
+    return this.knownChangedPoints()
+  }
+
+  /** The net changes of the open edit, if its steps and fields are already loaded. */
+  knownChangedPoints(): Uint32Array | undefined {
+    if (this.changedCache?.version === this.version) return this.changedCache.points
+    const edits = this.appliedEdits()
+    if (edits.some(step => !step.changes || step.changes.some(change => !this.host.labels(change.field)))) return undefined
     const points = pointsOf(squash(edits.map(step => step.changes!), field => this.host.labels(field)))
-    this.changedCache = { version, points }
+    this.changedCache = { version: this.version, points }
     return points
   }
 
@@ -343,12 +357,16 @@ export class Editing {
   }
 
   /**
-   * The changes of a commit, fetched from the server if needed. Undefined if another
-   * move started meanwhile; throws `OutOfSync` if the viewer doesn't know their labels.
+   * The changes of an applied commit and of the applied commits after it, oldest first,
+   * fetched from the server if needed. Undefined if another move started meanwhile or
+   * the commit isn't applied; throws `OutOfSync` if the viewer doesn't know their labels.
    */
-  async changesOf(commit: Commit) {
-    if (!await this.ensure([commit])) return undefined
-    return commit.changes!
+  async changesSince(commit: Commit) {
+    const index = this.history.commits.indexOf(commit)
+    if (index < 0 || index >= this.history.head) return undefined
+    const commits = this.history.commits.slice(index, this.history.head)
+    if (!await this.ensure(commits)) return undefined
+    return commits.map(item => item.changes!)
   }
 
   /** Names a commit as a checkpoint; an empty name removes the name. */

@@ -159,6 +159,14 @@ impl Value {
     }
 
     fn color(self) -> [u8; 3] {
+        let small = match self {
+            Self::Unsigned(value) => usize::try_from(value).ok(),
+            Self::Signed(value) => usize::try_from(value).ok(),
+            Self::Float(_) => None,
+        };
+        if let Some(&color) = small.and_then(|index| LABEL_PALETTE.get(index)) {
+            return color;
+        }
         let bits = match self {
             Self::Unsigned(value) | Self::Float(value) => value,
             Self::Signed(value) => value as u64,
@@ -170,6 +178,33 @@ impl Value {
         [0, 8, 16].map(|shift| 70 + ((hash >> shift) & 255) as u8 % 171)
     }
 }
+
+/// Colors of the labels 0 to 19, which class fields and the first instances use: distinct, with
+/// neighbouring values far apart, bright enough on the viewer's dark background, and none of them
+/// the selection's pink or the grey of unassigned points. Other labels get a color from a hash.
+/// The viewer has the same list (`instanceColor` in `web/src/instance-edits.ts`).
+const LABEL_PALETTE: [[u8; 3]; 20] = [
+    [78, 121, 167],
+    [242, 142, 43],
+    [89, 161, 79],
+    [225, 87, 89],
+    [237, 201, 72],
+    [176, 122, 161],
+    [118, 183, 178],
+    [156, 117, 95],
+    [160, 203, 232],
+    [140, 209, 125],
+    [255, 190, 125],
+    [182, 153, 45],
+    [73, 152, 148],
+    [212, 166, 200],
+    [120, 110, 230],
+    [190, 80, 40],
+    [40, 190, 120],
+    [210, 180, 140],
+    [0, 150, 200],
+    [160, 60, 160],
+];
 
 #[derive(Clone, Serialize, ts_rs::TS)]
 #[serde(rename_all = "camelCase")]
@@ -933,6 +968,19 @@ impl Cloud {
 mod tests {
     use super::*;
     use las::{Builder, Color, Point, Vlr, Writer, point::Format};
+
+    #[test]
+    fn small_labels_get_distinct_palette_colors() {
+        assert_eq!(Value::Unsigned(0).color(), LABEL_PALETTE[0]);
+        assert_eq!(Value::Signed(19).color(), LABEL_PALETTE[19]);
+        let unique: std::collections::HashSet<_> = LABEL_PALETTE.iter().collect();
+        assert_eq!(unique.len(), LABEL_PALETTE.len());
+        // Larger and negative labels keep their hashed colors, in the same range as before.
+        for value in [Value::Unsigned(20), Value::Signed(-1), Value::Unsigned(123_456)] {
+            assert!(value.color().iter().all(|channel| (70..241).contains(channel)));
+        }
+        assert_eq!(Value::Unsigned(20).color(), Value::Signed(20).color());
+    }
 
     #[test]
     fn reads_colors_coordinates_and_exact_labels_in_source_order() {

@@ -136,11 +136,20 @@ pub enum StepKind {
         dabs: Vec<[f64; 3]>,
     },
     /// Every point of one label within the area: an instance as Merge takes it, or the
-    /// class or instance the Wand selects.
+    /// class or instance the Wand selects. With `gap`, only the part of the label connected
+    /// to the clicked point, as the Wand's connected mode takes it.
     Instance {
         #[ts(type = "number")]
         field: usize,
         label: String,
+        /// The largest gap between points the connected part bridged, in metres.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        gap: Option<f64>,
+        /// The index of the point clicked, which the connected part grew from.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional, type = "number")]
+        seed: Option<u64>,
     },
     /// The points of a commit, as Revert takes them.
     Commit {
@@ -217,6 +226,26 @@ pub struct SelectionContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub area: Option<AreaContext>,
+    /// The height slice, if one was set: points outside it could not be selected.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub height: Option<HeightContext>,
+}
+
+/// The height slice, in metres above the plot's lowest point (the lowest z among its
+/// points), or with `ground`, above the ground under each point. Up is +z. An end at the
+/// bottom or top of the plot keeps everything beyond it.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, TS)]
+#[serde(rename_all = "camelCase")]
+#[ts(export)]
+pub struct HeightContext {
+    pub min: f64,
+    pub max: f64,
+    /// Whether the heights were measured from the ground, as the viewer estimates it from
+    /// the lowest points. Slices written before the choice existed have none.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ground: Option<bool>,
 }
 
 /// Points hidden with H or Shift+H.
@@ -448,5 +477,31 @@ mod tests {
         .unwrap();
         assert_eq!(source.steps.as_ref().unwrap().len(), 5);
         assert!(matches!(source.steps.unwrap()[0].by, StepKind::Snap { .. }));
+    }
+
+    #[test]
+    fn reads_contexts_with_and_without_a_height_slice() {
+        // Logs written before the height slice have no `height`.
+        let old: SelectionContext = serde_json::from_value(serde_json::json!({ "selectable": 10, "farLimit": 30 })).unwrap();
+        assert_eq!(old.height, None);
+        assert_eq!(serde_json::to_value(&old).unwrap(), serde_json::json!({ "selectable": 10, "farLimit": 30.0 }));
+
+        let sliced = serde_json::json!({ "selectable": 10, "height": { "min": 1.0, "max": 6.5 } });
+        let context: SelectionContext = serde_json::from_value(sliced.clone()).unwrap();
+        assert_eq!(context.height, Some(HeightContext { min: 1.0, max: 6.5, ground: None }));
+        assert_eq!(serde_json::to_value(&context).unwrap(), sliced);
+
+        let above_ground = serde_json::json!({ "selectable": 10, "height": { "min": 0.5, "max": 3.0, "ground": true } });
+        let context: SelectionContext = serde_json::from_value(above_ground.clone()).unwrap();
+        assert_eq!(context.height.as_ref().and_then(|height| height.ground), Some(true));
+        assert_eq!(serde_json::to_value(&context).unwrap(), above_ground);
+
+        // An edit whose steps were made with a slice keeps its source.
+        let mut step = step(2, 0);
+        step["context"] = sliced;
+        let mut op = edit(source(vec![step]));
+        let mut points = vec![1, 2, 3, 4];
+        assert_eq!(fit_source(&mut op, &mut points, 10), None);
+        assert!(op.source.is_some());
     }
 }

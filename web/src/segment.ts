@@ -196,9 +196,11 @@ export class Segmenter {
   finish() {
     this.serial++
     const { op, clicks, domain, info } = this.state.get()
-    if (this.applied) this.handlers.done(op, { clicks, domain, info, started: this.started })
+    const applied = this.applied
+    const started = this.started
     this.applied = false
     this.state.set({ clicks: [], busy: false, info: undefined })
+    if (applied) this.handlers.done(op, { clicks, domain, info, started })
   }
 
   /** Takes the object back out of the selection. */

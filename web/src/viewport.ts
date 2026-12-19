@@ -1,6 +1,6 @@
 import {
   Box3, BoxGeometry, BufferAttribute, BufferGeometry, CanvasTexture, EdgesGeometry, LineBasicMaterial, LineSegments, CylinderGeometry, DataTexture, DynamicDrawUsage, Float32BufferAttribute,
-  GLSL3, Group, IntType, Matrix4, MOUSE, Mesh, MeshBasicMaterial, NoBlending, RGBAFormat, UnsignedByteType,
+  GLSL3, Group, IntType, Matrix4, MOUSE, Mesh, MeshBasicMaterial, NoBlending, RedFormat, RGBAFormat, UnsignedByteType,
   PerspectiveCamera, Points, PointsMaterial, Quaternion, RawShaderMaterial, Scene, SRGBColorSpace,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, WebGLRenderTarget,
 } from 'three'
@@ -12,6 +12,7 @@ import { covers, ScreenGrid, type BrushOp, type ScreenMask } from './brush'
 import { rasterizeLasso, type LassoPoint } from './lasso'
 import { combineSelection, type SelectionOp } from './polygon'
 import { CONTEXT, VISIBLE } from './focus'
+import { SliceBox, type SliceEnd, type SliceGround } from './slice-box'
 import { choosePivot, DEPTH_PENALTY, PIVOT_MIN_POINT_SIZE, type PivotCandidate } from './pivot'
 import type { FarRange } from './far-limit'
 import type { CameraView } from './api-types/CameraView'
@@ -53,8 +54,14 @@ const forceSubsampling = switches.has('subsample')
 /** How long after the first move of a drag its frames count as the drag start. */
 const dragStartWindowMs = 400
 
+/** The bounds of the height slice uniforms while there is none: the largest 32-bit float, about. */
+const NO_SLICE = 3e38
+
 /** How much of their color context points keep while they can be selected, at least. */
 const CONTEXT_SELECTABLE_STRENGTH = 0.55
+
+/** How far above the horizon `frameAcross` looks from, in radians (15°). */
+const ACROSS_TILT = Math.PI / 12
 
 const vertex = /* glsl */ `
   precision highp float;
@@ -65,6 +72,12 @@ const vertex = /* glsl */ `
   in vec3 position;
   // 255 visible, 128 context (drawn faded), 0 hidden.
   in float visibility;
+  // The height slice: points with z outside are hidden. Measured from the ground, the
+  // limits are centimetres above the ground under the point.
+  uniform float sliceMin;
+  uniform float sliceMax;
+  uniform bool sliceGround;
+  in float aboveGround;
   #ifdef PICKING
     flat out uint pointId;
   #else
@@ -74,12 +87,18 @@ const vertex = /* glsl */ `
     // 1 for points to highlight, such as the ones an edit changed.
     in float marked;
     uniform bool showMarked;
+    // Marked points are drawn even when hidden, such as points an edit moved into a hidden class.
+    uniform bool markHidden;
     uniform bool useColors;
     uniform bool useLabels;
     uniform sampler2D labelColors;
+    uniform sampler2D reviewedProtection;
+    uniform uint protectedGroupCount;
     uniform uint selectedGroup;
     // A lasso, brush or Segment selection exists and is shown: it is tinted, the rest dimmed.
     uniform bool selectionShown;
+    // Whether the points outside the selection are dimmed; not while a move waits for its destination.
+    uniform bool dimOthers;
     uniform float flash;
     uniform float contextStrength;
     out vec3 pointColor;
@@ -94,15 +113,18 @@ const vertex = /* glsl */ `
     #ifdef LINEAR_DEPTH
       viewDepth = -viewPosition.z;
     #endif
+    float sliceHeight = sliceGround ? aboveGround : position.z;
+    bool sliced = sliceHeight < sliceMin || sliceHeight > sliceMax;
     #ifdef PICKING
       pointId = uint(gl_VertexID) + 1u;
       // Hidden and context points can't be clicked and don't count for the orbit pivot.
-      if (visibility < 200.0) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
+      if (visibility < 200.0 || sliced) gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
     #else
       bool marking = showMarked && marked > 0.5;
       // Context at strength 0 is not drawn, except points that are selected or highlighted.
       bool gone = visibility < 200.0 && contextStrength <= 0.0 && !marking && lassoSelected < 0.5;
-      if (visibility < 0.5 || gone) {
+      // Points outside the height slice are hidden like hidden points.
+      if (((visibility < 0.5 || sliced) && !(marking && markHidden)) || gone) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
       }
@@ -114,12 +136,19 @@ const vertex = /* glsl */ `
       } else {
         pointColor = useColors ? color : vec3(0.55, 0.59, 0.62);
       }
+      if (group < protectedGroupCount) {
+        uint width = uint(${labelTextureWidth});
+        if (texelFetch(reviewedProtection, ivec2(int(group % width), int(group / width)), 0).r > 0.0) {
+          float grey = dot(pointColor, vec3(0.299, 0.587, 0.114));
+          pointColor = mix(pointColor, vec3(grey), 0.35);
+        }
+      }
       bool inSelection = selectionShown && lassoSelected > 0.5 && lassoSelected < 1.5;
       // Context is faded on its own; dimming it for the selected instance too would make it black.
       if (visibility > 200.0 && !showMarked) {
         if (selectionShown) {
           // The selection stands out by brightness, so its points can keep their colors.
-          if (!inSelection) pointColor *= 0.45;
+          if (!inSelection && dimOthers) pointColor *= 0.45;
         } else if (selectedGroup != 0u) {
           // Label colors already tell instances apart, so the selected one keeps its color.
           vec3 selected = useLabels ? pointColor : vec3(1.0, 0.83, 0.37);
@@ -243,25 +272,36 @@ export class Viewport {
   /** Boxes drawn over the cloud, such as the Segment tool's tiles with `?debug`. */
   private readonly outlines = new Group()
   private readonly outlineGeometry = new EdgesGeometry(new BoxGeometry(1, 1, 1))
+  /** The height slice's faces, which can be dragged, while the Height panel is open. */
+  private readonly sliceBox = new SliceBox()
+  /** A face of the slice being dragged: its height when grabbed, where, and its screen pixels per metre up. */
+  private shownSlice: [SliceGround | undefined, number, number, boolean] | undefined
+  private sliceDrag: { end: SliceEnd; pointer: number; x: number; y: number; height: number; up: [number, number]; across: number } | undefined
   private geometry: BufferGeometry | undefined
   private motionGeometry: BufferGeometry | undefined
   private readonly lassoMask = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
   /** The polygons, strokes and point sets that make up the selection, replayed when the filter changes. */
   private lassoPolygons: SelectionStep[] = []
+  /** Result through the last completed step, separate from brush previews and flashes on the GPU attribute. */
+  private selectionCache: { last: SelectionStep; visibility: number; mask: Uint8Array } | undefined
   /** Points the steps start from instead of nothing, after `setSelection`. */
   private selectionBase: Uint32Array | undefined
   private lassoTool = false
   /** Context points can be selected, to extend the scope. */
   private contextSelectable = false
+  private protectedGroups?: Uint8Array
+  private protectionFocus = 0
   /** How much of their color context points keep, from 0 (not drawn) to 1. */
   private contextStrength = 0.32
   /** The brush stroke in progress: the visible points on screen and the camera when it started. */
   private stroke: StrokeGrid | undefined
   /** The last stroke's grid, reused while the camera, size, and visibility stay the same. */
   private strokeCache: { grid: StrokeGrid; visibility: number } | undefined
-  /** Counts visibility changes, for the stroke cache. */
+  /** Counts visibility changes for the stroke grid and selection. */
   private visibilityRevision = 0
   private lassoCount = 0
+  /** Counts every change of the selection, so what is derived from it can be cached. */
+  selectionRevision = 0
   /** A brush stroke in progress painted points, which count only once the stroke ends. */
   private strokePainted = false
   /** While true, the selection is drawn like the other points, to see the colors under it. */
@@ -296,9 +336,17 @@ export class Viewport {
   private pointSize = 3
   /** The depth limit of the Lasso and Brush tools in metres, if any. */
   private farLimit: number | undefined
-  private readonly cloudCenter = new Vector3()
+  /**
+   * The values the height slice keeps, undefined keeping all: z values as 32-bit floats like
+   * the positions, or measured from the ground, centimetres above it as in `sliceGround`.
+   */
+  private heightLimits: { min: number; max: number } | undefined
+  /** Each point's height above the ground in centimetres, while the height slice is measured from the ground. */
+  private sliceGround: Uint16Array | undefined
   /** Called when the camera moves, for controls that depend on the view. */
   onViewChange: (() => void) | undefined
+  /** Called while a face of the height slice is dragged, with its height, and once more when it is let go. */
+  onSliceDrag: ((end: SliceEnd, height: number, done: boolean, x: number, y: number) => void) | undefined
 
   constructor(
     private readonly container: HTMLElement,
@@ -316,7 +364,7 @@ export class Viewport {
     container.append(this.renderer.domElement)
     this.centerCrosshair = new Crosshair(container.querySelector<HTMLCanvasElement>('#pivot-crosshair')!, 6, 1, '#fff4d5')
     this.outlines.visible = false
-    this.overlayScene.add(this.pivotMarker, this.clickMarkers, this.outlines)
+    this.overlayScene.add(this.pivotMarker, this.clickMarkers, this.outlines, this.sliceBox.group)
     this.camera.up.set(0, 0, 1)
     this.controls = new OrbitControls(this.camera, this.renderer.domElement)
     // The middle button always orbits, so it works the same in the view and in the Lasso and Brush tools.
@@ -331,6 +379,42 @@ export class Viewport {
     this.resize()
 
     const canvas = this.renderer.domElement
+    // A face of the height slice is grabbed before the tools and the camera see the press:
+    // these run first on the container, so the Lasso, the Brush and the orbit never start.
+    container.addEventListener('pointerdown', event => {
+      if (event.button !== 0 || event.pointerType === 'touch' || event.target !== canvas) return
+      const grab = this.sliceHit(event)
+      if (!grab) return
+      event.stopImmediatePropagation()
+      event.preventDefault()
+      this.sliceDrag = { ...grab, pointer: event.pointerId, x: event.clientX, y: event.clientY }
+      try {
+        container.setPointerCapture(event.pointerId)
+      } catch {
+        // Without capture, the drag ends at the edge of the view.
+      }
+    }, { capture: true })
+    container.addEventListener('pointermove', event => {
+      const drag = this.sliceDrag
+      if (drag && drag.pointer === event.pointerId) {
+        event.stopImmediatePropagation()
+        this.onSliceDrag?.(drag.end, this.sliceDragHeight(drag, event), false, event.clientX, event.clientY)
+        return
+      }
+      if (event.buttons || event.target !== canvas) return
+      const end = this.sliceHit(event)?.end
+      canvas.style.cursor = end ? 'ns-resize' : ''
+      if (this.sliceBox.hover(end)) this.draw()
+    }, { capture: true })
+    const endSliceDrag = (event: PointerEvent) => {
+      const drag = this.sliceDrag
+      if (!drag || drag.pointer !== event.pointerId) return
+      event.stopImmediatePropagation()
+      this.sliceDrag = undefined
+      this.onSliceDrag?.(drag.end, this.sliceDragHeight(drag, event), true, event.clientX, event.clientY)
+    }
+    container.addEventListener('pointerup', endSliceDrag, { capture: true })
+    container.addEventListener('pointercancel', endSliceDrag, { capture: true })
     let start: { x: number; y: number; id: number } | undefined
     let orbit: { pointer: number; revision: number; started: boolean; point?: number } | undefined
     let mousePointer: number | undefined
@@ -448,11 +532,18 @@ export class Viewport {
         useColors: { value: false },
         useLabels: { value: false },
         labelColors: { value: null as DataTexture | null },
+        reviewedProtection: { value: null as DataTexture | null },
+        protectedGroupCount: { value: 0 },
         selectedGroup: { value: 0 },
         selectionShown: { value: false },
+        dimOthers: { value: true },
         flash: { value: 0 },
         contextStrength: { value: 0.32 },
         showMarked: { value: false },
+        markHidden: { value: false },
+        sliceMin: { value: -NO_SLICE },
+        sliceMax: { value: NO_SLICE },
+        sliceGround: { value: false },
       },
     })
   }
@@ -529,10 +620,15 @@ export class Viewport {
     this.geometry.setAttribute('lassoSelected', new BufferAttribute(new Uint8Array(count), 1).setUsage(DynamicDrawUsage))
     this.geometry.setAttribute('marked', new BufferAttribute(new Uint8Array(count), 1).setUsage(DynamicDrawUsage))
     this.geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(255), 1).setUsage(DynamicDrawUsage))
+    this.geometry.setAttribute('aboveGround', new BufferAttribute(new Uint16Array(count), 1))
     this.lassoPolygons = []
     this.selectionBase = undefined
+    this.selectionCache = undefined
     this.lassoCount = 0
     this.strokeCache = undefined
+    this.heightLimits = undefined
+    this.sliceGround = undefined
+    this.applyHeightLimits()
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
     this.display.uniforms.useColors.value = colors !== undefined
     this.display.uniforms.selectedGroup.value = 0
@@ -542,7 +638,6 @@ export class Viewport {
     this.scene.add(this.points)
     this.pickScene.add(this.pickPoints)
     this.radius = Math.max(Math.hypot(...bounds[1].map((max, axis) => max - bounds[0][axis])) / 2, 0.001)
-    this.cloudCenter.fromArray(bounds[0]).add(new Vector3().fromArray(bounds[1])).multiplyScalar(0.5)
     this.motionHistory.length = 0
     this.frameRateBars.replaceChildren()
     this.frameRateScale.textContent = '60'
@@ -607,10 +702,25 @@ export class Viewport {
 
   /** How many points the lasso and the brush could select now. */
   selectableCount() {
-    const visibility = this.geometry?.getAttribute('visibility').array
+    if (!this.geometry) return 0
+    const visibility = this.geometry.getAttribute('visibility').array
+    const groups = this.geometry.getAttribute('group').array
+    const xyz = this.positions
     let count = 0
-    if (visibility) for (let i = 0; i < visibility.length; i++) if (this.selectable(visibility[i])) count++
+    if (xyz) for (let i = 0; i < visibility.length; i++) if (this.selectable(visibility, xyz, groups, i)) count++
     return count
+  }
+
+  /** The points the lasso and the brush could take now, in order, as for Ctrl+A. */
+  selectablePoints() {
+    if (!this.geometry || !this.positions) return new Uint32Array(0)
+    const visibility = this.geometry.getAttribute('visibility').array
+    const groups = this.geometry.getAttribute('group').array
+    const xyz = this.positions
+    const points = new Uint32Array(visibility.length)
+    let count = 0
+    for (let i = 0; i < visibility.length; i++) if (this.selectable(visibility, xyz, groups, i)) points[count++] = i
+    return points.slice(0, count)
   }
 
   /** The depth limit the lasso and the brush keep to now, if any. */
@@ -700,8 +810,11 @@ export class Viewport {
     this.draw()
   }
 
-  /** Highlights these points and dims the rest, or ends the highlight. */
-  setMarked(points?: Uint32Array) {
+  /**
+   * Highlights these points and dims the rest, or ends the highlight. With `hidden`,
+   * highlighted points are drawn even where their class or the focus hides them.
+   */
+  setMarked(points?: Uint32Array, hidden = false) {
     if (!this.geometry) return
     const attribute = this.geometry.getAttribute('marked')
     const marks = attribute.array as Uint8Array
@@ -709,6 +822,7 @@ export class Viewport {
     if (points) for (const point of points) marks[point] = 1
     attribute.needsUpdate = true
     this.display.uniforms.showMarked.value = !!points
+    this.display.uniforms.markHidden.value = hidden
     this.draw()
   }
 
@@ -781,10 +895,11 @@ export class Viewport {
   /**
    * Sets per point whether it is visible (255), context (128), or hidden (0).
    * Without states, every point is visible. The selection keeps only points that
-   * stay selectable.
+   * stay selectable, and it never grows: see `freezeSelection`.
    */
   setVisibility(states?: Uint8Array) {
     if (!this.geometry) return 0
+    this.freezeSelection()
     const attribute = this.geometry.getAttribute('visibility')
     const values = attribute.array as Uint8Array
     if (states) values.set(states)
@@ -805,6 +920,24 @@ export class Viewport {
     const radius = Math.max(new Vector3(...max).sub(new Vector3(...min)).length() / 2, this.radius / 50)
     const direction = this.syncViewCamera().getWorldDirection(new Vector3()).negate()
     this.frame(center, radius, direction)
+  }
+
+  /**
+   * Frames a box from the side, looking across the line from `a` to `b` (x, y), so that two
+   * stems there stand side by side rather than one behind the other: from the side the camera
+   * is on, a little from above.
+   */
+  frameAcross(min: readonly number[], max: readonly number[], a: readonly number[], b: readonly number[]) {
+    const along = new Vector3(b[0] - a[0], b[1] - a[1], 0)
+    if (along.lengthSq() < 1e-6) return this.frameBox(min, max)
+    along.normalize()
+    const side = new Vector3(-along.y, along.x, 0)
+    const toCamera = this.syncViewCamera().getWorldDirection(new Vector3()).negate()
+    if (side.dot(toCamera) < 0) side.negate()
+    const direction = side.multiplyScalar(Math.cos(ACROSS_TILT)).add(new Vector3(0, 0, Math.sin(ACROSS_TILT)))
+    const center = new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5)
+    const radius = Math.max(new Vector3(...max).sub(new Vector3(...min)).length() / 2, this.radius / 50)
+    this.frame(center, radius, direction.normalize())
   }
 
   /** Looks straight down at the orbit target, or horizontally from the current side. */
@@ -855,9 +988,110 @@ export class Viewport {
     return this.lassoPolygons.length || this.selectionBase ? this.filterLasso() : this.lassoCount
   }
 
-  /** Whether the lasso and the brush may take a point with this visibility. */
-  private selectable(visibility: number) {
-    return visibility === VISIBLE || (this.contextSelectable && visibility === CONTEXT)
+  /** Applies a group mask to the renderer and all point selections. */
+  setProtectedGroups(mask: Uint8Array | undefined, focus = 0) {
+    const previous = this.protectedGroups
+    const same = mask === previous || (mask && previous && mask.length === previous.length
+      && mask.every((value, i) => value === previous[i]))
+    if (!same || focus !== this.protectionFocus) this.visibilityRevision++
+    this.protectionFocus = focus
+    if (same) return this.lassoCount
+
+    this.freezeSelection()
+    this.protectedGroups = mask
+    const { reviewedProtection, protectedGroupCount } = this.display.uniforms
+    reviewedProtection.value?.dispose()
+    reviewedProtection.value = null
+    protectedGroupCount.value = mask?.length ?? 0
+    if (mask?.length) {
+      const width = Math.min(mask.length, labelTextureWidth)
+      const height = Math.ceil(mask.length / width)
+      const data = new Uint8Array(width * height)
+      data.set(mask)
+      const texture = new DataTexture(data, width, height, RedFormat, UnsignedByteType)
+      texture.needsUpdate = true
+      reviewedProtection.value = texture
+      const groups = this.geometry?.getAttribute('group').array
+      // Old selections must not regain protected points when the mask is lifted.
+      if (groups && this.selectionBase) this.selectionBase = this.selectionBase.filter(point => !mask[groups[point]])
+    }
+    this.draw()
+    return this.selectionBase ? this.filterLasso() : this.lassoCount
+  }
+
+  /** Whether the lasso, the brush and the Wand may take this point now. */
+  canSelect(point: number) {
+    const xyz = this.positions
+    if (!this.geometry || !xyz) return false
+    return this.selectable(this.geometry.getAttribute('visibility').array, xyz, this.geometry.getAttribute('group').array, point)
+  }
+
+  isProtected(point: number) {
+    return !!this.geometry && !!this.protectedGroups?.[this.geometry.getAttribute('group').array[point]]
+  }
+
+  /** Changes whenever the visibility, context, protection or height slice rules for canSelect change. */
+  get selectabilityRevision() { return this.visibilityRevision }
+
+  /**
+   * Whether the lasso and the brush may take point `i`: by its visibility, its instance not
+   * being protected, and inside the height slice.
+   */
+  private selectable(visibility: ArrayLike<number>, xyz: ArrayLike<number>, groups: ArrayLike<number>, i: number) {
+    return !this.protectedGroups?.[groups[i]] && this.reachable(visibility, xyz, i)
+  }
+
+  /** Whether point `i` could be selected if its instance were not protected: visible, and inside the height slice. */
+  private reachable(visibility: ArrayLike<number>, xyz: ArrayLike<number>, i: number) {
+    const state = visibility[i]
+    if (state !== VISIBLE && !(this.contextSelectable && state === CONTEXT)) return false
+    const limits = this.heightLimits
+    if (!limits) return true
+    const height = this.sliceGround ? this.sliceGround[i] : xyz[3 * i + 2]
+    return height >= limits.min && height <= limits.max
+  }
+  /**
+   * Sets the z values the height slice keeps, in the coordinates of the positions, or
+   * none. With `ground`, each point's height above the ground in centimetres, the limits
+   * are metres above the ground instead. Points outside are not drawn, clicked or selected,
+   * like hidden points, and the selection keeps only points that stay selectable. Returns
+   * the selected count. Without `replay`, the selection waits for `replaySelection`, so a
+   * slider can be dragged quickly while a lasso over millions of points is selected.
+   */
+  setHeightLimits(limits: { min: number; max: number } | undefined, replay = true, ground?: Uint16Array) {
+    // Compared as the shader compares them, so drawn and selectable points are the same.
+    const value = (height: number) => ground ? (Number.isFinite(height) ? Math.round(height * 100) : height) : Math.fround(height)
+    const next = limits && { min: value(limits.min), max: value(limits.max) }
+    const base = next && ground
+    const current = this.heightLimits
+    if (next?.min === current?.min && next?.max === current?.max && base === this.sliceGround) return this.lassoCount
+    this.freezeSelection()
+    this.heightLimits = next
+    if (base && base !== this.sliceGround && this.geometry) {
+      const attribute = this.geometry.getAttribute('aboveGround') as BufferAttribute
+      attribute.array.set(base)
+      attribute.needsUpdate = true
+    }
+    this.sliceGround = base
+    this.applyHeightLimits()
+    if (!this.geometry) return 0
+    this.visibilityRevision++
+    this.draw()
+    return replay ? this.replaySelection() : this.lassoCount
+  }
+
+  /** Keeps the selection to what can be selected now, replaying its steps; returns the selected count. */
+  replaySelection() {
+    return this.lassoPolygons.length || this.selectionBase ? this.filterLasso() : this.lassoCount
+  }
+
+  private applyHeightLimits() {
+    const limits = this.heightLimits
+    for (const material of [this.display, this.picking]) {
+      material.uniforms.sliceMin.value = Math.max(-NO_SLICE, limits?.min ?? -NO_SLICE)
+      material.uniforms.sliceMax.value = Math.min(NO_SLICE, limits?.max ?? NO_SLICE)
+      material.uniforms.sliceGround.value = !!this.sliceGround
+    }
   }
 
   /** In the Lasso and Brush tools the left button draws, so only the middle button orbits. */
@@ -878,7 +1112,9 @@ export class Viewport {
 
   /** Distances a depth limit can usefully take from here: from close by to the far side of the cloud. */
   farRange(): FarRange {
-    const toCenter = this.camera.position.distanceTo(this.cloudCenter)
+    // Positions are relative to the centre of the file's bounds, so the cloud is centred on the origin.
+    // `bounds` are in the file's coordinates, often millions of metres away.
+    const toCenter = this.camera.position.length()
     const max = Math.max(toCenter + this.radius, this.camera.near * 10)
     return { min: Math.max(this.camera.near * 2, max / 1000), max }
   }
@@ -899,7 +1135,8 @@ export class Viewport {
   }
 
   /** Changes the selection by a polygon in screen coordinates, through the depth of the view. */
-  applyLasso(path: readonly LassoPoint[], op: SelectionOp) {
+  applyLasso(path: readonly LassoPoint[], op: SelectionOp, onSkipped?: (count: number) => void) {
+    if (op === 'subtract' && !this.lassoPolygons.length && !this.selectionBase) return this.lassoCount
     const width = this.container.clientWidth
     const height = this.container.clientHeight
     const raster = this.lassoMask && rasterizeLasso(this.lassoMask, path, width, height)
@@ -915,7 +1152,7 @@ export class Viewport {
       this.selectionBase = undefined
     }
     this.lassoPolygons.push(polygon)
-    return this.filterLasso()
+    return this.filterLasso(onSkipped)
   }
 
   /** Starts a brush stroke: sorts the visible points on screen into a grid, so each dab is quick. */
@@ -934,12 +1171,13 @@ export class Viewport {
     }
     const xyz = this.geometry.getAttribute('position').array
     const visibility = this.geometry.getAttribute('visibility').array
+    const groups = this.geometry.getAttribute('group').array
     const count = visibility.length
     const screen = new Float32Array(2 * count)
     const ids = new Uint32Array(count)
     let shown = 0
     for (let i = 0; i < count; i++) {
-      if (!this.selectable(visibility[i])) continue
+      if (!this.selectable(visibility, xyz, groups, i)) continue
       if (!project(matrix, width, height, xyz, i, screenPoint)) continue
       const [x, y] = screenPoint
       if (x < 0 || x >= width || y < 0 || y >= height) continue
@@ -959,7 +1197,7 @@ export class Viewport {
     const value = op === 'add' ? 1 : 0
     let changed = false
     this.stroke.grid.forEachIn(mask.left, mask.top, mask.left + mask.width, mask.top + mask.height, (id, x, y) => {
-      if (selected[id] === value || (value === 0 && selected[id] !== 1) || !covers(mask, x, y)) return
+      if (selected[id] === value || (value === 0 && selected[id] !== 1) || this.isProtected(id) || !covers(mask, x, y)) return
       selected[id] = value
       changed = true
     })
@@ -970,7 +1208,7 @@ export class Viewport {
   }
 
   /** Ends a brush stroke: keeps it like a polygon, so it is replayed when visibility changes. */
-  endStroke(mask: ScreenMask, op: BrushOp) {
+  endStroke(mask: ScreenMask, op: BrushOp, onSkipped?: (count: number) => void) {
     const stroke = this.stroke
     this.stroke = undefined
     this.strokePainted = false
@@ -978,13 +1216,20 @@ export class Viewport {
     // Erasing from nothing leaves nothing; a first polygon would start the selection over instead.
     if (op === 'subtract' && !this.lassoPolygons.length && !this.selectionBase) return this.filterLasso()
     this.lassoPolygons.push({ raster: mask, matrix: stroke.matrix, width: stroke.width, height: stroke.height, op })
-    return this.filterLasso()
+    return this.filterLasso(onSkipped)
   }
 
   /** Draws the selection like the other points while `peek` is true, to see the colors under it. */
   setPeek(peek: boolean) {
     if (this.peeking === peek) return
     this.peeking = peek
+    this.draw()
+  }
+
+  /** Whether the points outside the selection are dimmed. Off while the destination of a move is picked, so its colors show. */
+  setDimOthers(dim: boolean) {
+    if (this.display.uniforms.dimOthers.value === dim) return
+    this.display.uniforms.dimOthers.value = dim
     this.draw()
   }
 
@@ -1023,6 +1268,66 @@ export class Viewport {
     return !!last && 'mask' in last
   }
 
+  /**
+   * Shows the height slice as two faces over the ground, `from` and `to` metres above it,
+   * which can be dragged up and down (`onSliceDrag`); `off` draws them faint, for a slice
+   * that is turned off. Without ground, hides them.
+   */
+  showSliceBox(ground: SliceGround | undefined, from = 0, to = 0, off = false) {
+    const shown = this.shownSlice
+    if (shown && shown[0] === ground && shown[1] === from && shown[2] === to && shown[3] === off) return
+    this.shownSlice = [ground, from, to, off]
+    this.sliceBox.setPixelRatio(this.renderer.getPixelRatio())
+    this.sliceBox.show(ground, from, to, off)
+    if (!ground) {
+      this.sliceDrag = undefined
+      this.sliceBox.hover(undefined)
+      this.renderer.domElement.style.cursor = ''
+    }
+    this.draw()
+  }
+
+  /** The face of the slice whose edge is under the pointer, with its height and how a drag there moves it. */
+  private sliceHit(event: PointerEvent) {
+    const camera = this.syncViewCamera()
+    camera.updateMatrixWorld()
+    const rect = this.renderer.domElement.getBoundingClientRect()
+    const vector = new Vector3()
+    const project = (x: number, y: number, z: number): [number, number] | undefined => {
+      vector.set(x, y, z).project(camera)
+      if (vector.z > 1 || vector.z < -1) return undefined
+      return [(vector.x + 1) / 2 * rect.width, (1 - vector.y) / 2 * rect.height]
+    }
+    const hit = this.sliceBox.hit(event.clientX - rect.left, event.clientY - rect.top, project)
+    if (!hit) return
+    const [x, y, z] = hit.point
+    const at = project(x, y, z)
+    const above = project(x, y, z + 1)
+    const right = new Vector3().setFromMatrixColumn(camera.matrixWorld, 0)
+    const side = project(x + right.x, y + right.y, z + right.z)
+    if (!at || !above || !side) return
+    return {
+      end: hit.end,
+      height: this.sliceBox.height(hit.end),
+      up: [above[0] - at[0], above[1] - at[1]] as [number, number],
+      across: Math.hypot(side[0] - at[0], side[1] - at[1]),
+    }
+  }
+
+  /**
+   * The height a dragged face has reached: the pointer's movement along the screen's image
+   * of a vertical line through where it was grabbed. Seen from straight above that line is
+   * a dot, so there moving the pointer up raises the face.
+   */
+  private sliceDragHeight(drag: NonNullable<typeof this.sliceDrag>, event: PointerEvent) {
+    const dx = event.clientX - drag.x
+    const dy = event.clientY - drag.y
+    const [ux, uy] = drag.up
+    const length = Math.hypot(ux, uy)
+    if (length >= drag.across * 0.25 && length > 0) return drag.height + (dx * ux + dy * uy) / (length * length)
+    return drag.height - dy / Math.max(drag.across, 1e-6)
+  }
+
   /** Outlines boxes over the cloud, such as the Segment tool's tiles; an empty list hides them. */
   setOutlines(boxes: readonly { min: readonly number[]; max: readonly number[]; color: number }[]) {
     for (const line of this.outlines.children) ((line as LineSegments).material as LineBasicMaterial).dispose()
@@ -1054,13 +1359,28 @@ export class Viewport {
 
   /**
    * Keeps the selected points as they are, instead of the polygons and strokes that
-   * made them, so a change of what can be selected doesn't replay them over other points.
+   * made them, so a change of what can be selected doesn't replay them over other points:
+   * a lasso drawn while a class, the other instances or part of the height were hidden
+   * never takes those points when they are shown again. Each change of visibility, height
+   * slice, context or protection freezes the selection first.
+   *
+   * Points of the selection that are hidden or outside the height slice now stay in it, so
+   * showing them again gives them back, however many steps came in between.
    */
   freezeSelection() {
     if (!this.lassoPolygons.length) return
     const points = this.lassoSelection()
+    const base = this.selectionBase
+    let kept = points
+    if (base && this.geometry) {
+      const visibility = this.geometry.getAttribute('visibility').array
+      const xyz = this.geometry.getAttribute('position').array
+      const hidden = base.filter(point => !this.reachable(visibility, xyz, point))
+      if (hidden.length) kept = mergeSorted(points, hidden)
+    }
     this.lassoPolygons = []
-    this.selectionBase = points.length ? points : undefined
+    this.selectionCache = undefined
+    this.selectionBase = kept.length ? kept : undefined
   }
 
   /**
@@ -1073,44 +1393,79 @@ export class Viewport {
     return this.filterLasso()
   }
 
-  /** Rebuilds the selection from its starting points and polygons, keeping only visible points. */
-  filterLasso() {
+  /** Applies a new step or replays the selection when earlier steps or visibility changed. */
+  filterLasso(onSkipped?: (count: number) => void) {
     if (!this.geometry) return 0
     const attribute = this.geometry.getAttribute('lassoSelected')
-    const selected = attribute.array as Uint8Array
+    const displayed = attribute.array as Uint8Array
+    const steps = this.lassoPolygons
+    const last = steps.at(-1)
+    const cache = this.selectionCache
+    const selected = last ? cache?.mask ?? new Uint8Array(displayed.length) : displayed
     const xyz = this.geometry.getAttribute('position').array
     const visibility = this.geometry.getAttribute('visibility').array
-    const allowed = (i: number) => this.selectable(visibility[i])
+    const groups = this.geometry.getAttribute('group').array
+    const protectedGroups = this.protectedGroups
+    const allowed = (i: number) => this.selectable(visibility, xyz, groups, i)
     let count = 0
+    let skipped = 0
     const base = this.selectionBase
-    if (!this.lassoPolygons.length || base) {
+    let first = 0
+    // Steps are immutable. Only an append leaves the cached step just before the new one.
+    if (cache && cache.visibility === this.visibilityRevision && cache.last === steps.at(-2)) {
+      first = steps.length - 1
+    } else if (!last || base) {
       if (this.lassoCount) for (let i = 0; i < selected.length; i++) if (selected[i] === 1) selected[i] = 0
-    }
-    if (base) {
-      for (const point of base) {
+      if (base) for (const point of base) {
         if (!allowed(point)) continue
         selected[point] = 1
         count++
       }
     }
-    for (const [index, polygon] of this.lassoPolygons.entries()) {
+    for (let index = first; index < steps.length; index++) {
+      const polygon = steps[index]
       let inside: (i: number) => boolean
       if ('mask' in polygon) {
         const { mask } = polygon
         inside = i => mask[i] === 1 && allowed(i)
       } else {
         const { raster, matrix, width, height } = polygon
-        inside = i => allowed(i) && project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
+        const hits = (i: number) => project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
+        inside = onSkipped && protectedGroups && polygon === last && polygon.op !== 'subtract'
+          ? i => {
+            if (!this.reachable(visibility, xyz, i) || !hits(i)) return false
+            if (!protectedGroups[groups[i]]) return true
+            skipped++
+            return false
+          }
+          : i => allowed(i) && hits(i)
       }
       // Without starting points, the first polygon always starts the selection over.
       count = combineSelection(selected, index === 0 && !base ? 'replace' : polygon.op, inside)
     }
+    this.selectionCache = last ? { last, visibility: this.visibilityRevision, mask: selected } : undefined
+    if (last) displayed.set(selected)
     if (count || this.lassoCount) {
       attribute.needsUpdate = true
       this.draw()
     }
     this.lassoCount = count
+    this.selectionRevision++
+    if (skipped) onSkipped?.(skipped)
     return count
+  }
+
+  /** How many selected points each group has, such as each class or instance of a field. */
+  countSelected(groups: Uint32Array) {
+    const totals = new Map<number, number>()
+    const mask = this.geometry?.getAttribute('lassoSelected').array
+    if (!mask || !this.lassoCount) return totals
+    for (let point = 0; point < mask.length; point++) {
+      if (mask[point] !== 1) continue
+      const group = groups[point]
+      totals.set(group, (totals.get(group) ?? 0) + 1)
+    }
+    return totals
   }
 
   lassoSelection() {
@@ -1163,7 +1518,7 @@ export class Viewport {
       const camera = this.syncViewCamera()
       if (this.effects) this.effects.render(this.renderer, this.scene, camera)
       else this.renderer.render(this.scene, camera)
-      if (this.pivotMarker.visible || this.clickMarkers.visible || this.outlines.visible) {
+      if (this.pivotMarker.visible || this.clickMarkers.visible || this.outlines.visible || this.sliceBox.group.visible) {
         // Without shading the marker still hides behind nearer points, through the canvas depth.
         this.renderer.autoClear = false
         this.renderer.render(this.overlayScene, camera)
@@ -1385,4 +1740,16 @@ export function project(matrix: Matrix4['elements'], width: number, height: numb
   out[0] = ((matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w + 1) * width / 2
   out[1] = (1 - (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w) * height / 2
   return true
+}
+
+/** The points of two sorted lists that share none, sorted. */
+function mergeSorted(a: Uint32Array, b: Uint32Array) {
+  const merged = new Uint32Array(a.length + b.length)
+  let i = 0
+  let j = 0
+  let k = 0
+  while (i < a.length && j < b.length) merged[k++] = a[i] < b[j] ? a[i++] : b[j++]
+  while (i < a.length) merged[k++] = a[i++]
+  while (j < b.length) merged[k++] = b[j++]
+  return merged
 }

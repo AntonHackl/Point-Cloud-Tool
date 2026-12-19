@@ -53,7 +53,11 @@ export function formatChord(value: string, mac = isMac) {
 }
 
 const typingTarget = 'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea, [contenteditable]'
-const activatingControl = 'button, a[href], input, select, summary, [role="button"]'
+// A slider does nothing with Enter or Space, so the Depth slider doesn't keep Enter from finishing a polygon.
+const activatingControl = 'button, a[href], input:not([type="range"]), select, summary, [role="button"]'
+// A focused slider moves with these keys, so the arrows nudge the Height or Depth slider instead of stepping the review.
+const sliderTarget = 'input[type="range"]'
+const sliderKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
 
 export class Commands {
   private readonly commands = new Map<string, Command>()
@@ -76,24 +80,36 @@ export class Commands {
     return [...this.commands.values()].filter(command => command.label && (!command.enabled || command.enabled()))
   }
 
-  /** Runs the matching command. Returns true when the event was handled. */
-  handle(event: KeyboardEvent) {
-    if (event.defaultPrevented || event.isComposing) return false
-    const target = typeof Element !== 'undefined' && event.target instanceof Element ? event.target : null
-    if (target?.closest('dialog[open]')) return false
-    const pressed = chord(event)
-    // Space and Enter activate a focused control. Leave that to the browser.
-    if ((pressed === 'Space' || pressed === 'Enter') && target?.closest(activatingControl)) return false
-    const typing = !!target?.closest(typingTarget)
-    for (const command of this.commands.values()) {
-      if (!command.keys.includes(pressed)) continue
-      if (typing && !command.whileTyping) continue
-      if (event.repeat && !command.repeat) continue
+  /**
+   * Runs the matching command. Returns true when the event was handled. `replay` runs an event
+   * that was held back, and so already prevented, such as a key pressed while a click was picked.
+   */
+  handle(event: KeyboardEvent, replay = false) {
+    if (!replay && event.defaultPrevented) return false
+    for (const command of this.candidates(event)) {
       if (command.enabled && !command.enabled()) continue
       event.preventDefault()
       command.run(event)
       return true
     }
     return false
+  }
+
+  /** Whether the key is one of a command's, whether or not that command can run now. */
+  matches(event: KeyboardEvent) {
+    return !event.defaultPrevented && this.candidates(event).length > 0
+  }
+
+  private candidates(event: KeyboardEvent) {
+    if (event.isComposing) return []
+    const target = typeof Element !== 'undefined' && event.target instanceof Element ? event.target : null
+    if (target?.closest('dialog[open]')) return []
+    const pressed = chord(event)
+    // Space and Enter activate a focused control. Leave that to the browser.
+    if ((pressed === 'Space' || pressed === 'Enter') && target?.closest(activatingControl)) return []
+    if (sliderKeys.has(pressed) && target?.closest(sliderTarget)) return []
+    const typing = !!target?.closest(typingTarget)
+    return [...this.commands.values()].filter(command => command.keys.includes(pressed)
+      && (!typing || command.whileTyping) && (!event.repeat || command.repeat))
   }
 }

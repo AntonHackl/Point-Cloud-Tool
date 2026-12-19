@@ -10,6 +10,7 @@
 
 use std::{
     collections::{BTreeMap, HashMap},
+    hash::{DefaultHasher, Hasher},
     io::{self, Write},
 };
 
@@ -117,6 +118,9 @@ pub enum EditTarget {
 pub enum EditError {
     /// The operation doesn't continue the log. Carries the expected `seq`.
     OutOfOrder(u64),
+    /// The log already holds a different operation at this `seq`: another tab or
+    /// window numbered its edit the same way. Carries the expected `seq`.
+    Conflict(u64),
     Invalid(String),
 }
 
@@ -478,6 +482,9 @@ pub struct EditState {
     histories: BTreeMap<usize, History>,
     /// Whether an applied operation carried a source.
     sources: bool,
+    /// A fingerprint of each applied operation, by `seq` - 1, which tells a retry from
+    /// a different operation with the same `seq`.
+    fingerprints: Vec<u64>,
 }
 
 impl History {
@@ -518,7 +525,8 @@ impl Commit {
 
 impl EditState {
     /// Checks an operation against the log position and the state. Returns false
-    /// for an operation that was already applied, so retries are harmless.
+    /// for an operation that was already applied, so retries are harmless. A
+    /// different operation with the `seq` of an applied one is a conflict.
     pub fn check(
         &mut self,
         cloud: &Cloud,
@@ -526,7 +534,14 @@ impl EditState {
         points: &[u32],
     ) -> Result<bool, EditError> {
         if op.seq <= self.seq {
-            return Ok(false);
+            let applied = op
+                .seq
+                .checked_sub(1)
+                .and_then(|index| self.fingerprints.get(index as usize));
+            return match applied {
+                Some(&applied) if applied == fingerprint(op, points) => Ok(false),
+                _ => Err(EditError::Conflict(self.seq + 1)),
+            };
         }
         if op.seq != self.seq + 1 {
             return Err(EditError::OutOfOrder(self.seq + 1));
@@ -716,6 +731,7 @@ impl EditState {
         op: &EditOperation,
         points: &[u32],
     ) -> Result<(), EditError> {
+        let applied = fingerprint(op, points);
         let points = own_points(op, points);
         self.validate(cloud, op, points)?;
         let field = self.field_of(op)?;
@@ -802,6 +818,8 @@ impl EditState {
         }
         self.seq = op.seq;
         self.sources |= op.source.is_some();
+        self.fingerprints.resize(op.seq as usize - 1, 0);
+        self.fingerprints.push(applied);
         Ok(())
     }
 
@@ -971,10 +989,12 @@ impl EditState {
     pub fn replay(cloud: &Cloud, records: &[Record<EditOperation>]) -> Result<Self, (u64, EditError)> {
         let mut state = Self::default();
         for (op, points) in records {
-            let fresh = state.check(cloud, op, points).map_err(|error| (op.seq, error))?;
-            if fresh {
-                state.apply(cloud, op, points).map_err(|error| (op.seq, error))?;
+            // Logs from before conflicts were refused may repeat a `seq`; the first counts.
+            if op.seq <= state.seq {
+                continue;
             }
+            state.check(cloud, op, points).map_err(|error| (op.seq, error))?;
+            state.apply(cloud, op, points).map_err(|error| (op.seq, error))?;
         }
         Ok(state)
     }
@@ -1167,6 +1187,27 @@ impl EditState {
         fields.sort_by_key(|edits| edits.id);
         fields
     }
+}
+
+/// Identifies an operation with its points, leaving out the time the server set.
+fn fingerprint(op: &EditOperation, points: &[u32]) -> u64 {
+    let content = (
+        op.seq,
+        op.kind,
+        op.field,
+        &op.message,
+        &op.changes,
+        op.commit,
+        op.step,
+        &op.source,
+    );
+    let mut hasher = DefaultHasher::new();
+    hasher.write(&serde_json::to_vec(&content).unwrap_or_default());
+    hasher.write_usize(points.len());
+    for point in points {
+        hasher.write_u32(*point);
+    }
+    hasher.finish()
 }
 
 /// The points of an operation's own assignments. An operation with a source carries

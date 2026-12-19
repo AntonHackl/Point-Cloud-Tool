@@ -36,15 +36,19 @@ export class Autosaver {
     this.schedule(this.delay)
   }
 
-  /** Saves pending changes now and waits for every running save. */
+  /**
+   * Saves pending changes now and waits for every running save. Resolves true once
+   * everything is stored, false when a save failed (it keeps retrying in the background).
+   */
   async flush() {
     clearTimeout(this.timer)
     this.timer = undefined
     while (this.running || this.dirty) {
       if (this.running) await this.running
       else await this.run()
-      if (this.state.get().status === 'error' || this.state.get().status === 'off') return
+      if (this.state.get().status === 'error' || this.state.get().status === 'off') return false
     }
+    return true
   }
 
   /** Forgets pending changes, for example when another plot opens. */
