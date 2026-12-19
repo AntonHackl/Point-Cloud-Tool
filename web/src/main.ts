@@ -370,6 +370,10 @@ let neighbours: Neighbour[] = []
 let neighbourCache: { key: string; result: ReturnType<typeof neighbourhood> } | undefined
 /** Counts edits, so cached neighbour searches know when the labels changed. */
 let editRevision = 0
+/** The pointer rests on the review list, so its rows keep their places (see renderReview). */
+let reviewListHeld = false
+/** The review list was drawn while held, and may show its new order when the pointer leaves. */
+let reviewListStale = false
 type StraySearch = {
   key: string
   edits: InstanceEdits
@@ -635,6 +639,13 @@ try {
   markReviewedButton.addEventListener('click', markReviewed)
   protectReviewedButton.addEventListener('click', toggleProtectReviewed)
   strayFirstButton.addEventListener('click', toggleStrayFirst)
+  reviewList.addEventListener('pointerenter', () => { reviewListHeld = true })
+  reviewList.addEventListener('pointerleave', () => {
+    reviewListHeld = false
+    if (!reviewListStale) return
+    reviewListStale = false
+    renderReview()
+  })
   reviewList.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
     if (!row || row.disabled) return
@@ -2520,7 +2531,18 @@ function renderReview() {
     const count = parts?.get(tree.group)?.stray ?? 0
     return count >= STRAY_SHOWN ? count : 0
   }
-  reviewRows.sort(strayFirst ? (a, b) => stray(b) - stray(a) || compareTreeIds(a, b) : compareTreeIds)
+  const order = strayFirst ? (a: ReviewTree, b: ReviewTree) => stray(b) - stray(a) || compareTreeIds(a, b) : compareTreeIds
+  reviewRows.sort(order)
+  if (reviewListHeld) {
+    // The marks change a moment after each edit, and Stray first would move the rows under the
+    // pointer, so a click would take another instance than it aimed at: while the pointer rests
+    // on the list, rows keep their places (new ones go last), and the new order shows when it leaves.
+    const shown = new Map<number, number>()
+    reviewList.querySelectorAll<HTMLButtonElement>('button[data-group]').forEach((row, index) => shown.set(Number(row.dataset.group), index))
+    const place = (tree: ReviewTree) => shown.get(tree.group) ?? Infinity
+    reviewRows.sort((a, b) => place(a) - place(b) || order(a, b))
+    reviewListStale = true
+  }
   for (const tree of reviewRows) {
     const item = document.createElement('li')
     const button = document.createElement('button')
@@ -2537,7 +2559,10 @@ function renderReview() {
     button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, '
       + (split ? counts.format(split.stray) + (split.stray === 1 ? ' stray point, ' : ' stray points, ') : '') + (done ? 'reviewed' : 'not reviewed'))
     if (tree.group === activeGroup) selected = button
-    label.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
+    const name = document.createElement('span')
+    name.className = 'review-name'
+    name.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
+    label.append(name)
     detail.className = 'muted'
     detail.textContent = counts.format(tree.pointCount)
     if (split) {
