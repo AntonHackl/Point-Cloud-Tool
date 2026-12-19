@@ -1339,7 +1339,7 @@ function renderHint() {
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['Esc', 'clear'], ['B', 'back to view'])
   } else if (lassoTool()) {
     title = 'Lasso'
-    parts.push(['Click', 'start a polygon'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
+    parts.push(['Click', 'start a polygon'], ['Drag', 'rectangle'], ['Shift', 'add'], ['Ctrl', 'remove'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
       ['Middle-drag', 'rotate'], ['Scroll', 'zoom'], ['X / Esc', 'back to view'])
   } else {
     title = 'View'

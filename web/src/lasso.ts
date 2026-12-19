@@ -56,10 +56,14 @@ const colors: Record<SelectionOp, { line: string; fill: string }> = {
   subtract: { line: '#ffb07a', fill: 'rgba(255, 176, 122, 0.14)' },
 }
 
+/** How far, in CSS pixels, the pointer moves with the button held before a press becomes a rectangle. */
+const DRAG_THRESHOLD = 6
+
 /**
  * Polygon selection on top of the view. Left clicks place corners; a double click,
  * a click on the first corner, or `finish` closes the polygon, and a right click
- * drops it, keeping the selection as it was. While a polygon is in progress the
+ * drops it, keeping the selection as it was. Dragging from the first corner instead
+ * draws a rectangle, which selects on release. While a polygon is in progress the
  * view doesn't move, because the corners are fixed on screen; otherwise right-drag
  * pans, middle-drag orbits, and scroll zooms.
  */
@@ -74,6 +78,8 @@ export class Lasso {
   private op: SelectionOp = 'replace'
   private hoverOp: SelectionOp = 'replace'
   private rightDown?: { x: number; y: number; id: number }
+  /** The press that placed the first corner, while its button is held; `rect` once it moved enough. */
+  private press?: { id: number; rect: boolean }
 
   constructor(private readonly container: HTMLElement, private readonly handlers: LassoHandlers) {
     this.canvas.className = 'lasso-overlay'
@@ -140,6 +146,15 @@ export class Lasso {
   private clear() {
     this.points = []
     this.rightDown = undefined
+    this.press = undefined
+  }
+
+  /** The rectangle from the first corner to the cursor, while a press is dragged. */
+  private rectangle(): LassoPoint[] | undefined {
+    const corner = this.points[0]
+    const cursor = this.cursor
+    if (!this.press?.rect || !corner || !cursor) return
+    return [corner, { x: cursor.x, y: corner.y }, cursor, { x: corner.x, y: cursor.y }]
   }
 
   private position(event: MouseEvent): LassoPoint {
@@ -176,9 +191,35 @@ export class Lasso {
     this.claim(event)
     this.op = op
     this.addCorner(this.position(event))
+    this.press = { id: event.pointerId, rect: false }
+    try {
+      // Keeps the rectangle growing when the pointer leaves the view while dragging.
+      this.container.setPointerCapture(event.pointerId)
+    } catch {
+      // Without capture, the rectangle stops at the edge of the view.
+    }
   }
 
   private pointerUp(event: PointerEvent) {
+    const press = this.press
+    if (press && event.button === 0 && press.id === event.pointerId) {
+      if (!press.rect) {
+        this.press = undefined
+        return
+      }
+      this.claim(event)
+      this.cursor = this.position(event)
+      const corners = this.rectangle()
+      this.press = undefined
+      const [first, , opposite] = corners ?? []
+      if (!corners || Math.abs(opposite.x - first.x) < 3 || Math.abs(opposite.y - first.y) < 3) {
+        this.cancelDraft()
+        return
+      }
+      this.points = corners
+      this.finish()
+      return
+    }
     const down = this.rightDown
     if (!down || event.button !== 2 || down.id !== event.pointerId) return
     this.rightDown = undefined
@@ -187,6 +228,17 @@ export class Lasso {
   }
 
   private pointerMove(event: PointerEvent) {
+    const press = this.press
+    if (press && press.id === event.pointerId && (event.buttons & 1)) {
+      const point = this.position(event)
+      const corner = this.points[0]
+      if (!press.rect && corner && Math.hypot(point.x - corner.x, point.y - corner.y) > DRAG_THRESHOLD) press.rect = true
+      if (press.rect) {
+        this.cursor = point
+        this.draw()
+        return
+      }
+    }
     if (!this.onCanvas(event) && !this.drafting) return
     // Shift and Ctrl only preview a polygon where one could start, not for example in the Brush tool.
     const hoverOp = this.tool || this.drafting || this.handlers.canStart() ? operationFor(event) : 'replace'
@@ -236,8 +288,9 @@ export class Lasso {
     const { line, fill } = colors[op]
     const cursor = this.cursor
     if (this.drafting) {
-      const snapped = snapsToStart(this.points, cursor)
-      const path = cursor && !snapped ? [...this.points, cursor] : this.points
+      const rectangle = this.rectangle()
+      const snapped = !rectangle && snapsToStart(this.points, cursor)
+      const path = rectangle ?? (cursor && !snapped ? [...this.points, cursor] : this.points)
       context.fillStyle = fill
       context.strokeStyle = line
       context.lineWidth = 2
@@ -259,7 +312,7 @@ export class Lasso {
         context.setLineDash([])
       }
       context.fillStyle = line
-      for (const point of this.points) {
+      for (const point of rectangle ? [] : this.points) {
         context.beginPath()
         context.arc(point.x, point.y, 3, 0, 2 * Math.PI)
         context.fill()
