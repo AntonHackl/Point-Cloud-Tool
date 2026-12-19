@@ -1,5 +1,5 @@
 import './style.css'
-import { renderActionBar, type Action, type ActionBarModel } from './action-bar'
+import { renderActionBar, type Action, type ActionBarModel, type Makeup, type MakeupEntry } from './action-bar'
 import { buffer, cloudUrl, request } from './api'
 import { decodeRanges, encodeRanges } from './area'
 import { AreaHistory, movesFirst } from './area-history'
@@ -301,6 +301,11 @@ let historyShown = ''
 let activeField: number | undefined
 /** The class or instance selected in the view, or 0. */
 let activeGroup = 0
+/** Whether the action bar lists what the selection is made of. */
+let makeupOpen = false
+/** The make-up list shows every class or instance, not only the largest few. */
+let makeupAll = false
+let makeupCache: { key: string; entries: MakeupEntry[] } | undefined
 let mode: EditMode = 'semantic'
 const modeFields = new Map<EditMode, string>()
 let classCatalog: LabelEntry[] = []
@@ -1230,6 +1235,8 @@ function renderUi() {
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
   focusButton.hidden = mode !== 'instances'
+  // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
+  if (!selectedCount()) makeupOpen = makeupAll = false
   editClassesButton.disabled = busy || !activeEdits
   reviewControls()
   renderActionBar(actionBar, actionModel())
@@ -1246,10 +1253,19 @@ function actionModel(): ActionBarModel {
         const entry = activeClasses.get(label)
         return { group, name: entry?.name ?? 'Class ' + label, color: entry?.color ?? GREY, key: entry?.key }
       })
-      return { kind: 'classes', count: selectedCount(), classes, area: !!scope }
+      return { kind: 'classes', count: selectedCount(), classes, area: !!scope, makeup: makeupModel(), escLeavesTool: escLeavesTool() }
     }
+    const makeup = makeupModel()
+    // The instance in focus is not its own neighbour, so the bar offers it separately: lassoing a
+    // branch that a neighbour took and moving it back is the commonest fix.
+    const focusInstance = activeGroup ? edits.instances.get(activeGroup) : undefined
+    const allFocus = makeup?.entries.length === 1 && makeup.entries[0].group === activeGroup
     return {
-      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope,
+      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope, makeup,
+      escLeavesTool: escLeavesTool(),
+      focus: focusInstance && !allFocus
+        ? { group: activeGroup, label: focusInstance.label, color: focusInstance.color as [number, number, number] }
+        : undefined,
       neighbours: neighbours.slice(0, NEIGHBOUR_KEYS).map(({ group }, index) => ({
         group,
         label: edits.instances.get(group)?.label ?? '?',
@@ -1263,6 +1279,59 @@ function actionModel(): ActionBarModel {
     if (label !== undefined) return { kind: 'instance', label, count: groupCount(edits, activeGroup) }
   }
   return { kind: 'hidden' }
+}
+
+/** What the selection is made of, for the action bar. */
+function makeupModel(): Makeup | undefined {
+  const entries = selectionMakeup()
+  if (!entries.length) return undefined
+  // In Instances mode, points of other instances than the one in focus are worth a warning:
+  // a lasso through the depth of the view easily takes some of the trees behind it.
+  const focus = mode === 'instances' && activeGroup ? entries.find(entry => entry.group === activeGroup) : undefined
+  const missing = mode === 'instances' && activeGroup && !focus && activeEdits?.instances.has(activeGroup) ? labelName(activeGroup) : undefined
+  return { entries, noun: mode === 'semantic' ? 'classes' : 'instances', focus, open: makeupOpen, all: makeupAll, missing }
+}
+
+/** The selected points per class or instance, most first. */
+function selectionMakeup(): MakeupEntry[] {
+  const edits = activeEdits
+  if (!edits || !selectedCount()) return []
+  const key = [viewport.selectionRevision, editing.revision, activeField, mode, activeClasses.size].join(':')
+  if (makeupCache?.key === key) return makeupCache.entries
+  const entries = [...viewport.countSelected(edits.groups)].map(([group, count]): MakeupEntry => {
+    const label = edits.instances.get(group)?.label
+    const semantic = mode === 'semantic'
+    return {
+      group, count, name: labelName(group), unassigned: label === undefined,
+      color: (label === undefined ? GREY : semantic ? activeClasses.get(label)?.color ?? GREY : edits.instances.get(group)?.color ?? GREY) as [number, number, number],
+    }
+  }).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, undefined, { numeric: true }))
+  makeupCache = { key, entries }
+  return entries
+}
+
+/** The name of a class or instance of the edited field, for messages. */
+function labelName(group: number) {
+  const label = activeEdits?.instances.get(group)?.label
+  if (label === undefined) return mode === 'semantic' ? 'no class' : 'unassigned'
+  return mode === 'semantic' ? className(label) : 'Instance ' + label
+}
+
+/** Keeps only the selected points of one class or instance (`keep`), or takes them out. */
+function narrowSelection(group: number, keep: boolean) {
+  const edits = activeEdits
+  const field = activeField
+  if (!edits || field === undefined || !selectedCount() || opening || pending() || drafting()) return
+  const start = Date.now()
+  const previous = selectionNow()
+  const next = previous.filter(point => (edits.groups[point] === group) === keep)
+  showLassoCount(viewport.setSelection(next))
+  const label = edits.instances.get(group)?.label
+  const name = labelName(group)
+  recordSelection(previous, (keep ? 'Kept only ' : 'Removed ') + name, keep || label === undefined
+    ? { kind: 'other', reason: (keep ? 'kept only ' : 'removed ') + name, mode: keep ? 'replace' : 'subtract', start }
+    : { kind: 'instance', field, label: String(label), mode: 'subtract', start })
+  renderUi()
 }
 
 /**
@@ -1380,6 +1449,14 @@ function runAction(action: Action, group: number, quick = false) {
     case 'cut': return cutCommand()
     case 'cancel-move': return cancelMove()
     case 'neighbour': return moveSelectionTo(group, quick)
+    case 'makeup':
+      makeupOpen = !makeupOpen
+      return renderUi()
+    case 'makeup-more':
+      makeupAll = true
+      return renderUi()
+    case 'keep-only': return narrowSelection(group, true)
+    case 'drop': return narrowSelection(group, false)
   }
 }
 
@@ -3776,6 +3853,11 @@ function stepBack() {
   else if (hiddenPoints) showHiddenPoints()
   else if (activeGroup) clearSelection()
   else if (idleTransaction()) void commitTransaction()
+}
+
+/** Whether Escape, with a selection, leaves the tool rather than clearing the selection (see stepBack). */
+function escLeavesTool() {
+  return lassoTool() || segmentTool() || wandTool()
 }
 
 /** An open transaction whose applied steps changed no labels, which Escape closes. */
