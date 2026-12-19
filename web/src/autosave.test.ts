@@ -62,7 +62,7 @@ describe('Autosaver', () => {
     const save = vi.fn(async () => 5)
     const autosaver = new Autosaver(save, 10_000)
     autosaver.markDirty()
-    await autosaver.flush()
+    expect(await autosaver.flush()).toBe(true)
     expect(save).toHaveBeenCalledOnce()
     expect(autosaver.state.get().status).toBe('saved')
 
@@ -71,6 +71,23 @@ describe('Autosaver', () => {
     await vi.runAllTimersAsync()
     expect(save).toHaveBeenCalledOnce()
     expect(autosaver.state.get().status).toBe('idle')
+  })
+
+  it('tries a failed save again on a flush and reports whether it was stored', async () => {
+    const save = vi.fn()
+      .mockRejectedValueOnce(Error('offline'))
+      .mockRejectedValueOnce(Error('still offline'))
+      .mockResolvedValueOnce(3)
+    const autosaver = new Autosaver(save, 10, 10_000)
+    autosaver.markDirty()
+    await vi.advanceTimersByTimeAsync(10)
+    expect(autosaver.state.get().status).toBe('error')
+    expect(await autosaver.flush()).toBe(false)
+    expect(save).toHaveBeenCalledTimes(2)
+    expect(autosaver.state.get()).toMatchObject({ status: 'error', error: 'still offline' })
+    expect(autosaver.unsaved).toBe(true)
+    expect(await autosaver.flush()).toBe(true)
+    expect(autosaver.state.get()).toMatchObject({ status: 'saved', savedAt: 3 })
   })
 
   it('reports idle when the save had nothing to keep', async () => {

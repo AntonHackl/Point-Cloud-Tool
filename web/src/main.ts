@@ -2711,7 +2711,13 @@ async function downloadCloud(kind: 'project' | 'laz') {
   renderUi()
   try {
     if (!await editQueue.flush()) throw Error('Some edits are not stored on the server yet. Try again in a moment.')
-    await autosaver.flush()
+    // The project takes review progress and class lists from the server's copy of the session.
+    if (!await autosaver.flush() && project) {
+      throw Error('Review progress and class lists are not stored on the server ('
+        + (autosaver.state.get().error ?? 'the save failed') + '), so the project would miss recent changes. '
+        + 'The viewer keeps trying; save the project again in a moment.')
+    }
+    if (cloud !== dataset) return
     const response = await request(cloudUrl(dataset) + (project ? '/project.pctproject' : '/export.laz'))
     const file = await response.blob()
     const download = document.createElement('a')
