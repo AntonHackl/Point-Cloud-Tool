@@ -1,6 +1,6 @@
 import {
   Box3, BoxGeometry, BufferAttribute, BufferGeometry, CanvasTexture, EdgesGeometry, LineBasicMaterial, LineSegments, CylinderGeometry, DataTexture, DynamicDrawUsage, Float32BufferAttribute,
-  GLSL3, Group, IntType, Matrix4, MOUSE, Mesh, MeshBasicMaterial, NoBlending, RGBAFormat, UnsignedByteType,
+  GLSL3, Group, IntType, Matrix4, MOUSE, Mesh, MeshBasicMaterial, NoBlending, RedFormat, RGBAFormat, UnsignedByteType,
   PerspectiveCamera, Points, PointsMaterial, Quaternion, RawShaderMaterial, Scene, SRGBColorSpace,
   SphereGeometry, Vector2, Vector3, WebGLRenderer, WebGLRenderTarget,
 } from 'three'
@@ -56,6 +56,9 @@ const dragStartWindowMs = 400
 /** How much of their color context points keep while they can be selected, at least. */
 const CONTEXT_SELECTABLE_STRENGTH = 0.55
 
+/** How far above the horizon `frameAcross` looks from, in radians (15°). */
+const ACROSS_TILT = Math.PI / 12
+
 const vertex = /* glsl */ `
   precision highp float;
   precision highp int;
@@ -79,6 +82,8 @@ const vertex = /* glsl */ `
     uniform bool useColors;
     uniform bool useLabels;
     uniform sampler2D labelColors;
+    uniform sampler2D reviewedProtection;
+    uniform uint protectedGroupCount;
     uniform uint selectedGroup;
     // A lasso, brush or Segment selection exists and is shown: it is tinted, the rest dimmed.
     uniform bool selectionShown;
@@ -117,6 +122,13 @@ const vertex = /* glsl */ `
         pointColor = texelFetch(labelColors, ivec2(int(group % width), int(group / width)), 0).rgb;
       } else {
         pointColor = useColors ? color : vec3(0.55, 0.59, 0.62);
+      }
+      if (group < protectedGroupCount) {
+        uint width = uint(${labelTextureWidth});
+        if (texelFetch(reviewedProtection, ivec2(int(group % width), int(group / width)), 0).r > 0.0) {
+          float grey = dot(pointColor, vec3(0.299, 0.587, 0.114));
+          pointColor = mix(pointColor, vec3(grey), 0.35);
+        }
       }
       bool inSelection = selectionShown && lassoSelected > 0.5 && lassoSelected < 1.5;
       // Context is faded on its own; dimming it for the selected instance too would make it black.
@@ -259,6 +271,8 @@ export class Viewport {
   private lassoTool = false
   /** Context points can be selected, to extend the scope. */
   private contextSelectable = false
+  private protectedGroups?: Uint8Array
+  private protectionFocus = 0
   /** How much of their color context points keep, from 0 (not drawn) to 1. */
   private contextStrength = 0.32
   /** The brush stroke in progress: the visible points on screen and the camera when it started. */
@@ -455,6 +469,8 @@ export class Viewport {
         useColors: { value: false },
         useLabels: { value: false },
         labelColors: { value: null as DataTexture | null },
+        reviewedProtection: { value: null as DataTexture | null },
+        protectedGroupCount: { value: 0 },
         selectedGroup: { value: 0 },
         selectionShown: { value: false },
         dimOthers: { value: true },
@@ -616,9 +632,14 @@ export class Viewport {
 
   /** How many points the lasso and the brush could select now. */
   selectableCount() {
-    const visibility = this.geometry?.getAttribute('visibility').array
+    if (!this.geometry) return 0
+    const visibility = this.geometry.getAttribute('visibility').array
+    const groups = this.geometry.getAttribute('group').array
+    const protectedGroups = this.protectedGroups
     let count = 0
-    if (visibility) for (let i = 0; i < visibility.length; i++) if (this.selectable(visibility[i])) count++
+    for (let i = 0; i < visibility.length; i++) {
+      if (!protectedGroups?.[groups[i]] && this.visibleForSelection(visibility[i])) count++
+    }
     return count
   }
 
@@ -820,6 +841,24 @@ export class Viewport {
     this.frame(center, radius, direction)
   }
 
+  /**
+   * Frames a box from the side, looking across the line from `a` to `b` (x, y), so that two
+   * stems there stand side by side rather than one behind the other: from the side the camera
+   * is on, a little from above.
+   */
+  frameAcross(min: readonly number[], max: readonly number[], a: readonly number[], b: readonly number[]) {
+    const along = new Vector3(b[0] - a[0], b[1] - a[1], 0)
+    if (along.lengthSq() < 1e-6) return this.frameBox(min, max)
+    along.normalize()
+    const side = new Vector3(-along.y, along.x, 0)
+    const toCamera = this.syncViewCamera().getWorldDirection(new Vector3()).negate()
+    if (side.dot(toCamera) < 0) side.negate()
+    const direction = side.multiplyScalar(Math.cos(ACROSS_TILT)).add(new Vector3(0, 0, Math.sin(ACROSS_TILT)))
+    const center = new Vector3(...min).add(new Vector3(...max)).multiplyScalar(0.5)
+    const radius = Math.max(new Vector3(...max).sub(new Vector3(...min)).length() / 2, this.radius / 50)
+    this.frame(center, radius, direction.normalize())
+  }
+
   /** Looks straight down at the orbit target, or horizontally from the current side. */
   viewFrom(side: 'top' | 'side') {
     const target = this.controls.target.clone()
@@ -868,14 +907,51 @@ export class Viewport {
     return this.lassoPolygons.length || this.selectionBase ? this.filterLasso() : this.lassoCount
   }
 
-  /** Whether the lasso, the brush and the Wand may take this point now. */
-  canSelect(point: number) {
-    const visibility = this.geometry?.getAttribute('visibility').array
-    return !!visibility && this.selectable(visibility[point])
+  /** Applies a group mask to the renderer and all point selections. */
+  setProtectedGroups(mask: Uint8Array | undefined, focus = 0) {
+    const previous = this.protectedGroups
+    const same = mask === previous || (mask && previous && mask.length === previous.length
+      && mask.every((value, i) => value === previous[i]))
+    if (!same || focus !== this.protectionFocus) this.visibilityRevision++
+    this.protectionFocus = focus
+    if (same) return this.lassoCount
+
+    this.freezeSelection()
+    this.protectedGroups = mask
+    const { reviewedProtection, protectedGroupCount } = this.display.uniforms
+    reviewedProtection.value?.dispose()
+    reviewedProtection.value = null
+    protectedGroupCount.value = mask?.length ?? 0
+    if (mask?.length) {
+      const width = Math.min(mask.length, labelTextureWidth)
+      const height = Math.ceil(mask.length / width)
+      const data = new Uint8Array(width * height)
+      data.set(mask)
+      const texture = new DataTexture(data, width, height, RedFormat, UnsignedByteType)
+      texture.needsUpdate = true
+      reviewedProtection.value = texture
+      const groups = this.geometry?.getAttribute('group').array
+      // Old selections must not regain protected points when the mask is lifted.
+      if (groups && this.selectionBase) this.selectionBase = this.selectionBase.filter(point => !mask[groups[point]])
+    }
+    this.draw()
+    return this.selectionBase ? this.filterLasso() : this.lassoCount
   }
 
-  /** Whether the lasso and the brush may take a point with this visibility. */
-  private selectable(visibility: number) {
+  /** Whether the lasso, the brush and the Wand may take this point now. */
+  canSelect(point: number) {
+    if (!this.geometry || this.isProtected(point)) return false
+    return this.visibleForSelection(this.geometry.getAttribute('visibility').array[point])
+  }
+
+  isProtected(point: number) {
+    return !!this.geometry && !!this.protectedGroups?.[this.geometry.getAttribute('group').array[point]]
+  }
+
+  /** Changes whenever the rules for canSelect change. */
+  get selectabilityRevision() { return this.visibilityRevision }
+
+  private visibleForSelection(visibility: number) {
     return visibility === VISIBLE || (this.contextSelectable && visibility === CONTEXT)
   }
 
@@ -920,7 +996,7 @@ export class Viewport {
   }
 
   /** Changes the selection by a polygon in screen coordinates, through the depth of the view. */
-  applyLasso(path: readonly LassoPoint[], op: SelectionOp) {
+  applyLasso(path: readonly LassoPoint[], op: SelectionOp, onSkipped?: (count: number) => void) {
     if (op === 'subtract' && !this.lassoPolygons.length && !this.selectionBase) return this.lassoCount
     const width = this.container.clientWidth
     const height = this.container.clientHeight
@@ -937,7 +1013,7 @@ export class Viewport {
       this.selectionBase = undefined
     }
     this.lassoPolygons.push(polygon)
-    return this.filterLasso()
+    return this.filterLasso(onSkipped)
   }
 
   /** Starts a brush stroke: sorts the visible points on screen into a grid, so each dab is quick. */
@@ -956,12 +1032,14 @@ export class Viewport {
     }
     const xyz = this.geometry.getAttribute('position').array
     const visibility = this.geometry.getAttribute('visibility').array
+    const groups = this.geometry.getAttribute('group').array
+    const protectedGroups = this.protectedGroups
     const count = visibility.length
     const screen = new Float32Array(2 * count)
     const ids = new Uint32Array(count)
     let shown = 0
     for (let i = 0; i < count; i++) {
-      if (!this.selectable(visibility[i])) continue
+      if (protectedGroups?.[groups[i]] || !this.visibleForSelection(visibility[i])) continue
       if (!project(matrix, width, height, xyz, i, screenPoint)) continue
       const [x, y] = screenPoint
       if (x < 0 || x >= width || y < 0 || y >= height) continue
@@ -981,7 +1059,7 @@ export class Viewport {
     const value = op === 'add' ? 1 : 0
     let changed = false
     this.stroke.grid.forEachIn(mask.left, mask.top, mask.left + mask.width, mask.top + mask.height, (id, x, y) => {
-      if (selected[id] === value || (value === 0 && selected[id] !== 1) || !covers(mask, x, y)) return
+      if (selected[id] === value || (value === 0 && selected[id] !== 1) || this.isProtected(id) || !covers(mask, x, y)) return
       selected[id] = value
       changed = true
     })
@@ -992,7 +1070,7 @@ export class Viewport {
   }
 
   /** Ends a brush stroke: keeps it like a polygon, so it is replayed when visibility changes. */
-  endStroke(mask: ScreenMask, op: BrushOp) {
+  endStroke(mask: ScreenMask, op: BrushOp, onSkipped?: (count: number) => void) {
     const stroke = this.stroke
     this.stroke = undefined
     this.strokePainted = false
@@ -1000,7 +1078,7 @@ export class Viewport {
     // Erasing from nothing leaves nothing; a first polygon would start the selection over instead.
     if (op === 'subtract' && !this.lassoPolygons.length && !this.selectionBase) return this.filterLasso()
     this.lassoPolygons.push({ raster: mask, matrix: stroke.matrix, width: stroke.width, height: stroke.height, op })
-    return this.filterLasso()
+    return this.filterLasso(onSkipped)
   }
 
   /** Draws the selection like the other points while `peek` is true, to see the colors under it. */
@@ -1104,7 +1182,7 @@ export class Viewport {
   }
 
   /** Applies a new step or replays the selection when earlier steps or visibility changed. */
-  filterLasso() {
+  filterLasso(onSkipped?: (count: number) => void) {
     if (!this.geometry) return 0
     const attribute = this.geometry.getAttribute('lassoSelected')
     const displayed = attribute.array as Uint8Array
@@ -1114,8 +1192,11 @@ export class Viewport {
     const selected = last ? cache?.mask ?? new Uint8Array(displayed.length) : displayed
     const xyz = this.geometry.getAttribute('position').array
     const visibility = this.geometry.getAttribute('visibility').array
-    const allowed = (i: number) => this.selectable(visibility[i])
+    const groups = this.geometry.getAttribute('group').array
+    const protectedGroups = this.protectedGroups
+    const allowed = (i: number) => !protectedGroups?.[groups[i]] && this.visibleForSelection(visibility[i])
     let count = 0
+    let skipped = 0
     const base = this.selectionBase
     let first = 0
     // Steps are immutable. Only an append leaves the cached step just before the new one.
@@ -1137,7 +1218,15 @@ export class Viewport {
         inside = i => mask[i] === 1 && allowed(i)
       } else {
         const { raster, matrix, width, height } = polygon
-        inside = i => allowed(i) && project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
+        const hits = (i: number) => project(matrix, width, height, xyz, i, screenPoint) && covers(raster, screenPoint[0], screenPoint[1])
+        inside = onSkipped && protectedGroups && polygon === last && polygon.op !== 'subtract'
+          ? i => {
+            if (!this.visibleForSelection(visibility[i]) || !hits(i)) return false
+            if (!protectedGroups[groups[i]]) return true
+            skipped++
+            return false
+          }
+          : i => allowed(i) && hits(i)
       }
       // Without starting points, the first polygon always starts the selection over.
       count = combineSelection(selected, index === 0 && !base ? 'replace' : polygon.op, inside)
@@ -1150,6 +1239,7 @@ export class Viewport {
     }
     this.lassoCount = count
     this.selectionRevision++
+    if (skipped) onSkipped?.(skipped)
     return count
   }
 

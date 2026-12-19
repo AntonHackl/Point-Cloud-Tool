@@ -64,4 +64,22 @@ describe('stored settings', () => {
     settings.set({ pointSize: 4 })
     expect(settings.get().pointSize).toBe(4)
   })
+
+  it('starts with reviewed protection off and remembers changes', () => {
+    const storage = memoryStorage()
+    const settings = createDisplaySettings(storage)
+    expect(settings.get().protectReviewed).toBe(false)
+    settings.set({ protectReviewed: true })
+    expect(createDisplaySettings(storage).get().protectReviewed).toBe(true)
+    expect(parseDisplaySettings('{"protectReviewed":"true"}').protectReviewed).toBe(false)
+  })
+
+  it('lists the review by ID until stray first is chosen, and remembers it', () => {
+    const storage = memoryStorage()
+    const settings = createDisplaySettings(storage)
+    expect(settings.get().strayFirst).toBe(false)
+    settings.set({ strayFirst: true })
+    expect(createDisplaySettings(storage).get().strayFirst).toBe(true)
+    expect(parseDisplaySettings('{"strayFirst":1}').strayFirst).toBe(false)
+  })
 })

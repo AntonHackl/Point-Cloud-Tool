@@ -2,6 +2,12 @@ import { hexColor, type Rgb } from './class-schema'
 
 export type ActionClass = { group: number; name: string; color: Rgb; key?: string }
 export type ActionNeighbour = { group: number; label: string; color: Rgb; key?: string }
+/**
+ * An instance that touches the selection: `touching` of its `of` points lie within `reach`
+ * metres of a point of it; `about` when counted on a sample. `key` names the neighbour key
+ * that moves there too.
+ */
+export type ActionTouch = ActionNeighbour & { touching: number; of: number; reach: number; about?: boolean }
 /** The selected points of one class or instance. */
 export type MakeupEntry = { group: number; name: string; color: Rgb; count: number; unassigned?: boolean }
 /**
@@ -26,6 +32,11 @@ export type ActionBarModel =
     escLeavesTool?: boolean
     /** The instance in focus, offered first under Move to while the selection holds points of others. */
     focus?: ActionNeighbour
+    /**
+     * The instances that touch the selection most, offered in a row above the bar, so the bar's
+     * buttons stay in place when they arrive; undefined while they are being found.
+     */
+    touching?: ActionTouch[]
   }
   /** An instance is selected in the view, without a lasso. */
   | { kind: 'instance'; label: string; count: number }
@@ -159,12 +170,76 @@ function selectionCount(total: number, makeup: Makeup | undefined) {
 
 const MAKEUP_ROWS = 8
 
+/** A Move to button for the instance in focus or one of its neighbours. */
+function moveButton(entry: ActionNeighbour, focused: boolean) {
+  const element = button('', 'neighbour', undefined, {
+    title: 'Instance ' + entry.label + (focused ? ', the one in focus' : '') + (entry.key ? ' (' + entry.key + ')' : ''),
+  })
+  element.dataset.group = String(entry.group)
+  element.className = 'action-class'
+  if (focused) element.dataset.focus = 'true'
+  element.replaceChildren(...(entry.key ? [key(entry.key)] : []), swatch(entry.color), entry.label)
+  if (entry.key) element.setAttribute('aria-keyshortcuts', entry.key)
+  return element
+}
+
 /**
- * Renders the floating bar with the fixes that apply to the selection. Buttons
- * carry `data-action` (and `data-group` for classes); the caller handles clicks.
+ * The row above the bar: the instances the selection touches, most first, or while they are
+ * being found, a line that says so, so the row takes its place at once.
  */
-export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
+function renderTouching(row: HTMLElement, model: ActionBarModel) {
+  const touching = model.kind === 'instances' ? model.touching : []
+  row.hidden = model.kind !== 'instances' || touching?.length === 0
+  if (row.hidden) return row.replaceChildren()
+  const label = document.createElement('span')
+  label.className = 'action-label'
+  if (!touching) {
+    label.textContent = 'Finding the instances the selection touches…'
+    return row.replaceChildren(label)
+  }
+  // The row says how many points a click moves: each button's count is only how many touch it.
+  label.textContent = touching.length ? 'Move all ' + counts.format(touching[0].of) + ' to' : 'Touches'
+  const focus = model.kind === 'instances' ? model.focus?.group : undefined
+  row.replaceChildren(label, ...touching.map(entry => touchButton(entry, entry.group === focus)))
+}
+
+/** Below this share of the selection touching an instance, its suggestion is a guess: it looks faint. */
+export const WEAK_TOUCH = 0.05
+
+/**
+ * A Move to button for an instance the selection touches, with how many selected points touch it.
+ * It shows no key: the neighbour keys keep naming the neighbours, and the title says when one of
+ * them moves there too.
+ */
+function touchButton(entry: ActionTouch, focused: boolean) {
+  const amount = (entry.about ? 'about ' : '') + counts.format(entry.touching)
+  const weak = entry.touching < entry.of * WEAK_TOUCH
+  const element = button('', 'neighbour', undefined, {
+    title: 'Instance ' + entry.label + (focused ? ', the one in focus,' : '') + ' touches the selection: ' + amount + ' of the '
+      + counts.format(entry.of) + ' selected points lie within ' + entry.reach + ' m of its points.'
+      + (weak ? ' That is few of them, so look before you move them.' : '') + ' Click to move all '
+      + counts.format(entry.of) + ' selected points to it' + (entry.key ? ' (or press ' + entry.key + ')' : '') + '; Shift+click also commits.',
+  })
+  element.dataset.group = String(entry.group)
+  element.dataset.touch = 'true'
+  element.className = 'action-class'
+  if (focused) element.dataset.focus = 'true'
+  if (weak) element.dataset.weak = 'true'
+  const detail = document.createElement('span')
+  detail.className = 'touch-count'
+  detail.textContent = '· ' + amount + (entry.touching === 1 && !entry.about ? ' touches it' : ' touch it')
+  element.replaceChildren(swatch(entry.color), entry.label, detail)
+  return element
+}
+
+/**
+ * Renders the floating bar with the fixes that apply to the selection, and above it, in
+ * `above`, the instances the selection touches. Buttons carry `data-action` (and
+ * `data-group` for classes); the caller handles clicks.
+ */
+export function renderActionBar(bar: HTMLElement, model: ActionBarModel, above?: HTMLElement) {
   bar.hidden = model.kind === 'hidden'
+  if (above) renderTouching(above, model)
   const items: Node[] = []
   const separator = () => Object.assign(document.createElement('span'), { className: 'action-separator' })
   switch (model.kind) {
@@ -197,28 +272,17 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
         label.className = 'action-label'
         label.textContent = 'Move to'
         items.push(label)
-        const targets = [...(model.focus ? [model.focus] : []), ...model.neighbours]
-        for (const entry of targets) {
-          const focused = entry === model.focus
-          const element = button('', 'neighbour', undefined, {
-            title: 'Instance ' + entry.label + (focused ? ', the one in focus' : '') + (entry.key ? ' (' + entry.key + ')' : ''),
-          })
-          element.dataset.group = String(entry.group)
-          element.className = 'action-class'
-          if (focused) element.dataset.focus = 'true'
-          const swatch = document.createElement('span')
-          swatch.className = 'class-swatch'
-          swatch.style.backgroundColor = hexColor(entry.color)
-          element.replaceChildren(...(entry.key ? [key(entry.key)] : []), swatch, entry.label)
-          if (entry.key) element.setAttribute('aria-keyshortcuts', entry.key)
-          items.push(element)
-          if (focused && model.neighbours.length) {
-            const divider = document.createElement('span')
-            divider.className = 'action-label'
-            divider.textContent = 'or'
-            items.push(divider)
-          }
+        // First the instance in focus, then, after "or", its neighbours. What the selection
+        // touches is offered above the bar.
+        const lead = model.focus ? [moveButton(model.focus, true)] : []
+        items.push(...lead)
+        if (lead.length && model.neighbours.length) {
+          const divider = document.createElement('span')
+          divider.className = 'action-label'
+          divider.textContent = 'or'
+          items.push(divider)
         }
+        for (const entry of model.neighbours) items.push(moveButton(entry, false))
         items.push(separator())
       }
       items.push(

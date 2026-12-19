@@ -42,6 +42,13 @@ import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
 import { connectedPart } from './connected'
+import { findOrphans, findOrphansPerInstance, findPartsPerInstance, findStems, findStrayParts, STRAY_GAP, type OrphanResult } from './stray-parts'
+import type { GroupStems } from './stems'
+import { CROWN_CUBE, type GroupCrown } from './crowns'
+import { instanceClasses, ORPHAN_GAP, type GroupOrphans } from './orphans'
+import type { GroupParts } from './connected'
+import type { StrayParts } from './stray-parts.worker'
+import { findTouching, TOUCH_REACH, type TouchingResult } from './touching'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
@@ -83,6 +90,20 @@ const farLimitControl = element<HTMLLabelElement>('far-limit')
 const farLimitSlider = element<HTMLInputElement>('far-limit-slider')
 const farLimitValue = element<HTMLOutputElement>('far-limit-value')
 const focusButton = element<HTMLButtonElement>('focus-mode')
+const strayPartsRow = element('stray-parts')
+const strayPartsCount = element('stray-parts-count')
+const selectStrayPartsButton = element<HTMLButtonElement>('select-stray-parts')
+const nextStrayPartButton = element<HTMLButtonElement>('next-stray-part')
+const orphanRow = element('orphan-points')
+const orphanCount = element('orphan-points-count')
+const selectOrphansButton = element<HTMLButtonElement>('select-orphan-points')
+const stemRow = element('stem-check')
+const stemText = element('stem-check-text')
+const stemButton = element<HTMLButtonElement>('stem-check-action')
+const stemOtherButton = element<HTMLButtonElement>('stem-check-other')
+const crownRow = element('crown-check')
+const crownText = element('crown-check-text')
+const crownButton = element<HTMLButtonElement>('crown-check-action')
 const classToggles = element('class-toggles')
 const undoButton = element<HTMLButtonElement>('undo-move')
 const redoButton = element<HTMLButtonElement>('redo-move')
@@ -107,6 +128,8 @@ const ssaoRadiusValue = element<HTMLOutputElement>('ssao-radius-value')
 const previousTreeButton = element<HTMLButtonElement>('review-previous')
 const nextTreeButton = element<HTMLButtonElement>('review-next')
 const markReviewedButton = element<HTMLButtonElement>('review-done')
+const protectReviewedButton = element<HTMLButtonElement>('protect-reviewed')
+const strayFirstButton = element<HTMLButtonElement>('review-stray-first')
 const reviewList = element('review-trees')
 const pivotCrosshair = element('pivot-crosshair')
 const editClassesButton = element<HTMLButtonElement>('edit-classes')
@@ -115,6 +138,7 @@ const plotButton = element<HTMLButtonElement>('plot-button')
 /** The plot list as last loaded, for the command search and the start plot. */
 let plotList: PlotList | undefined
 const actionBar = element('action-bar')
+const touchBar = element('touch-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
@@ -359,6 +383,56 @@ let neighbours: Neighbour[] = []
 let neighbourCache: { key: string; result: ReturnType<typeof neighbourhood> } | undefined
 /** Counts edits, so cached neighbour searches know when the labels changed. */
 let editRevision = 0
+/** The pointer rests on the review list, so its rows keep their places (see renderReview). */
+let reviewListHeld = false
+/** The review list was drawn while held, and may show its new order when the pointer leaves. */
+let reviewListStale = false
+type StraySearch = {
+  key: string
+  edits: InstanceEdits
+  controller: AbortController
+  result?: StrayParts
+  /** The stray part last selected on its own (`selectNextStrayPart`), counted largest first. */
+  part?: number
+  /** How many stray points can be selected now, for the selectability revision it was counted at. */
+  inView?: { revision: number; points: Uint32Array }
+}
+let strayCache: StraySearch | undefined
+/** Points with no instance that touch the focused instance, searched as its stray parts are. */
+type OrphanSearch = {
+  key: string
+  group: number
+  controller: AbortController
+  result?: OrphanResult
+  inView?: { revision: number; points: Uint32Array }
+}
+let orphanCache: OrphanSearch | undefined
+/** Which classes of the paired class field are those of instance points, for the labels they were counted at. */
+let instanceClassCache: { key: string; flags: Uint8Array } | undefined
+/**
+ * The instances that touch the selection, for Move to. The search starts a moment after the
+ * selection or the labels last changed, never during a brush stroke, and is keyed on both.
+ */
+let touchSearch: { key: string; controller: AbortController; timer: number; result?: TouchingResult } | undefined
+/** How long the selection must stay the same before the touching instances are searched. */
+const TOUCH_DELAY = 250
+/** The instances of the edited field that fall apart, for the review list; searched a moment after the labels change. */
+/** Stray parts with fewer points than this are marked quietly in the review list. */
+const STRAY_MARKED = 50
+/** Fewer stray points get no mark and don't count for Stray first: a few lone points are noise. */
+const STRAY_SHOWN = 10
+let instanceParts: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupParts> } | undefined
+/** The points with no instance next to each instance, for the review list; searched as `instanceParts` is. */
+let instanceOrphans: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupOrphans> } | undefined
+/** The instances with no stem or two and more (stems.ts), for the review list and Neighbours; searched as `instanceParts` is. */
+let instanceStems: {
+  field: string; key: string; controller: AbortController; timer: number
+  result?: Map<number, GroupStems>; crowns?: Map<number, GroupCrown>
+  /** The key the result was found for: until it is `key`, the result is from before the last edit. */
+  found?: string
+} | undefined
+/** Every point's height above the ground, for the stem check: the same for each search of a plot. */
+let groundHeights: { plot: string; heights: Float32Array } | undefined
 const NEIGHBOUR_KEYS = 5
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
 let baseColors = 'grey'
@@ -403,7 +477,7 @@ try {
       const previous = selectionNow()
       const corners = path.map(({ x, y }): [number, number] => [tenth(x), tenth(y)])
       const draft: StepDraft = { kind: 'lasso', corners, mode: op, start: started, view: viewport.stepView(), context: selectionContext() }
-      showLassoCount(viewport.applyLasso(path, op))
+      showLassoCount(viewport.applyLasso(path, op, notifyProtectedSkipped))
       recordSelection(previous, LASSO_NAMES[op], draft)
     },
     change: ({ tool, shape, corners, op, rectangle }) => selection.set({ tool, rectangleTool: tool && shape === 'rectangle', corners, op, rectangle }),
@@ -420,7 +494,7 @@ try {
     },
     paint: (mask, op) => viewport.paintStroke(mask, op),
     end: (mask, op, stroke) => {
-      showLassoCount(viewport.endStroke(mask, op))
+      showLassoCount(viewport.endStroke(mask, op, notifyProtectedSkipped))
       const draft: StepDraft = { kind: 'brush', dabs: stroke.dabs, mode: op, start: stroke.started, ...strokeView }
       // Without the selection the stroke began with, its points can't be told apart from
       // earlier steps', so the change is recorded as unexplained rather than as the brush's.
@@ -495,6 +569,12 @@ try {
     event.preventDefault()
   })
   focusButton.addEventListener('click', cycleFocus)
+  selectStrayPartsButton.addEventListener('click', selectStrayParts)
+  nextStrayPartButton.addEventListener('click', selectNextStrayPart)
+  selectOrphansButton.addEventListener('click', selectOrphans)
+  stemButton.addEventListener('click', () => fixStems(0))
+  stemOtherButton.addEventListener('click', () => fixStems(1))
+  crownButton.addEventListener('click', selectCrown)
   element('neighbour-list').addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
     if (!row || !activeEdits) return
@@ -587,13 +667,24 @@ try {
     if (row) chooseClass(Number(row.dataset.group), event.shiftKey)
   })
   editClassesButton.addEventListener('click', editClasses)
-  actionBar.addEventListener('click', event => {
-    const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
-    if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
-  })
+  for (const bar of [actionBar, touchBar]) {
+    bar.addEventListener('click', event => {
+      const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
+      if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
+    })
+  }
   previousTreeButton.addEventListener('click', () => stepReview(-1))
   nextTreeButton.addEventListener('click', () => stepReview(1))
   markReviewedButton.addEventListener('click', markReviewed)
+  protectReviewedButton.addEventListener('click', toggleProtectReviewed)
+  strayFirstButton.addEventListener('click', toggleStrayFirst)
+  reviewList.addEventListener('pointerenter', () => { reviewListHeld = true })
+  reviewList.addEventListener('pointerleave', () => {
+    reviewListHeld = false
+    if (!reviewListStale) return
+    reviewListStale = false
+    renderReview()
+  })
   reviewList.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
     if (!row || row.disabled) return
@@ -730,6 +821,11 @@ function report(error: unknown) {
 
 function notify(message: string) {
   toasts.show(message)
+}
+
+function notifyProtectedSkipped(count: number) {
+  toasts.show(counts.format(count) + (count === 1 ? ' point' : ' points') + ' of reviewed instances left out',
+    { kind: 'protect-reviewed' })
 }
 
 function warn(message: string) {
@@ -1278,6 +1374,10 @@ function renderUi() {
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
   focusButton.hidden = mode !== 'instances'
+  renderStrayParts()
+  renderOrphans()
+  renderStemCheck()
+  renderCrownCheck()
   // While a move waits for its destination, the other instances keep their colors, so the target can be told apart.
   viewport.setDimOthers(!moveSelection)
   // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
@@ -1285,7 +1385,7 @@ function renderUi() {
   editClassesButton.disabled = busy || !activeEdits
   renderNoInstanceField()
   reviewControls()
-  renderActionBar(actionBar, actionModel())
+  renderActionBar(actionBar, actionModel(), touchBar)
   renderHint()
 }
 
@@ -1318,6 +1418,16 @@ function actionModel(): ActionBarModel {
         color: (edits.instances.get(group)?.color ?? GREY) as [number, number, number],
         key: String(index + 1),
       })),
+      touching: touchingSelection()?.touches.flatMap(({ group, touching }) => {
+        const instance = edits.instances.get(group)
+        if (!instance) return []
+        const neighbour = neighbours.slice(0, NEIGHBOUR_KEYS).findIndex(entry => entry.group === group)
+        return [{
+          group, label: instance.label, color: (instance.color ?? GREY) as [number, number, number],
+          touching, of: selectedCount(), reach: TOUCH_REACH, about: touchSearch?.result?.sampled,
+          key: neighbour < 0 ? undefined : String(neighbour + 1),
+        }]
+      }),
     }
   }
   if (mode === 'instances' && activeGroup) {
@@ -1325,6 +1435,49 @@ function actionModel(): ActionBarModel {
     if (label !== undefined) return { kind: 'instance', label, count: groupCount(edits, activeGroup) }
   }
   return { kind: 'hidden' }
+}
+
+/**
+ * The instances that touch the selection, once the search for the current selection and labels
+ * is done; until then none. Starts the search when either changed.
+ */
+function touchingSelection() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  if (mode !== 'instances' || !edits || !positions || !cloud || activeField === undefined || !selectedCount()) {
+    stopTouchSearch()
+    return undefined
+  }
+  const key = [cloud.id, activeField, viewport.selectionRevision, editRevision].join(':')
+  if (touchSearch?.key === key) return touchSearch.result
+  stopTouchSearch()
+  const controller = new AbortController()
+  const search = { key, controller, timer: 0, result: undefined as TouchingResult | undefined }
+  const start = () => {
+    if (controller.signal.aborted) return
+    // A stroke still changes the selection: wait for it to end.
+    if (brush.active || drafting()) {
+      search.timer = window.setTimeout(start, TOUCH_DELAY)
+      return
+    }
+    void findTouching(positions, edits.groups, viewport.lassoSelection(), controller.signal).then(result => {
+      if (controller.signal.aborted || touchSearch !== search) return
+      search.result = result
+      renderActionBar(actionBar, actionModel(), touchBar)
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }
+  search.timer = window.setTimeout(start, TOUCH_DELAY)
+  touchSearch = search
+  return undefined
+}
+
+function stopTouchSearch() {
+  if (!touchSearch) return
+  touchSearch.controller.abort()
+  window.clearTimeout(touchSearch.timer)
+  touchSearch = undefined
 }
 
 /** What the selection is made of, for the action bar. */
@@ -1613,8 +1766,13 @@ function updateVisibility() {
     const box = boxOf(instanceBoxes!, focusTarget)
     const xyz = viewport.positions!
     const touching = box && focusMode === 'neighbours' ? neighbourhoodOf(focusTarget) : undefined
+    // Points with no instance that likely belong to the instance (renderOrphans) show with it,
+    // whatever their distance, so a stem section left unassigned shows whole.
+    const orphans = orphanCache?.group === focusTarget ? orphanCache.result?.points : undefined
+    const kept = orphans?.length ? new Uint8Array(states.length) : undefined
+    if (kept) for (const point of orphans!) kept[point] = 1
     for (let point = 0; point < states.length; point++) {
-      if (states[point] === HIDDEN) continue
+      if (states[point] === HIDDEN || kept?.[point]) continue
       const visible = focusVisible(focusMode, instances![point], focusTarget, touching?.shown, () => !!touching?.touches(point))
       if (!visible) states[point] = HIDDEN
     }
@@ -1778,6 +1936,561 @@ function renderNeighbourAction() {
       : selected ? 'Move the ' + counts.format(selected) + ' selected points to instance ' + label + ' (Shift+click also commits)'
         : 'Show instance ' + label + '; with a selection, a click moves it there'
   }
+}
+
+function canSelectStrayParts() {
+  return !!strayCache?.result?.count && !opening && !pending() && !drafting() && !brush.active
+    && !moveSelection && !extending && !cutting
+}
+
+/**
+ * Search only for the focused instance, and restart when its labels change. The parts are
+ * those of the whole instance, as in the review list, whatever is hidden or outside the
+ * area; the row says how many of their points are in view when not all are.
+ */
+function renderStrayParts() {
+  const edits = activeEdits
+  const group = activeGroup
+  const positions = viewport.positions
+  if (mode !== 'instances' || opening || !group || !edits || !positions) {
+    strayCache?.controller.abort()
+    strayCache = undefined
+    strayPartsRow.hidden = true
+    return
+  }
+  const key = group + ':' + editRevision
+  if (strayCache?.key !== key || strayCache.edits !== edits) {
+    strayCache?.controller.abort()
+    const cache: StraySearch = { key, edits, controller: new AbortController() }
+    strayCache = cache
+    const { signal } = cache.controller
+    void findStrayParts(positions, edits.groups, group, () => true, signal).then(result => {
+      if (signal.aborted) return
+      cache.result = result
+      renderStrayParts()
+    }).catch(error => {
+      if (!signal.aborted) report(error)
+    })
+  }
+  const result = strayCache.result
+  strayPartsRow.hidden = !result?.count
+  selectStrayPartsButton.disabled = !canSelectStrayParts()
+  // With several parts, a button takes them one at a time and names the part it takes next.
+  nextStrayPartButton.hidden = !result || result.count < 2
+  nextStrayPartButton.disabled = !canSelectStrayParts()
+  if (result && result.count >= 2) {
+    const next = nextStrayPart(strayCache)
+    const size = result.starts[next + 1] - result.starts[next]
+    nextStrayPartButton.textContent = 'Part ' + (next + 1) + ' of ' + counts.format(result.count) + ' ›'
+    nextStrayPartButton.title = 'Select stray part ' + (next + 1) + ' alone (' + counts.format(size) + (size === 1 ? ' point' : ' points')
+      + ', the parts go largest first) and frame it with its surroundings, so the row above the bar names the instances it touches'
+  }
+  if (result?.count) {
+    const inView = strayPointsInView().length
+    strayPartsCount.textContent = counts.format(result.count) + (result.count === 1 ? ' stray part' : ' stray parts')
+      + ' · ' + counts.format(result.points.length) + (result.points.length === 1 ? ' point' : ' points')
+      + (inView < result.points.length ? ' · ' + counts.format(inView) + ' in view' : '')
+  }
+}
+
+/** The stray points of the focused instance that can be selected now: not hidden, in the slice and the area. */
+function strayPointsInView() {
+  const cache = strayCache
+  if (!cache?.result) return new Uint32Array(0)
+  const revision = viewport.selectabilityRevision
+  if (cache.inView?.revision !== revision) {
+    const points = cache.result.points.filter(point => viewport.canSelect(point))
+    cache.inView = { revision, points }
+  }
+  return cache.inView.points
+}
+
+function selectStrayParts() {
+  const result = strayCache?.result
+  const label = activeEdits?.instances.get(activeGroup)?.label
+  if (!result || label === undefined || !canSelectStrayParts()) return
+  pickRequest++
+  segmenter?.finish()
+  const previous = selectionNow()
+  const points = strayPointsInView()
+  const hidden = result.points.length - points.length
+  if (!points.length) {
+    notify('None of the ' + counts.format(result.points.length) + ' stray points is in view: they are hidden '
+      + 'or outside the area.')
+    return
+  }
+  const draft: StepDraft = {
+    kind: 'other', reason: 'stray parts of instance ' + label + ' (' + STRAY_GAP + ' m gap)',
+    mode: 'replace', start: Date.now(),
+  }
+  showLassoCount(viewport.setSelection(points))
+  recordSelection(previous, 'Selected stray parts', draft)
+  if (hidden) notify('Selected the ' + counts.format(points.length) + ' stray points in view; ' + counts.format(hidden)
+    + ' more are hidden or outside the area.')
+}
+
+/** The stray part `selectNextStrayPart` takes next: the first, or the one after the last it took. */
+function nextStrayPart(cache: StraySearch | undefined) {
+  const count = cache?.result?.count ?? 0
+  return cache?.part === undefined || !count ? 0 : (cache.part + 1) % count
+}
+
+/** Half the side of the smallest box a stray part is framed in, so its surroundings show too. */
+const STRAY_FRAME = 4
+
+/**
+ * Selects one stray part, the next one largest first, and frames it with its surroundings: a
+ * stray part may be the instance's own stem section below a gap or a piece of another tree, and
+ * the row above the bar then names the instances that part alone touches.
+ */
+function selectNextStrayPart() {
+  const cache = strayCache
+  const result = cache?.result
+  const label = activeEdits?.instances.get(activeGroup)?.label
+  if (!cache || !result?.count || label === undefined || !canSelectStrayParts()) return
+  const part = nextStrayPart(cache)
+  cache.part = part
+  const all = result.parts.subarray(result.starts[part], result.starts[part + 1])
+  const points = all.filter(point => viewport.canSelect(point))
+  const name = 'stray part ' + (part + 1) + ' of ' + counts.format(result.count)
+  if (!points.length) {
+    notify('The ' + counts.format(all.length) + ' points of ' + name + ' are hidden or outside the area.')
+    renderStrayParts()
+    return
+  }
+  pickRequest++
+  segmenter?.finish()
+  const previous = selectionNow()
+  const draft: StepDraft = {
+    kind: 'other', reason: name + ' of instance ' + label + ' (' + STRAY_GAP + ' m gap)',
+    mode: 'replace', start: Date.now(),
+  }
+  showLassoCount(viewport.setSelection(points))
+  recordSelection(previous, 'Selected ' + name, draft)
+  const box = viewport.selectionBox()
+  if (box) {
+    const min = [0, 1, 2].map(axis => Math.min(box.min[axis], (box.min[axis] + box.max[axis]) / 2 - STRAY_FRAME))
+    const max = [0, 1, 2].map(axis => Math.max(box.max[axis], (box.min[axis] + box.max[axis]) / 2 + STRAY_FRAME))
+    viewport.frameBox(min, max)
+  }
+  renderStrayParts()
+  if (points.length < all.length) notify('Selected the ' + counts.format(points.length) + ' points of ' + name + ' in view; '
+    + counts.format(all.length - points.length) + ' more are hidden or outside the area.')
+}
+
+function canSelectOrphans() {
+  return !!orphanCache?.result?.points.length && !opening && !pending() && !drafting() && !brush.active
+    && !moveSelection && !extending && !cutting
+}
+
+/**
+ * Points with no instance whose class is one of the instances' own classes (orphans.ts),
+ * connected to the focused instance: a stem section the model left unassigned looks like
+ * ground in Instances mode, so the row names it. Searched for the focused instance, and
+ * again when any labels change, since a class edit can make orphans too.
+ */
+function renderOrphans() {
+  const edits = activeEdits
+  const group = activeGroup
+  const positions = viewport.positions
+  const classes = pair
+  if (mode !== 'instances' || opening || !group || !edits || !positions || !classes
+    || edits.instances.get(group)?.label === undefined) {
+    orphanCache?.controller.abort()
+    orphanCache = undefined
+    orphanRow.hidden = true
+    return
+  }
+  const key = group + ':' + editRevision + ':' + activeField + ':' + classes.id
+  if (orphanCache?.key !== key) {
+    orphanCache?.controller.abort()
+    const cache: OrphanSearch = { key, group, controller: new AbortController() }
+    orphanCache = cache
+    const { signal } = cache.controller
+    const unassigned = unassignedGroups(edits)
+    void findOrphans(positions, edits.groups, group, unassigned, classes.groups, instanceClassFlags(edits, classes.groups, unassigned), signal).then(result => {
+      if (signal.aborted) return
+      cache.result = result
+      // The focus shows them, so they can be seen and selected.
+      if (result.points.length && instanceFocus() && focusTarget === group) updateVisibility()
+      else renderOrphans()
+    }).catch(error => {
+      if (!signal.aborted) report(error)
+    })
+  }
+  const result = orphanCache.result
+  const count = result?.points.length ?? 0
+  orphanRow.hidden = !count
+  selectOrphansButton.disabled = !canSelectOrphans()
+  if (!result || !count) return
+  const inView = orphansInView().length
+  const names = joinNames(result.classes.map(pairClassName))
+  orphanCount.textContent = 'No instance: ' + counts.format(count) + (count === 1 ? ' point' : ' points') + ' of ' + names
+    + (inView < count ? ' · ' + counts.format(inView) + ' in view' : '')
+  orphanRow.title = 'Points of ' + names + ' that belong to no instance touch this one (' + ORPHAN_GAP
+    + ' m cubes). Most of these classes\' points belong to an instance, so these likely belong to this one.'
+}
+
+/** The classes of instance points in the paired class field (orphans.ts), counted once per labels. */
+function instanceClassFlags(edits: InstanceEdits, classGroups: Uint32Array, unassigned: Uint8Array) {
+  const key = editRevision + ':' + activeField + ':' + pair?.id
+  if (instanceClassCache?.key !== key) instanceClassCache = { key, flags: instanceClasses(classGroups, edits.groups, unassigned) }
+  return instanceClassCache.flags
+}
+
+/**
+ * The points with no instance next to every instance, once the search for the current labels
+ * is done, as the review list marks them. Starts a moment after the labels last changed.
+ */
+function updateInstanceOrphans() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  const classes = pair
+  if (mode !== 'instances' || !edits || !positions || activeField === undefined || !cloud || !classes) return
+  const field = cloud.id + ':' + activeField + ':' + classes.id
+  const key = field + ':' + editRevision
+  if (instanceOrphans?.key === key) return instanceOrphans.result
+  const previous = instanceOrphans
+  previous?.controller.abort()
+  window.clearTimeout(previous?.timer)
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => {
+    const unassigned = unassignedGroups(edits)
+    const flags = instanceClassFlags(edits, classes.groups, unassigned)
+    const orphan = new Uint8Array(edits.groups.length)
+    for (let point = 0; point < orphan.length; point++) {
+      if (flags[classes.groups[point]] && (unassigned[edits.groups[point]] ?? 1)) orphan[point] = 1
+    }
+    void findOrphansPerInstance(positions, edits.groups, orphan, unassigned, controller.signal).then(result => {
+      if (controller.signal.aborted || instanceOrphans?.controller !== controller) return
+      instanceOrphans.result = new Map(result.map(entry => [entry.group, entry]))
+      renderReview()
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }, 800)
+  // Until the new search is done, the last result stays, so the markers don't flicker after each edit.
+  instanceOrphans = { field, key, controller, timer, result: previous?.field === field ? previous.result : undefined }
+  return instanceOrphans.result
+}
+
+/**
+ * The instances with no stem near the ground, or two and more (stems.ts), once the search for
+ * the current labels is done. It runs over the whole plot a moment after the labels last
+ * changed, for the review list and for the instance in focus.
+ */
+function updateInstanceStems() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  if (mode !== 'instances' || !edits || !positions || activeField === undefined || !cloud) return
+  const plot = cloud.id
+  const field = plot + ':' + activeField
+  const key = field + ':' + editRevision
+  if (instanceStems?.key === key) return instanceStems.result
+  const previous = instanceStems
+  previous?.controller.abort()
+  window.clearTimeout(previous?.timer)
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => {
+    const heights = groundHeights?.plot === plot ? groundHeights.heights : undefined
+    void findStems(positions, heights, edits.groups, unassignedGroups(edits), controller.signal).then(result => {
+      groundHeights = { plot, heights: result.heights }
+      if (controller.signal.aborted || instanceStems?.controller !== controller) return
+      instanceStems.result = new Map(result.stems.map(entry => [entry.group, entry]))
+      instanceStems.crowns = new Map(result.crowns.map(entry => [entry.group, entry]))
+      instanceStems.found = key
+      renderReview()
+      renderStemCheck()
+      renderCrownCheck()
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }, 800)
+  // Until the new search is done, the last result stays, so the markers don't flicker after each edit.
+  const same = previous?.field === field
+  instanceStems = { field, key, controller, timer, result: same ? previous.result : undefined, crowns: same ? previous.crowns : undefined }
+  return instanceStems.result
+}
+
+/**
+ * While the stem and crown checks run again after an edit, their rows in Neighbours still show
+ * what they found before it: they say so, and their buttons wait, as the edit may have fixed it.
+ */
+function markChecking(row: HTMLElement, text: HTMLElement, buttons: readonly HTMLButtonElement[]) {
+  const checking = !row.hidden && instanceStems?.found !== instanceStems?.key
+  row.dataset.checking = String(checking)
+  if (!checking) return
+  text.textContent += ' · checking again after the edit…'
+  for (const button of buttons) button.disabled = true
+}
+
+/** The instances with a crown piece in another tree's space (crowns.ts), from the same search as the stems. */
+function updateInstanceCrowns() {
+  updateInstanceStems()
+  return instanceStems?.crowns
+}
+
+/**
+ * The crown piece of a group, unless most of its points have left the group since the search,
+ * so the marks go as soon as the piece is moved rather than when the next search ends.
+ */
+function crownOf(crowns: Map<number, GroupCrown> | undefined, group: number) {
+  const found = crowns?.get(group)
+  const groups = activeEdits?.groups
+  if (!found || !groups) return
+  let left = 0
+  for (const point of found.points) if (groups[point] === group) left++
+  return left * 2 > found.points.length ? found : undefined
+}
+
+/** The crown piece of the instance in focus in another tree's space, if any. */
+function focusedCrown() {
+  const edits = activeEdits
+  const group = activeGroup
+  if (mode !== 'instances' || opening || !edits || !group || edits.instances.get(group)?.label === undefined) return
+  return crownOf(updateInstanceCrowns(), group)
+}
+
+/** The points of the crown piece still in the instance in focus that can be selected now. */
+function crownPointsInView(found: GroupCrown) {
+  const groups = activeEdits?.groups
+  if (!groups) return new Uint32Array(0)
+  return Uint32Array.from(found.points.filter(point => groups[point] === found.group && viewport.canSelect(point)))
+}
+
+function canSelectCrown() {
+  return !!focusedCrown() && !pending() && !drafting() && !brush.active && !moveSelection && !extending && !cutting
+}
+
+/**
+ * Neighbours names the instance in whose space a piece of the focused instance's crown stands,
+ * and offers to select that piece: the check finds most of it but not all, and at times a
+ * branch of the instance's own, so the row asks to look before moving it.
+ */
+function renderCrownCheck() {
+  renderCrownRow()
+  markChecking(crownRow, crownText, [crownButton])
+}
+
+function renderCrownRow() {
+  const found = focusedCrown()
+  const edits = activeEdits
+  const to = found && edits?.instances.get(found.to)?.label
+  crownRow.hidden = !found || to === undefined
+  if (!found || to === undefined) return
+  crownText.textContent = counts.format(found.points.length) + ' crown points stand nearer the stem of instance ' + to
+    + ': they may belong to it'
+  crownRow.title = 'A piece of the crown, ' + counts.format(found.cubes) + ' cubes of ' + CROWN_CUBE + ' m, lies nearer instance '
+    + to + '\'s stem than its own, for trees of their heights. Select it, check it, then Move to… (M) ' + to + '.'
+  crownButton.disabled = !canSelectCrown()
+}
+
+function selectCrown() {
+  const found = focusedCrown()
+  const edits = activeEdits
+  const to = found && edits?.instances.get(found.to)?.label
+  const label = edits?.instances.get(activeGroup)?.label
+  if (!found || !edits || to === undefined || label === undefined || !canSelectCrown()) return
+  pickRequest++
+  segmenter?.finish()
+  const previous = selectionNow()
+  const left = found.points.filter(point => edits.groups[point] === found.group).length
+  if (!left) {
+    notify('These crown points no longer belong to instance ' + label + '.')
+    return
+  }
+  const shown = showPair(found.group, found.to, found.stem, found.toStem, previous)
+  const points = crownPointsInView(found)
+  const hidden = left - points.length
+  if (!points.length) {
+    notify('None of the ' + counts.format(left) + ' crown points is in view: they are hidden or outside the area.')
+    return
+  }
+  const draft: StepDraft = {
+    kind: 'other', reason: 'crown points of instance ' + label + ' nearer the stem of instance ' + to,
+    mode: 'replace', start: Date.now(),
+  }
+  showLassoCount(viewport.setSelection(points))
+  recordSelection(previous, 'Selected crown points', draft)
+  notify('Selected ' + counts.format(points.length) + ' crown points'
+    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden or outside the area' : '')
+    + '. Check them, then Move to… (M) instance ' + to + '.'
+    + (shown ? ' Instances ' + label + ' and ' + to + ' are shown alone, side by side; A shows the whole plot.' : ''))
+}
+
+/**
+ * Shows two instances alone, side by side, to check what goes from one to the other: an area of
+ * their points (A shows the whole plot again, Ctrl+Z too) and the camera looking across the line
+ * between their stems, so neither stands behind the other. Whether the area changed.
+ */
+function showPair(group: number, other: number, stem: readonly number[], otherStem: readonly number[], selection: Uint32Array) {
+  const edits = activeEdits
+  if (!edits || !cloud) return false
+  let count = 0
+  for (const value of edits.groups) if (value === group || value === other) count++
+  const points = new Uint32Array(count)
+  count = 0
+  for (let point = 0; point < edits.groups.length; point++) {
+    if (edits.groups[point] === group || edits.groups[point] === other) points[count++] = point
+  }
+  const label = edits.instances.get(group)?.label, otherLabel = edits.instances.get(other)?.label
+  const changed = !scope || !sameSelection(points, scope.points)
+  if (changed) {
+    changeArea(points, 'Isolated instances ' + label + ' and ' + otherLabel + ' · ' + counts.format(points.length) + ' points',
+      selection, selection, false)
+  }
+  // Both must show: Neighbours focus hides the other instance when it doesn't touch this one,
+  // and inside their area the two are all there is anyway.
+  if (instanceFocus()) setFocus(neighbourhoodOf(group)?.shown?.[other] === 1 ? 'neighbours' : 'normal', group)
+  if (!instanceBoxes) computeInstanceBoxes()
+  const a = boxOf(instanceBoxes!, group), b = boxOf(instanceBoxes!, other)
+  if (a && b) {
+    viewport.frameAcross(a.min.map((value, axis) => Math.min(value, b.min[axis])), a.max.map((value, axis) => Math.max(value, b.max[axis])), stem, otherStem)
+  }
+  return changed
+}
+
+/** The stem check of the instance in focus, when its stems look wrong. */
+function focusedStems() {
+  const edits = activeEdits
+  const group = activeGroup
+  if (mode !== 'instances' || opening || !edits || !group || edits.instances.get(group)?.label === undefined) return
+  return updateInstanceStems()?.get(group)
+}
+
+function canMergeBelow() {
+  return mode === 'instances' && !!activeEdits && !!activeGroup && !opening && !pending() && !brush.active
+    && !moveSelection && !drafting()
+}
+
+/**
+ * Neighbours names an instance with two stems near the ground, which may be two trees; or one
+ * with no stem, and the instance whose stem stands below it, to merge into.
+ */
+function renderStemCheck() {
+  renderStemRow()
+  markChecking(stemRow, stemText, [stemButton, stemOtherButton])
+}
+
+function renderStemRow() {
+  const found = focusedStems()
+  const edits = activeEdits
+  stemRow.hidden = !found
+  stemOtherButton.hidden = true
+  if (!found || !edits) return
+  if (found.stems >= 2) {
+    stemText.textContent = found.stems + ' stems near the ground: this may be ' + found.stems + ' trees'
+    stemRow.title = 'Columns of points rise from 0.5 to 3 m above the ground in ' + found.stems + ' places apart. '
+      + 'To split them, select the points of one tree and press N (New instance).'
+    stemButton.hidden = true
+    return
+  }
+  const below = found.below === undefined ? undefined : edits.instances.get(found.below)?.label
+  const maybe = (found.maybe ?? []).map(group => edits.instances.get(group)?.label)
+  stemRow.title = 'No column of points rises from 0.5 to 3 m above the ground: this may be the top of a tree whose stem '
+    + 'belongs to another instance, or a tree whose stem has no instance.'
+  if (found.grounded) {
+    stemText.textContent = 'No stem near the ground, though its points reach down to it: a section of its stem may be in another instance or in none'
+    stemRow.title = 'No column of points rises from 0.5 to 3 m above the ground, but the instance reaches the ground, so it is '
+      + 'not the top of another tree. Look for its stem section among the neighbours or the points with no instance.'
+    stemButton.hidden = true
+  } else if (below !== undefined) {
+    stemText.textContent = 'No stem near the ground; below it stands the stem of instance ' + below
+    stemButton.textContent = 'Merge into ' + below
+    stemButton.title = mergeTitle(below)
+    stemButton.hidden = false
+    stemButton.disabled = !canMergeBelow()
+  } else if (maybe.length === 2 && maybe.every(label => label !== undefined)) {
+    // The nearest stem and the instance it touches most differ; the nearest stem is right more often.
+    stemText.textContent = 'No stem near the ground; this may be the top of instance ' + maybe[0] + ' (nearest stem) or '
+      + maybe[1] + ' (touches it most)'
+    stemRow.title += ' The stem nearest its middle and the instance touching its lowest points differ: look at both before you merge.'
+    for (const [button, label] of [[stemButton, maybe[0]], [stemOtherButton, maybe[1]]] as const) {
+      button.textContent = 'Merge into ' + label
+      button.title = mergeTitle(label!)
+      button.hidden = false
+      button.disabled = !canMergeBelow()
+    }
+  } else {
+    stemText.textContent = 'No stem near the ground' + (found.below !== undefined ? '; the stem below has no instance' : '')
+    stemButton.hidden = true
+  }
+}
+
+function mergeTitle(label: string) {
+  return 'Move all points of this instance to instance ' + label + ', if this is the top of that tree (Undo takes it back)'
+}
+
+/** The buttons of the stem check: the merge into the instance below (`choice` picks one of the two it may be the top of). */
+function fixStems(choice: 0 | 1) {
+  const found = focusedStems()
+  if (!found || found.stems >= 2) return
+  const target = found.below ?? found.maybe?.[choice]
+  if (target === undefined || !activeEdits?.instances.get(target) || !canMergeBelow()) return
+  startMerge()
+  if (!moveSelection) return
+  finishMove(target)
+  // The tree it went into may stand mostly out of view, below the top that was in focus.
+  if (activeGroup === target) viewport.focusTree(target)
+}
+
+/** Flags per group of the edited field: 1 for the groups that hold no instance. */
+function unassignedGroups(edits: InstanceEdits) {
+  let highest = 0
+  for (const group of edits.instances.keys()) highest = Math.max(highest, group)
+  const flags = new Uint8Array(highest + 1).fill(1)
+  for (const [group, entry] of edits.instances) if (entry.label !== undefined) flags[group] = 0
+  return flags
+}
+
+/** The name of a class of the paired class field, by its group. */
+function pairClassName(group: number) {
+  const field = pair && cloud?.fields.find(entry => entry.id === pair!.id)
+  const label = pair?.labels.find(entry => entry.group === group)?.label
+  if (!field || !pair || label === undefined) return 'no class'
+  return resolveClasses(field.name, pair.labels.map(({ label, color }) => ({ label, color })), classLists.get(field.name), cloud?.classNames[field.name])
+    .find(entry => entry.value === label)?.name ?? 'class ' + label
+}
+
+/** "a", "a and b", "a, b and c". */
+function joinNames(names: string[]) {
+  return names.length < 2 ? names.join('') : names.slice(0, -1).join(', ') + ' and ' + names[names.length - 1]
+}
+
+/** The orphan points of the focused instance that can be selected now. */
+function orphansInView() {
+  const cache = orphanCache
+  if (!cache?.result) return new Uint32Array(0)
+  const revision = viewport.selectabilityRevision
+  if (cache.inView?.revision !== revision) {
+    cache.inView = { revision, points: cache.result.points.filter(point => viewport.canSelect(point)) }
+  }
+  return cache.inView.points
+}
+
+function selectOrphans() {
+  const result = orphanCache?.result
+  const label = activeEdits?.instances.get(activeGroup)?.label
+  if (!result || label === undefined || !canSelectOrphans()) return
+  pickRequest++
+  segmenter?.finish()
+  const previous = selectionNow()
+  const points = orphansInView()
+  const hidden = result.points.length - points.length
+  if (!points.length) {
+    notify('None of the ' + counts.format(result.points.length) + ' points with no instance is in view: they are hidden '
+      + 'or outside the area.')
+    return
+  }
+  const draft: StepDraft = {
+    kind: 'other', reason: 'points with no instance touching instance ' + label + ' (' + ORPHAN_GAP + ' m gap)',
+    mode: 'replace', start: Date.now(),
+  }
+  showLassoCount(viewport.setSelection(points))
+  recordSelection(previous, 'Selected points with no instance', draft)
+  notify('Selected ' + counts.format(points.length) + ' points with no instance'
+    + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden or outside the area' : '')
+    + '. Move to… (M) offers instance ' + label + ' first.')
 }
 
 /** Moves the selected points to an instance, as with Move to… and a click on it. */
@@ -2182,6 +2895,41 @@ function reviewControls() {
   nextTreeButton.disabled = busy || !reviewProgress || index >= reviewRows.length - 1
   // Without a selected instance, Space starts with the next one to review.
   markReviewedButton.disabled = busy || !reviewProgress || (index < 0 && !nextToReview())
+  protectReviewedButton.disabled = !canToggleProtectReviewed()
+  protectReviewedButton.setAttribute('aria-pressed', String(display.get().protectReviewed))
+}
+
+function toggleStrayFirst() {
+  display.set({ strayFirst: !display.get().strayFirst })
+  renderReview()
+}
+
+function canToggleProtectReviewed() {
+  return mode === 'instances' && !!reviewProgress && !opening && !pending() && !moveSelection && !drafting() && !brush?.active
+}
+
+function toggleProtectReviewed() {
+  if (!canToggleProtectReviewed()) return
+  display.set({ protectReviewed: !display.get().protectReviewed })
+  syncReviewProtection()
+  reviewControls()
+  renderStrayParts()
+  renderOrphans()
+}
+
+/** Maps reviewed labels in this field to a compact mask of the groups the viewer draws. */
+function syncReviewProtection() {
+  const reviewed = mode === 'instances' && display.get().protectReviewed ? reviewProgress?.reviewed : undefined
+  let mask: Uint8Array | undefined
+  if (reviewed?.size) {
+    const groups = reviewRows.filter(row => row.group !== activeGroup && reviewed.has(row.label))
+    if (groups.length) {
+      mask = new Uint8Array(groups.reduce((last, row) => Math.max(last, row.group), 0) + 1)
+      for (const { group } of groups) mask[group] = 1
+    }
+  }
+  const count = viewport.setProtectedGroups(mask, reviewed ? activeGroup : 0)
+  if (count !== selectedCount()) showLassoCount(count)
 }
 
 function resetReview() {
@@ -2190,6 +2938,7 @@ function resetReview() {
   reviewList.replaceChildren()
   element('review-status').textContent = ''
   element('review-progress').hidden = true
+  syncReviewProtection()
 }
 
 /**
@@ -2227,6 +2976,7 @@ function updateReviewRows(edits: InstanceEdits) {
 }
 
 function renderReview() {
+  syncReviewProtection()
   const progress = reviewProgress
   if (!progress) {
     renderUi()
@@ -2236,22 +2986,109 @@ function renderReview() {
   const items = document.createDocumentFragment()
   let selected: HTMLButtonElement | undefined
   let reviewed = 0
+  const parts = updateInstanceParts()
+  const orphans = updateInstanceOrphans()
+  const stems = updateInstanceStems()
+  const crowns = updateInstanceCrowns()
+  const strayFirst = display.get().strayFirst
+  strayFirstButton.setAttribute('aria-pressed', String(strayFirst))
+  // Sorted in place, so Space, Back and Skip follow the order shown.
+  // Points that belong elsewhere, and points with no instance that likely belong here.
+  const stray = (tree: ReviewTree) => {
+    const count = parts?.get(tree.group)?.stray ?? 0
+    const missing = orphans?.get(tree.group)?.points ?? 0
+    // Two trees in one, or a top without its stem: the whole instance needs fixing.
+    const whole = stems?.has(tree.group) ? tree.pointCount : 0
+    const crown = crownOf(crowns, tree.group)?.points.length ?? 0
+    return (count >= STRAY_SHOWN ? count : 0) + (missing >= STRAY_SHOWN ? missing : 0) + whole + crown
+  }
+  const order = strayFirst ? (a: ReviewTree, b: ReviewTree) => stray(b) - stray(a) || compareTreeIds(a, b) : compareTreeIds
+  reviewRows.sort(order)
+  if (reviewListHeld) {
+    // The marks change a moment after each edit, and Stray first would move the rows under the
+    // pointer, so a click would take another instance than it aimed at: while the pointer rests
+    // on the list, rows keep their places (new ones go last), and the new order shows when it leaves.
+    const shown = new Map<number, number>()
+    reviewList.querySelectorAll<HTMLButtonElement>('button[data-group]').forEach((row, index) => shown.set(Number(row.dataset.group), index))
+    const place = (tree: ReviewTree) => shown.get(tree.group) ?? Infinity
+    reviewRows.sort((a, b) => place(a) - place(b) || order(a, b))
+    reviewListStale = true
+  }
   for (const tree of reviewRows) {
     const item = document.createElement('li')
     const button = document.createElement('button')
     const label = document.createElement('span')
     const detail = document.createElement('span')
     const done = progress.reviewed.has(tree.label)
+    const found = parts?.get(tree.group)
+    const split = found && found.stray >= STRAY_SHOWN ? found : undefined
+    const loose = orphans?.get(tree.group)
+    const missing = loose && loose.points >= STRAY_SHOWN ? loose : undefined
+    const stemCheck = stems?.get(tree.group)
+    const crown = crownOf(crowns, tree.group)
+    const crownTo = crown && activeEdits?.instances.get(crown.to)?.label
     if (done) reviewed++
     button.type = 'button'
     button.dataset.group = String(tree.group)
     button.dataset.label = tree.label
     button.setAttribute('aria-current', String(tree.group === activeGroup))
-    button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, ' + (done ? 'reviewed' : 'not reviewed'))
+    button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, '
+      + (split ? counts.format(split.stray) + (split.stray === 1 ? ' stray point, ' : ' stray points, ') : '')
+      + (missing ? counts.format(missing.points) + ' points with no instance next to it, ' : '')
+      + (stemCheck ? (stemCheck.stems ? stemCheck.stems + ' stems near the ground, ' : 'no stem near the ground, ') : '')
+      + (crownTo !== undefined ? 'part of the crown may belong to instance ' + crownTo + ', ' : '')
+      + (done ? 'reviewed' : 'not reviewed'))
     if (tree.group === activeGroup) selected = button
-    label.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
+    const name = document.createElement('span')
+    name.className = 'review-name'
+    name.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
+    label.append(name)
     detail.className = 'muted'
     detail.textContent = counts.format(tree.pointCount)
+    if (split) {
+      const marker = document.createElement('span')
+      marker.className = 'review-parts'
+      // A few lone points are common; a chunk of another tree is what needs fixing.
+      if (split.stray < STRAY_MARKED) marker.dataset.minor = 'true'
+      marker.textContent = counts.format(split.stray) + ' stray'
+      marker.title = (split.parts - 1) + (split.parts === 2 ? ' stray part' : ' stray parts') + ', '
+        + counts.format(split.stray) + (split.stray === 1 ? ' point' : ' points') + ' outside the largest connected part ('
+        + STRAY_GAP + ' m cubes). ' + (split.stray < STRAY_MARKED
+        ? 'Grey: fewer than ' + STRAY_MARKED + ' points, often a few lone points of the tree itself.'
+        : 'Orange: ' + STRAY_MARKED + ' points or more, which may be a piece of another tree, or the tree\u2019s own stem below a gap.')
+        + ' Select the instance, then Select stray parts or take the parts one at a time.'
+      label.append(marker)
+    }
+    if (missing) {
+      const marker = document.createElement('span')
+      marker.className = 'review-parts'
+      marker.dataset.kind = 'missing'
+      if (missing.points < STRAY_MARKED) marker.dataset.minor = 'true'
+      marker.textContent = '+' + counts.format(missing.points)
+      marker.title = counts.format(missing.points) + (missing.points === 1 ? ' point' : ' points') + ' of stem, branches or another class of instance points have no instance and likely belong to this one: they continue it, or touch it most ('
+        + (missing.parts === 1 ? '1 part' : missing.parts + ' parts') + ').' + (missing.points < STRAY_MARKED ? ' Grey: fewer than ' + STRAY_MARKED + ' points.' : '')
+        + ' Select the instance, then Select under No instance in Neighbours.'
+      label.append(marker)
+    }
+    if (stemCheck) {
+      const marker = document.createElement('span')
+      marker.className = 'review-parts'
+      marker.dataset.kind = 'stems'
+      marker.textContent = stemCheck.stems ? stemCheck.stems + ' stems' : 'no stem'
+      marker.title = stemCheck.stems
+        ? stemCheck.stems + ' stems near the ground (0.5 to 3 m): this may be ' + stemCheck.stems + ' trees. Select the points of one and press N to make them a new instance.'
+        : 'No stem near the ground (0.5 to 3 m): this may be the top of a tree whose stem is in another instance, or a tree whose stem has no instance. Select the instance to see what stands below.'
+      label.append(marker)
+    }
+    if (crown && crownTo !== undefined) {
+      const marker = document.createElement('span')
+      marker.className = 'review-parts'
+      marker.dataset.kind = 'crown'
+      marker.textContent = 'part of ' + crownTo + '?'
+      marker.title = counts.format(crown.points.length) + ' crown points stand nearer the stem of instance ' + crownTo
+        + ' than their own: they may belong to it. Select the instance, then Select in Neighbours.'
+      label.append(marker)
+    }
     button.append(label, detail)
     item.append(button)
     items.append(item)
@@ -2277,6 +3114,35 @@ function renderReview() {
   element('review-progress-text').textContent = counts.format(reviewed) + ' / ' + counts.format(total) + ' reviewed'
   element('review-progress-bar').style.width = (total ? reviewed / total * 100 : 0) + '%'
   renderUi()
+}
+
+/**
+ * The parts of every instance that falls apart, once the search for the current labels is done.
+ * Starts the search a moment after the labels last changed, so a run of edits searches once.
+ */
+function updateInstanceParts() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  if (mode !== 'instances' || !edits || !positions || activeField === undefined || !cloud) return
+  const field = cloud.id + ':' + activeField
+  const key = field + ':' + editRevision
+  if (instanceParts?.key === key) return instanceParts.result
+  const previous = instanceParts
+  previous?.controller.abort()
+  window.clearTimeout(previous?.timer)
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => {
+    void findPartsPerInstance(positions, edits.groups, controller.signal).then(result => {
+      if (controller.signal.aborted || instanceParts?.controller !== controller) return
+      instanceParts.result = new Map(result.map(entry => [entry.group, entry]))
+      renderReview()
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }, 800)
+  // Until the new search is done, the last result stays, so the markers don't flicker after each edit.
+  instanceParts = { field, key, controller, timer, result: previous?.field === field ? previous.result : undefined }
+  return instanceParts.result
 }
 
 function focusReviewTree(group: number) {
@@ -3076,6 +3942,11 @@ function startMove(quick = false) {
 function startMerge(quick = false) {
   const edits = activeEdits
   if (!edits || !activeGroup || mode !== 'instances') return
+  const label = edits.instances.get(activeGroup)!.label
+  if (display.get().protectReviewed && reviewProgress?.reviewed.has(label)) {
+    notify('Instance ' + label + ' is reviewed. Turn off Protect reviewed to merge it.')
+    return
+  }
   const points = new Uint32Array(edits.count(activeGroup))
   let count = 0
   // Only the part of the instance in scope moves; context can't be edited.
@@ -3088,7 +3959,7 @@ function startMerge(quick = false) {
   pickRequest++
   moveSelection = points.subarray(0, count)
   moveMerges = true
-  stepsOf.set(moveSelection, single({ kind: 'instance', field: activeField!, label: String(edits.instances.get(activeGroup)!.label), mode: 'replace', start: Date.now() }, moveSelection))
+  stepsOf.set(moveSelection, single({ kind: 'instance', field: activeField!, label, mode: 'replace', start: Date.now() }, moveSelection))
   quickMove = quick
   renderUi()
 }
@@ -3148,6 +4019,7 @@ function afterChanges(changes: readonly FieldChange[]) {
     if (reviewProgress) updateReviewRows(edits)
     if (mode === 'semantic') renderClasses(edits)
     viewport.setGroups(edits.groups)
+    syncReviewProtection()
     refreshLabelColors()
     if (mode === 'instances' && instanceBoxes) computeInstanceBoxes()
   }
@@ -3302,6 +4174,7 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
     const group = edits.groups[point]
     const label = group ? edits.instances.get(group)?.label : undefined
     if (label === undefined) return void notify('This point has no ' + what + '.')
+    if (viewport.isProtected(point)) return void notify('Instance ' + label + ' is reviewed and was left out of the selection.')
     const previous = selectionNow()
     lastWand = applyWand(edits, field, point, op, previous, start) && op === 'replace' ? { edits, field, point, result: selectionNow() } : undefined
     renderUi()
@@ -3939,6 +4812,8 @@ async function updateInstanceField(keepStatus = false) {
     if (serial !== groupRequest) return
     activeField = Number(field)
     activeEdits = edits
+    // Labels loaded again, as after Discard all edits or a reload, start the checks afresh.
+    editRevision++
     viewport.setGroups(edits.groups)
     useEditing(editingFor(activeField))
     if (semantic) {
@@ -3949,13 +4824,13 @@ async function updateInstanceField(keepStatus = false) {
     if (labelsOption) labelsOption.disabled = false
     if (preferLabels) color.value = 'labels'
     refreshLabelColors()
+    if (!semantic) openReview(reviewByField.get(activeField))
     await updateColors()
     await loadPair(dataset, serial)
     if (serial === groupRequest) updateVisibility()
     if (serial !== groupRequest) return
     renderUi()
     if (!opening) status(note, noteIsError)
-    if (!semantic) openReview(reviewByField.get(activeField))
   } catch (error) {
     if (serial !== groupRequest) return
     instanceField.value = ''
@@ -3995,6 +4870,8 @@ async function loadPair(dataset: Cloud, serial: number) {
     // The same groups as the field's labels, so undo and redo keep them current.
     pair = { id, groups: edits.groups, labels: table.labels }
     renderClassToggles()
+    renderOrphans()
+    if (reviewProgress) renderReview()
     if (hiddenSet()?.size) updateVisibility()
   } catch (error) {
     if (serial === groupRequest) warn('Could not load the classes for hiding: '
@@ -4344,6 +5221,8 @@ function registerCommands() {
     { id: 'finish-polygon', keys: ['Enter'], label: 'Finish the polygon', enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
     { id: 'remove-corner', keys: ['Backspace'], help: { text: 'Lasso: remove the last corner' }, enabled: drafting, run: () => lasso.removeLastCorner() },
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
+    { id: 'protect-reviewed', keys: [], label: 'Protect reviewed instances on / off', enabled: canToggleProtectReviewed, run: toggleProtectReviewed },
+    { id: 'stray-first', keys: [], label: 'Review: list instances with stray parts first, on / off', enabled: () => mode === 'instances' && !!reviewProgress, run: toggleStrayFirst },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
     { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled && !brush.active, run: () => void changeHistory('undo') },
@@ -4370,6 +5249,13 @@ function registerCommands() {
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || isolatesInstance()) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
+    { id: 'select-stray-parts', keys: [], label: 'Select the stray parts of the instance', enabled: canSelectStrayParts, run: selectStrayParts },
+    {
+      id: 'select-next-stray-part', keys: [], label: 'Select the next stray part of the instance alone',
+      enabled: () => canSelectStrayParts() && (strayCache?.result?.count ?? 0) >= 2, run: selectNextStrayPart,
+    },
+    { id: 'select-orphan-points', keys: [], label: 'Select the points with no instance that touch the instance (stem, branches…)', enabled: canSelectOrphans, run: selectOrphans },
+    { id: 'select-crown-piece', keys: [], label: 'Select the crown points that stand nearer another instance\'s stem', enabled: canSelectCrown, run: selectCrown },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
     { id: 'peek', keys: ['v'], label: 'Peek: hold to see the colors under the selection', enabled: () => selectedCount() > 0 && !peeking, run: () => setPeek(true) },
     { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },

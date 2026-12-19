@@ -16,6 +16,10 @@ export type DisplaySettings = {
   ssaoRadius: number
   /** How much of their color points outside an isolation keep, from 0 (not drawn) to 1. */
   contextStrength: number
+  /** Excludes reviewed instances outside the current focus from selection. */
+  protectReviewed: boolean
+  /** Lists the instances that fall apart first in the review, most stray points first. */
+  strayFirst: boolean
 }
 
 /** Smallest and largest point size, in CSS pixels, and the step between sizes. */
@@ -29,7 +33,8 @@ export const MAX_SSAO_STRENGTH = 3
 export const MIN_SSAO_RADIUS = 0.1
 export const MAX_SSAO_RADIUS = 3
 export const DEFAULT_DISPLAY: DisplaySettings = {
-  pointSize: 3, edl: false, edlStrength: 1, ssao: false, ssaoStrength: 1, ssaoRadius: 0.5, contextStrength: 0.3,
+  pointSize: 3, edl: false, edlStrength: 1, ssao: false, ssaoStrength: 1, ssaoRadius: 0.5, contextStrength: 0.3, protectReviewed: false,
+  strayFirst: false,
 }
 
 const STORAGE_KEY = 'point-cloud-tool:display'
@@ -82,7 +87,7 @@ export function parseDisplaySettings(text: string | null): DisplaySettings {
   } catch {
     // Unreadable settings: start from the defaults.
   }
-  const { pointSize, edl, edlStrength, ssao, ssaoStrength, ssaoRadius, contextStrength } = stored
+  const { pointSize, edl, edlStrength, ssao, ssaoStrength, ssaoRadius, contextStrength, protectReviewed, strayFirst } = stored
   return {
     pointSize: typeof pointSize === 'number' ? clampPointSize(pointSize) : DEFAULT_DISPLAY.pointSize,
     edl: typeof edl === 'boolean' ? edl : DEFAULT_DISPLAY.edl,
@@ -91,6 +96,8 @@ export function parseDisplaySettings(text: string | null): DisplaySettings {
     ssaoStrength: typeof ssaoStrength === 'number' ? clampSsaoStrength(ssaoStrength) : DEFAULT_DISPLAY.ssaoStrength,
     ssaoRadius: typeof ssaoRadius === 'number' ? clampSsaoRadius(ssaoRadius) : DEFAULT_DISPLAY.ssaoRadius,
     contextStrength: typeof contextStrength === 'number' ? clampContextStrength(contextStrength) : DEFAULT_DISPLAY.contextStrength,
+    protectReviewed: protectReviewed === true,
+    strayFirst: strayFirst === true,
   }
 }
 

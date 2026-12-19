@@ -77,6 +77,24 @@
       </section>
       <section id="neighbour-section" class="panel-section" hidden>
         <div class="panel-head"><h2>Neighbours</h2><span id="neighbour-count" class="muted"></span></div>
+        <div id="stray-parts" class="stray-parts" hidden>
+          <span id="stray-parts-count" class="muted"></span>
+          <button id="select-stray-parts" type="button" title="Select all but the largest connected part (0.5 m cubes)">Select stray parts</button>
+          <button id="next-stray-part" type="button" hidden>Part 1 of 2 ›</button>
+        </div>
+        <div id="orphan-points" class="stray-parts" hidden>
+          <span id="orphan-points-count" class="muted"></span>
+          <button id="select-orphan-points" type="button" title="Select these points, then add them to the instance with Move to… (M)">Select</button>
+        </div>
+        <div id="stem-check" class="stray-parts" hidden>
+          <span id="stem-check-text" class="muted"></span>
+          <button id="stem-check-action" type="button"></button>
+          <button id="stem-check-other" type="button" hidden></button>
+        </div>
+        <div id="crown-check" class="stray-parts" hidden>
+          <span id="crown-check-text" class="muted"></span>
+          <button id="crown-check-action" type="button" title="Select these points; check them, then move them with Move to… (M)">Select</button>
+        </div>
         <ul id="neighbour-list" class="list neighbour-list" aria-label="Neighbouring instances, nearest first"></ul>
       </section>
       <section id="instance-review" class="panel-section" hidden>
@@ -90,6 +108,11 @@
               <button id="review-previous" type="button" aria-keyshortcuts="ArrowLeft">◀ Back <kbd aria-hidden="true">←</kbd></button>
               <button id="review-next" type="button" aria-keyshortcuts="ArrowRight">Skip <kbd aria-hidden="true">→</kbd></button>
             </div>
+            <button id="protect-reviewed" type="button" aria-pressed="false" title="Keep reviewed instances out of selections unless they are in focus">Protect reviewed</button>
+          </div>
+          <div class="review-list-head">
+            <span class="muted">Instances</span>
+            <button id="review-stray-first" type="button" aria-pressed="false" title="List first the instances that likely need fixing: two stems or none near the ground, then those that fall apart, have points with no instance next to them or a piece of crown in another tree's space, most such points first. Grey marks have fewer than 50 points.">Stray first</button>
           </div>
           <ol id="review-trees" class="list" aria-label="Instances to review"></ol>
         </div>
@@ -238,6 +261,7 @@
       </aside>
       <div class="bottom">
         <div id="toasts" class="toasts" aria-live="polite"></div>
+        <div id="touch-bar" class="action-bar touch-bar" role="toolbar" aria-label="Move the selection to an instance it touches" hidden></div>
         <div id="action-bar" class="action-bar" role="toolbar" aria-label="Edit the selection" hidden></div>
       </div>
       <p id="hint" class="hint"></p>
