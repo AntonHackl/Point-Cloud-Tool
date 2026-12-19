@@ -536,7 +536,9 @@ try {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
     if (!row || !activeEdits) return
     const group = Number(row.dataset.neighbour)
-    if (selectedCount() > 0) moveSelectionTo(group, event.shiftKey)
+    // While Move to… or Merge into… waits, the list picks the destination, as a click on the instance does.
+    if (moveSelection) finishMove(group, event.shiftKey)
+    else if (selectedCount() > 0) moveSelectionTo(group, event.shiftKey)
     else showInstance(activeEdits, group)
   })
   element('palette-button').addEventListener('click', showPalette)
@@ -632,7 +634,9 @@ try {
   protectReviewedButton.addEventListener('click', toggleProtectReviewed)
   reviewList.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
-    if (row && !row.disabled) focusReviewTree(Number(row.dataset.group))
+    if (!row || row.disabled) return
+    if (moveSelection) finishMove(Number(row.dataset.group), event.shiftKey)
+    else focusReviewTree(Number(row.dataset.group))
   })
   // Clicking a control keeps keyboard focus where it was, so shortcuts such as
   // Space keep working. Keyboard users still reach the controls with Tab.
@@ -1499,8 +1503,8 @@ function renderHint() {
     return
   }
   if (moveSelection) {
-    title = 'Move'
-    parts.push(['Click', 'the destination instance'], ['Esc', 'cancel'])
+    title = moveMerges ? 'Merge' : 'Move'
+    parts.push(['Click', 'the destination instance'], ['1 – ' + NEIGHBOUR_KEYS + ' / list', 'a neighbour or listed instance'], ['Esc', 'cancel'])
   } else if (selection.get().rectangle) {
     const { op } = selection.get()
     title = op === 'add' ? 'Rectangle +' : op === 'subtract' ? 'Rectangle −' : 'Rectangle'
@@ -3265,6 +3269,31 @@ function startMerge(quick = false) {
   renderUi()
 }
 
+/**
+ * Ends Move to… or Merge into… with `group` as the destination, picked by a click on it, a
+ * neighbour key or a click in the Neighbours or review list. `quick` also commits.
+ */
+function finishMove(group: number, quick = false) {
+  const edits = activeEdits
+  const field = activeField
+  const selection = moveSelection
+  if (!edits || field === undefined || !selection || opening || pending() || !edits.instances.has(group)) return
+  const edit = new Edit()
+  const changed = edit.assign(field, edits, selection, group)
+  if (!changed) {
+    notify('These points already belong to instance ' + edits.instances.get(group)!.label + '. Pick another instance.')
+    return
+  }
+  quick ||= quickMove
+  moveSelection = undefined
+  quickMove = false
+  pickRequest++
+  // A merge empties the instance in focus, so focus goes to where its points went. A move
+  // keeps the focus, as the number keys do, so the instance being fixed stays in view.
+  if (moveMerges || !activeGroup) activeGroup = group
+  recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), moveMerges ? 'merge' : 'move', quick)
+}
+
 function cancelMove() {
   if (!moveSelection) return
   moveSelection = undefined
@@ -4154,23 +4183,7 @@ async function selectPoint(x: number, y: number) {
       return
     }
     if (!edits.instances.has(group)) throw Error('This point has a label the viewer does not know. Reload the plot.')
-    if (moveSelection) {
-      const selection = moveSelection
-      const quick = quickMove
-      const edit = new Edit()
-      const changed = edit.assign(field, edits, selection, group)
-      if (!changed) {
-        notify('These points already belong to instance ' + edits.instances.get(group)!.label + '. Click another instance.')
-        return
-      }
-      moveSelection = undefined
-      quickMove = false
-      // A merge empties the instance in focus, so focus goes to where its points went. A move
-      // keeps the focus, as the number keys do, so the instance being fixed stays in view.
-      if (moveMerges || !activeGroup) activeGroup = group
-      recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), moveMerges ? 'merge' : 'move', quick)
-      return
-    }
+    if (moveSelection) return finishMove(group)
     if (activeGroup !== group) clearSelectionStep()
     showInstance(edits, group)
     requestAnimationFrame(() => performance.measure('cloud-click-to-highlight', { start, end: performance.now() }))
@@ -4548,8 +4561,8 @@ function registerCommands() {
         keys: (quick ? 'Shift+' : '') + '1 – ' + NEIGHBOUR_KEYS,
         text: 'Instances: move the selection to that neighbour' + (quick ? ', and commit' : ''),
       },
-      enabled: () => instances() && selectedCount() > 0 && !drafting() && !moveSelection && !!neighbours[index],
-      run: () => moveSelectionTo(neighbours[index].group, quick),
+      enabled: () => instances() && !drafting() && !!neighbours[index] && (!!moveSelection || selectedCount() > 0),
+      run: () => moveSelection ? finishMove(neighbours[index].group, quick) : moveSelectionTo(neighbours[index].group, quick),
     }))).flat(),
     { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
     { id: 'far-limit-off', keys: [], label: 'Depth limit: off', enabled: () => farLimit !== undefined, run: () => setFarLimit(undefined) },
