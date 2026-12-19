@@ -2561,9 +2561,26 @@ function toggleIsolation() {
   const before = scope?.points
   if (selected.length && !(before && sameSelection(selected, before))) {
     changeArea(selected, (before ? 'Narrowed the area' : 'Isolated') + ' · ' + counts.format(selected.length) + ' points', selected, selected)
+  } else if (!selected.length && !before && isolatesInstance()) {
+    // An instance shown without a selection: its bar offers Isolate for the instance itself.
+    const points = instancePoints(activeEdits!, activeGroup)
+    changeArea(points, 'Isolated instance ' + activeEdits!.instances.get(activeGroup)!.label + ' · ' + counts.format(points.length) + ' points', selected, selected)
   } else if (before) {
     endIsolation()
   }
+}
+
+/** Whether Isolate takes the instance shown, as nothing is selected and no area is isolated. */
+function isolatesInstance() {
+  return mode === 'instances' && !!activeGroup && !!activeEdits?.instances.has(activeGroup) && !selectedCount() && !scope
+}
+
+/** Every point of an instance, in ascending order. */
+function instancePoints(edits: InstanceEdits, group: number) {
+  const points = new Uint32Array(edits.count(group))
+  let count = 0
+  for (let point = 0; point < edits.groups.length; point++) if (edits.groups[point] === group) points[count++] = point
+  return points.subarray(0, count)
 }
 
 /** Ctrl+A: selects every point that can be selected, the points in the area that aren't hidden. */
@@ -4333,7 +4350,7 @@ function registerCommands() {
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
-    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope) && !drafting() && !pending(), run: toggleIsolation },
+    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || isolatesInstance()) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
     { id: 'select-stray-parts', keys: [], label: 'Select the stray parts of the instance', enabled: canSelectStrayParts, run: selectStrayParts },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
