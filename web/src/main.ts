@@ -1240,7 +1240,7 @@ function actionModel(): ActionBarModel {
         const entry = activeClasses.get(label)
         return { group, name: entry?.name ?? 'Class ' + label, color: entry?.color ?? GREY, key: entry?.key }
       })
-      return { kind: 'classes', count: selectedCount(), classes, area: !!scope, makeup: makeupModel() }
+      return { kind: 'classes', count: selectedCount(), classes, area: !!scope, makeup: makeupModel(), escLeavesTool: escLeavesTool() }
     }
     const makeup = makeupModel()
     // The instance in focus is not its own neighbour, so the bar offers it separately: lassoing a
@@ -1249,6 +1249,7 @@ function actionModel(): ActionBarModel {
     const allFocus = makeup?.entries.length === 1 && makeup.entries[0].group === activeGroup
     return {
       kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope, makeup,
+      escLeavesTool: escLeavesTool(),
       focus: focusInstance && !allFocus
         ? { group: activeGroup, label: focusInstance.label, color: focusInstance.color as [number, number, number] }
         : undefined,
@@ -3911,6 +3912,11 @@ function stepBack() {
   else if (hiddenPoints) showHiddenPoints()
   else if (activeGroup) clearSelection()
   else if (idleTransaction()) void commitTransaction()
+}
+
+/** Whether Escape, with a selection, leaves the tool rather than clearing the selection (see stepBack). */
+function escLeavesTool() {
+  return lassoTool() || segmentTool() || wandTool()
 }
 
 /** An open transaction whose applied steps changed no labels, which Escape closes. */

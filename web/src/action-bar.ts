@@ -14,10 +14,12 @@ export type Makeup = { entries: MakeupEntry[]; noun: 'classes' | 'instances'; fo
 export type ActionBarModel =
   | { kind: 'hidden' }
   /** Points are lassoed in Semantic mode. `area` is true while part of the cloud is isolated. */
-  | { kind: 'classes'; count: number; classes: ActionClass[]; area?: boolean; makeup?: Makeup }
+  | { kind: 'classes'; count: number; classes: ActionClass[]; area?: boolean; makeup?: Makeup; escLeavesTool?: boolean }
   /** Points are lassoed in Instances mode. `labels` is false for fields that can't create or clear labels. */
   | {
     kind: 'instances'; count: number; labels: boolean; neighbours: ActionNeighbour[]; area?: boolean; makeup?: Makeup
+    /** Esc leaves the tool before it clears the selection, so Clear shows no key. */
+    escLeavesTool?: boolean
     /** The instance in focus, offered first under Move to while the selection holds points of others. */
     focus?: ActionNeighbour
   }
@@ -49,6 +51,13 @@ function button(label: string, action: Action, shortcut?: string, extra: Partial
   }
   Object.assign(element, extra)
   return element
+}
+
+/** Clear, with Esc as its key unless Esc would leave the tool first. */
+function clearButton(escLeavesTool = false) {
+  return escLeavesTool
+    ? button('Clear', 'clear', undefined, { title: 'Clear the selection. Esc leaves the tool first, then clears it.' })
+    : button('Clear', 'clear', 'Esc')
 }
 
 function hideButtons(area = false) {
@@ -163,7 +172,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
         if (entry.key) element.setAttribute('aria-keyshortcuts', entry.key)
         items.push(element)
       }
-      items.push(separator(), ...hideButtons(model.area), button('Clear', 'clear', 'Esc'))
+      items.push(separator(), ...hideButtons(model.area), clearButton(model.escLeavesTool))
       break
     }
     case 'instances':
@@ -201,7 +210,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
         button(model.neighbours.length ? 'Other…' : 'Move to…', 'move', 'M', { title: 'Click the instance to move the points to' }),
         button('New instance', 'split', 'N', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
         button('Unassign', 'unassign', 'Del', { disabled: !model.labels, title: model.labels ? '' : 'Needs an integer LAS Extra Bytes field.' }),
-        separator(), ...hideButtons(model.area), button('Clear', 'clear', 'Esc'),
+        separator(), ...hideButtons(model.area), clearButton(model.escLeavesTool),
       )
       break
     case 'instance':
