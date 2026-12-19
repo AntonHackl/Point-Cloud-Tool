@@ -70,7 +70,7 @@
       </section>
       <p id="selection" class="selection" aria-live="polite"></p>
       <section id="semantic-classes" class="panel-section">
-        <div class="panel-head"><h2>Classes</h2><span class="muted">number keys assign</span></div>
+        <div class="panel-head"><h2>Classes</h2><span class="muted">keys assign the selection</span></div>
         <div class="class-visibility"><button type="button" data-classes="show">Show all</button><button type="button" data-classes="hide">Hide all</button></div>
         <ul id="class-list" class="list" aria-label="Classes"></ul>
         <button id="edit-classes" type="button">Edit classes…</button>
@@ -81,6 +81,7 @@
       </section>
       <section id="instance-review" class="panel-section" hidden>
         <div class="panel-head"><h2>Review</h2><span id="review-status" class="muted" role="status"></span></div>
+        <p id="no-instance-field" class="muted no-field" hidden></p>
         <div id="review-queue">
           <div class="review-card">
             <p id="review-current" class="review-current"></p>
@@ -106,7 +107,7 @@
           <p>The tutorial is a small plot that a model labelled, with mistakes to fix. A checklist guides you; it takes about 20 minutes.</p>
           <button id="start-tutorial-button" type="button" class="primary">Start the tutorial</button>
         </div>
-        <p>Choose a plot (Ctrl+O), or drop a LAS/LAZ file here.</p>
+        <p><button id="empty-choose" type="button" class="empty-choose">Choose a plot</button> (Ctrl+O), or drop a LAS/LAZ file here.</p>
       </div>
       <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
       <div class="tools">
@@ -221,7 +222,7 @@
           <div class="transaction-head">
             <b>Editing</b>
             <span id="transaction-summary" class="muted" role="status"></span>
-            <button id="show-changes" type="button" aria-pressed="false" aria-keyshortcuts="D" title="Highlight the points this edit changes (D)">Show <kbd aria-hidden="true">D</kbd></button>
+            <button id="show-changes" type="button" aria-pressed="false" aria-keyshortcuts="D" title="Highlight the points this edit changes, in their new colors; the rest turns grey (D)">Show <kbd aria-hidden="true">D</kbd></button>
           </div>
           <input id="commit-message" type="text" autocomplete="off" spellcheck="false" aria-label="Commit message">
           <button id="commit" class="primary" type="submit" title="Commit the steps as one change (Ctrl+Enter). Shift with an edit's key commits at once.">Commit <kbd aria-hidden="true">Ctrl ↵</kbd></button>

@@ -24,7 +24,11 @@ It takes about 20 s once the Bildstein scan is unpacked; `--cache` keeps the unp
 
 - `samples/manifest.json`: the class names, the unassigned instance value, the licence and the credits.
 - `samples/tutorial/tutorial.laz`: about 425k points with `classification` and an `instance_id` Extra Bytes field that declares 0 as no data.
-- `samples/tutorial/tutorial.tutorial.json`: each part of the scene as a range of point indices, and the checks for each planted mistake. The server sends a `<name>.tutorial.json` next to a library file with the plot, and the viewer shows the tutorial's checklist for it (`web/src/tutorial.ts`).
+- `samples/tutorial/tutorial.tutorial.json` contains each part's point index range and the checks for each planted mistake. The server sends a `<name>.tutorial.json` next to a library file with the plot, and the viewer shows the tutorial's checklist for it (`web/src/tutorial.ts`).
+
+Each fix has a target check and a spillover check. The optional `confine` check specifies a destination class or the dominant instance of a named part, the parts allowed to carry it, and an `atMost` budget for points outside those parts. This scene allows up to 20 stray points across all protected parts per check. Older sidecars without `confine` still load and use their existing label checks.
+
+The stem check accepts a careful lasso that covers at least 70% of the planted stem because its base blends into the forest floor. The checklist reports collateral changes and waits for the stem and noise edits to be committed. When the stem is classed as tree, the checklist reports any of those points that still need an instance.
 
 The `samples` folder goes into `samples.zip` on the `sample-data` release, which the release workflow puts next to the exe.
 
@@ -41,12 +45,12 @@ Classes: 1 ground, 2 low vegetation, 3 tree, 4 car, 5 pole, 6 noise.
 
 | Part | Labelled as | Fixed with |
 |---|---|---|
-| Half of car A | low vegetation | Segment, then the car key |
-| Tree C's stem, up to 2.5 m | ground, unassigned | Lasso, then the tree key |
+| Half of car A | low vegetation | Segment or Side view and Lasso with **Only** low vegetation, then **4** |
+| Tree C's stem, up to 2.5 m | ground, unassigned | Lasso, **3**, then **Ctrl+Enter** |
 | Tree B | tree A's instance | Isolate, Context, Lasso, **N** |
 | Tree D's branches closest to tree C | tree C's instance | the neighbour keys |
 | Car B's back half | an instance of its own | Merge into… (**M**) |
-| The noise above the street | tree | Brush, then the noise key |
-| Bush 2 | tree E's instance | only found by Review; select it and press **N** |
+| The noise above the street | tree | Brush, **6**, then **Ctrl+Enter** |
+| Bush 2 | tree E's instance | Find it during Review, select it and press **N**, then finish reviewing every instance |
 
 Segment selects each car whole with one click (checked with SNAP's Outdoor domain: 98–99 % of the car, nothing else).
