@@ -4353,13 +4353,25 @@ function startTreeSplit(stems: readonly number[] = []) {
     }),
   }
   treeSplit = state
+  // A split takes at most MAX_SEEDS seeds, and the stems outside the area get none.
   for (const point of stems) {
     const index = indexOf(instance, point)
-    if (index >= 0 && !state.seeds.includes(index)) state.seeds.push(index)
+    if (index >= 0 && !state.seeds.includes(index) && state.seeds.length < MAX_SEEDS) state.seeds.push(index)
   }
-  if (state.seeds.length) {
-    toasts.show('A seed is on each of the ' + state.seeds.length + ' stems found; the colors show where each point would go. '
-      + 'Click a seed to remove it, a stem to add one; Enter applies.', { kind: 'split-trees', duration: 9000 })
+  const seeded = state.seeds.length
+  const left = stems.length - seeded
+  const unseeded = !left ? '' : ' ' + left + (left === 1 ? ' stem' : ' stems') + (seeded === MAX_SEEDS
+    ? ' got none, as a split takes at most ' + MAX_SEEDS + ' seeds.'
+    : (left === 1 ? ' is' : ' are') + ' outside the area.')
+  if (seeded >= 2) {
+    toasts.show('A seed is on each of the ' + seeded + ' stems found; the colors show where each point would go.' + unseeded
+      + ' Click a seed to remove it, a stem to add one; Enter applies.', { kind: 'split-trees', duration: 9000 })
+    seedsChanged(state)
+    return
+  }
+  if (seeded === 1) {
+    toasts.show('A seed is on the one stem found in the area.' + unseeded + ' Click a point on the stem of each other tree; '
+      + 'from two seeds on, the colors show where each point goes; Enter applies.', { kind: 'split-trees', duration: 9000 })
     seedsChanged(state)
     return
   }
