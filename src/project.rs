@@ -46,6 +46,11 @@ pub struct ProjectManifest {
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     #[ts(optional, as = "Option<BTreeMap<String, Vec<ClassDefinition>>>")]
     classes: BTreeMap<String, Vec<ClassDefinition>>,
+    /// Names of class values per field name, from the library's `manifest.json`, so a project
+    /// opened without that library still shows them. A saved class list takes precedence.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    #[ts(optional, as = "Option<BTreeMap<String, BTreeMap<String, String>>>")]
+    class_names: BTreeMap<String, BTreeMap<String, String>>,
 }
 
 impl Default for ProjectManifest {
@@ -56,8 +61,18 @@ impl Default for ProjectManifest {
             mode: None,
             review: None,
             classes: BTreeMap::new(),
+            class_names: BTreeMap::new(),
         }
     }
+}
+
+/// Whether a project can hold a class with this value and name.
+fn valid_class(value: &str, name: &str) -> bool {
+    let name = name.trim();
+    !value.is_empty()
+        && value.len() <= MAX_CLASS_VALUE
+        && !name.is_empty()
+        && name.chars().count() <= MAX_CLASS_NAME
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, ts_rs::TS)]
@@ -105,7 +120,50 @@ impl ProjectManifest {
         Ok(manifest)
     }
 
+    /// Names of class values per field name, as `PlotDetails.class_names` gives them.
+    pub fn class_names(&self) -> &BTreeMap<String, BTreeMap<String, String>> {
+        &self.class_names
+    }
+
+    /// Adds names of class values, replacing the names of the same fields. Leaves out
+    /// names a project can't hold.
+    pub fn add_class_names(&mut self, names: BTreeMap<String, BTreeMap<String, String>>) {
+        for (field, names) in names {
+            let names: BTreeMap<_, _> = names
+                .into_iter()
+                .filter(|(value, name)| valid_class(value, name))
+                .take(MAX_CLASSES)
+                .collect();
+            if !field.is_empty()
+                && !names.is_empty()
+                && (self.class_names.contains_key(&field) || self.class_names.len() < MAX_CLASS_FIELDS)
+            {
+                self.class_names.insert(field, names);
+            }
+        }
+    }
+
+    /// Keeps the class names of `stored` when this session has none: the viewer doesn't
+    /// send the names a project brought along.
+    pub fn keep_class_names(&mut self, stored: &Self) {
+        if self.class_names.is_empty() {
+            self.class_names.clone_from(&stored.class_names);
+        }
+    }
+
     fn validate_classes(&self) -> Result<(), String> {
+        if self.class_names.len() > MAX_CLASS_FIELDS {
+            return Err("The project names classes of too many fields.".into());
+        }
+        for (field, names) in &self.class_names {
+            if field.is_empty()
+                || names.is_empty()
+                || names.len() > MAX_CLASSES
+                || !names.iter().all(|(value, name)| valid_class(value, name))
+            {
+                return Err(format!("The class names for {field:?} are invalid."));
+            }
+        }
         if self.classes.len() > MAX_CLASS_FIELDS {
             return Err("The project defines classes for too many fields.".into());
         }
@@ -118,12 +176,7 @@ impl ProjectManifest {
             let mut values = HashSet::new();
             let mut keys = HashSet::new();
             for class in classes {
-                let name = class.name.trim();
-                if class.value.is_empty()
-                    || class.value.len() > MAX_CLASS_VALUE
-                    || name.is_empty()
-                    || name.chars().count() > MAX_CLASS_NAME
-                {
+                if !valid_class(&class.value, &class.name) {
                     return Err(format!(
                         "A class in {field:?} has an invalid value or name."
                     ));

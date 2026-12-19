@@ -101,17 +101,30 @@ export class Edit {
 /**
  * What reverting a commit does to the labels as they are now: each point it changed
  * goes back to its group before it, unless a later edit changed the point again; such
- * points keep their newer labels. `groups` are the field's current groups. Returns the
- * points per group they go back to, sorted, and how many points go back and are kept.
+ * points keep their newer labels, even when a later commit gave them the label of the
+ * reverted commit again. `groups` are the field's current groups, `later` the changes
+ * of the applied commits after it. Returns the points per group they go back to,
+ * sorted, and how many points go back and are kept.
  */
-export function revertPlan(changes: readonly FieldChange[], groups: ArrayLike<number>) {
+export function revertPlan(changes: readonly FieldChange[], groups: ArrayLike<number>, later: readonly (readonly FieldChange[])[] = []) {
+  // One bit per point and field of the commit: whether a later commit changed it.
+  const touched = new Map<number, Uint8Array>()
+  for (const change of changes) {
+    if (!touched.has(change.field)) touched.set(change.field, new Uint8Array((groups.length + 7) >>> 3))
+  }
+  for (const change of later.flat()) {
+    const bits = touched.get(change.field)
+    if (bits) forEachPoint(change, 'after', point => { bits[point >>> 3] |= 1 << (point & 7) })
+  }
   const planned = new Map<number, number>()
   const kept = new Set<number>()
   // Changes later in the commit came after earlier ones, so they are taken back first.
   for (const change of [...changes].reverse()) {
+    const bits = touched.get(change.field)!
     forEachPoint(change, 'before', (point, before) => {
       if (kept.has(point)) return
-      if ((planned.get(point) ?? groups[point]) === change.after) planned.set(point, before)
+      const changedLater = (bits[point >>> 3] & (1 << (point & 7))) !== 0
+      if (!changedLater && (planned.get(point) ?? groups[point]) === change.after) planned.set(point, before)
       else kept.add(point)
     })
   }

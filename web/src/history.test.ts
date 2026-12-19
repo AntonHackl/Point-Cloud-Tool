@@ -23,6 +23,25 @@ describe('revertPlan', () => {
     expect([...plan.byGroup].map(([group, points]) => [group, [...points]])).toEqual([[1, [0]], [2, [2]]])
   })
 
+  it('keeps points a later commit changed, even back to the label after the reverted one', () => {
+    const field = labels([1, 1, 1], ['a', 'b', 'c'])
+    const first = new Edit()
+    first.assign(0, field, new Uint32Array([0, 1, 2]), 2)
+    // Later commits move point 0 on and back again, and point 1 back to where it began.
+    const second = new Edit()
+    second.assign(0, field, new Uint32Array([0]), 3)
+    const third = new Edit()
+    third.assign(0, field, new Uint32Array([0]), 2)
+    third.assign(0, field, new Uint32Array([1]), 1)
+    // A change of another field doesn't count.
+    const other = new Edit()
+    other.assign(1, labels([1, 1, 1], ['a', 'b']), new Uint32Array([2]), 2)
+    const plan = revertPlan(first.changes, field.groups, [second.changes, third.changes, other.changes])
+    expect([...plan.byGroup].map(([group, points]) => [group, [...points]])).toEqual([[1, [2]]])
+    expect(plan.reverted).toBe(1)
+    expect(plan.kept).toBe(2)
+  })
+
   it('follows a point through several changes of one commit', () => {
     const field = labels([1, 2], ['a', 'b', 'c'])
     const commit = new Edit()

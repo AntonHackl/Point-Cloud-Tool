@@ -1,6 +1,6 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { EditOperation } from './api-types/EditOperation'
-import { EditQueue, EditRejected, type SendEdit } from './edit-sync'
+import { EditConflict, EditQueue, EditRejected, sendEdit, type SendEdit } from './edit-sync'
 
 describe('EditQueue', () => {
   beforeEach(() => { vi.useFakeTimers() })
@@ -51,9 +51,36 @@ describe('EditQueue', () => {
     queue.push({ kind: 'undo', commit: 1 })
     queue.push({ kind: 'redo', commit: 1 })
     expect(await queue.flush()).toBe(false)
-    expect(onRejected).toHaveBeenCalledWith('The server expected edit 3.')
+    expect(onRejected).toHaveBeenCalledWith('The server expected edit 3.', false)
     expect(send).toHaveBeenCalledOnce()
     expect(queue.unsaved).toBe(false)
+  })
+
+  it('reports a conflict and stops showing the edits as saved', async () => {
+    const onRejected = vi.fn()
+    const send = vi.fn<SendEdit>()
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValue(new EditConflict('Another tab or window changed this plot.'))
+    const queue = new EditQueue(onRejected, send)
+    queue.reset('/edits', 0)
+    queue.push({ kind: 'undo', commit: 1 })
+    expect(await queue.flush()).toBe(true)
+    expect(queue.state.get().savedAt).toBeDefined()
+    queue.push({ kind: 'redo', commit: 1 })
+    expect(await queue.flush()).toBe(false)
+    expect(onRejected).toHaveBeenCalledWith('Another tab or window changed this plot.', true)
+    expect(queue.state.get()).toMatchObject({ pending: 0, retrying: false, savedAt: undefined })
+  })
+
+  it('sends an edit queued as soon as the queue was stored', async () => {
+    const send = vi.fn<SendEdit>().mockResolvedValue(undefined)
+    const queue = new EditQueue(vi.fn(), send)
+    queue.reset('/edits', 0)
+    queue.push({ kind: 'undo', commit: 1 })
+    expect(await queue.flush()).toBe(true)
+    queue.push({ kind: 'redo', commit: 1 })
+    expect(await queue.flush()).toBe(true)
+    expect(send).toHaveBeenCalledTimes(2)
   })
 
   it('ignores results that arrive after a reset', async () => {
@@ -70,5 +97,19 @@ describe('EditQueue', () => {
     finish()
     expect(await queue.flush()).toBe(true)
     expect(send.mock.calls[1]).toEqual(['/b', { seq: 10, kind: 'redo', commit: 1 }, undefined])
+  })
+})
+
+describe('sendEdit', () => {
+  afterEach(() => { vi.unstubAllGlobals() })
+
+  it('tells a conflict from another refused edit', async () => {
+    const answer = (status: number) => vi.fn(async () => new Response(JSON.stringify({ error: 'no' }), { status }))
+    vi.stubGlobal('fetch', answer(409))
+    await expect(sendEdit('/edits', { seq: 1, kind: 'undo', commit: 1 })).rejects.toBeInstanceOf(EditConflict)
+    vi.stubGlobal('fetch', answer(400))
+    const refused = sendEdit('/edits', { seq: 1, kind: 'undo', commit: 1 })
+    await expect(refused).rejects.toBeInstanceOf(EditRejected)
+    await expect(refused).rejects.not.toBeInstanceOf(EditConflict)
   })
 })

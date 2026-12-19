@@ -17,6 +17,7 @@ import {
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import { EditQueue } from './edit-sync'
+import { PlotTabs } from './plot-tabs'
 import { Edit, revertPlan, type Commit, type FieldChange } from './history'
 import { Editing, OutOfSync, type EditTool, type Moved, type View } from './editing'
 import { boxOf, CONTEXT, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
@@ -133,7 +134,13 @@ const areaSaver = new Autosaver(() => saveArea(), 300)
 /** Stores where the camera is, once it has been still for a moment. */
 const cameraSaver = new Autosaver(() => saveCamera(), 2000)
 /** Sends every edit to the server as it happens. */
-const editQueue = new EditQueue(message => editRejected(message))
+const editQueue = new EditQueue((message, conflict) => editRejected(message, conflict))
+const plotTabs = new PlotTabs(plot => {
+  if (cloud?.id === plot) {
+    warn('This plot is also open in another tab or window of this browser. Edit it in only one of them: '
+      + 'when both store edits, the later one is refused and its tab reloads the plot.')
+  }
+})
 /** A field's commits and open transaction: edits become steps that back and forward move over, and a commit turns them into one entry of its history. */
 function createEditing(field: number) {
   return new Editing({
@@ -297,6 +304,17 @@ let moveSelection: Uint32Array | undefined
 let colorRequest = 0
 let groupRequest = 0
 let pickRequest = 0
+/** The pick of a click that will change the selection (Wand, or a click on a class or instance), while it runs. */
+let selectionPick: Promise<unknown> | undefined
+
+/** Tracks a pick that will change the selection, so keys pressed meanwhile wait for it. */
+function trackPick<T>(pick: Promise<T>): Promise<T> {
+  const tracked = pick.finally(() => {
+    if (selectionPick === tracked) selectionPick = undefined
+  })
+  selectionPick = tracked
+  return tracked
+}
 /** The class field paired with the edited instance field, for hiding classes in Instances mode. */
 let pair: { id: number; groups: Uint32Array; labels: LabelEntry[] } | undefined
 let focusMode: FocusMode = 'normal'
@@ -328,6 +346,15 @@ let farLimit: number | undefined
 let farLimitScrolled = false
 
 try {
+  // Focus the view before the selection tools claim the pointer event.
+  viewportContainer.addEventListener('pointerdown', event => {
+    if (!(event.target instanceof HTMLCanvasElement)) return
+    viewportContainer.setAttribute('data-pointer-focus', '')
+    viewportContainer.focus({ preventScroll: true })
+  }, { capture: true })
+  viewportContainer.addEventListener('blur', () => {
+    viewportContainer.removeAttribute('data-pointer-focus')
+  })
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y, event) => {
     if (segmentTool()) void segmentClick(x, y, event)
     else if (wandTool()) void wandClick(x, y, event)
@@ -533,19 +560,15 @@ try {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
     if (row && !row.disabled) focusReviewTree(Number(row.dataset.group))
   })
-  viewportContainer.addEventListener('pointerdown', event => {
-    if (!(event.target instanceof HTMLCanvasElement)) return
-    viewportContainer.setAttribute('data-pointer-focus', '')
-    viewportContainer.focus({ preventScroll: true })
-  })
-  viewportContainer.addEventListener('blur', () => {
-    viewportContainer.removeAttribute('data-pointer-focus')
-  })
   // Clicking a control keeps keyboard focus where it was, so shortcuts such as
   // Space keep working. Keyboard users still reach the controls with Tab.
   document.addEventListener('mousedown', event => {
     const target = event.target as Element
     if (target.closest('button, input[type="checkbox"]')) event.preventDefault()
+    // Buttons keep the focus where it was, so after a slider a click on a review row left the arrow
+    // keys with the slider (they changed the Point size instead of stepping the review). Not any more.
+    const active = document.activeElement
+    if (active instanceof HTMLInputElement && active.type === 'range' && active !== target) active.blur()
     if (!menu.hidden && !menu.parentElement!.contains(target)) closeMenu()
     if (openShadingPanel() && !openShadingPanel()!.parentElement!.contains(target)) setShadingPanel(undefined)
     if (!areasMenu.hidden && !areasMenu.parentElement!.contains(target)) closeAreasMenu()
@@ -564,7 +587,17 @@ try {
     if ((event.target as Element).closest('button')) closeMenu()
   })
   registerCommands()
-  window.addEventListener('keydown', event => { commands.handle(event) })
+  window.addEventListener('keydown', event => {
+    const pick = selectionPick
+    if (pick && commands.matches(event)) {
+      // A click is still finding its point: the key is meant for the selection that click makes,
+      // not for the one before it, so it waits for the pick.
+      event.preventDefault()
+      void pick.catch(() => undefined).then(() => setTimeout(() => commands.handle(event, true)))
+      return
+    }
+    commands.handle(event)
+  })
   const overlays = new ResizeObserver(placeOverlays)
   for (const observed of [viewportContainer, element('view-tools'), document.querySelector<HTMLElement>('.tools')!]) {
     overlays.observe(observed)
@@ -1797,7 +1830,7 @@ function renderClasses(edits: InstanceEdits) {
 
 /** Assigns the class to the lassoed points, or selects the class in the view without a lasso. */
 function chooseClass(group: number, quick = false) {
-  if (!activeEdits || opening || !classCatalog.some(entry => entry.group === group)) return
+  if (!activeEdits || opening || brush.active || !classCatalog.some(entry => entry.group === group)) return
   if (selectedCount() > 0) assignClass(group, quick)
   else showInstance(activeEdits, group)
 }
@@ -2123,6 +2156,7 @@ function randomId() {
 /** Sets the area; undefined puts the whole cloud back in it. The server stores it. */
 function setScope(points: Uint32Array | undefined) {
   if (points === scope?.points) return
+  cancelMove()
   if (cloud && !opening) areaSaver.markDirty()
   segmenter?.finish()
   // Polygons drawn inside the old scope must not reach further in the new one.
@@ -2292,22 +2326,41 @@ function clearSelectionStep() {
   recordSelection(previous, 'Cleared the selection')
 }
 
-/** Commits the open transaction with the message typed in its bar, or one made from its steps. */
-async function commitTransaction() {
+/**
+ * A commit drops the commits that could be redone, checkpoints among them: asks
+ * first when committing the open edits of `targets` would drop one.
+ */
+async function confirmDroppedCheckpoints(targets: readonly Editing[]) {
+  const dropped = targets.flatMap(target => target.droppedCheckpoints.map(commit => {
+    const field = target === editing ? undefined : cloud?.fields.find(field => field.id === target.field)?.name
+    return '“' + commit.name + '”' + (field ? ' (' + field + ')' : '')
+  }))
+  if (!dropped.length) return true
+  return askConfirm('Committing drops the commits you undid, including the checkpoint'
+    + (dropped.length > 1 ? 's ' : ' ') + dropped.join(', ') + '.', 'Commit', true)
+}
+
+/**
+ * Commits the open transaction with the message typed in its bar, or one made from its steps.
+ * `confirmed` when the caller already asked about dropped checkpoints.
+ */
+async function commitTransaction(confirmed = false) {
   const dataset = cloud
-  const open = editing.transaction
+  const target = editing
+  const open = target.transaction
   if (!dataset || opening || !open || pending()) return false
-  // A commit drops the commits that could be redone, checkpoints among them.
-  const dropped = editing.history.commits.slice(editing.history.head).filter(commit => commit.name)
-  if (dropped.length && editing.changesLabels) {
-    const names = dropped.map(commit => '“' + commit.name + '”').join(', ')
-    const sure = await askConfirm('Committing drops the commits you undid, including the checkpoint'
-      + (dropped.length > 1 ? 's ' : ' ') + names + '.', 'Commit', true)
+  if (!confirmed) {
+    const sure = await confirmDroppedCheckpoints([editing])
     if (!sure || cloud !== dataset || editing.transaction !== open || pending()) return false
   }
   try {
-    const result = await editing.commit(commitMessage.value)
+    const result = await target.commit(commitMessage.value)
     if (!result || cloud !== dataset) return false
+    if (editing !== target) {
+      commitDrafts.delete(target)
+      if (result.commit) notify('Committed: ' + result.commit.message)
+      return true
+    }
     commitMessage.value = ''
     pickRequest++
     clearLasso()
@@ -2332,16 +2385,17 @@ async function revertCommit(commit: Commit) {
   const index = editing.history.commits.indexOf(commit)
   if (!dataset || opening || index < 0 || index >= editing.history.head || editing.transaction || pending() || drafting()) return
   const target = editing
-  let changes: FieldChange[] | undefined
+  let changes: FieldChange[][] | undefined
   try {
-    changes = await target.changesOf(commit)
+    // The commit's changes, and those of later commits, whose points keep their labels.
+    changes = await target.changesSince(commit)
   } catch (error) {
     editingFailed(dataset, error, 'revert the commit')
     return
   }
   const labels = fieldLabels.get(target.field)
   if (!changes || !labels || cloud !== dataset || editing !== target) return
-  const plan = revertPlan(changes, labels.groups)
+  const plan = revertPlan(changes[0], labels.groups, changes.slice(1))
   const what = '“' + (commit.name ?? commit.message) + '”'
   if (!plan.reverted) {
     warn('Nothing to revert: later edits changed every point of ' + what + ' again.')
@@ -2430,6 +2484,7 @@ function editingFailed(dataset: Cloud, error: unknown, action: string) {
 function useEditing(next: Editing) {
   if (next === editing) return
   segmenter?.finish()
+  toasts.clear('edit')
   commitDrafts.set(editing, commitMessage.value)
   editing = next
   commitMessage.value = commitDrafts.get(next) ?? ''
@@ -2449,9 +2504,11 @@ async function settleTransaction(what: string) {
   if (!open.length) return true
   const text = open.length === 1 ? 'The open edit is' : open.length + ' fields have open edits that are'
   if (!await askConfirm(text + ' not committed yet. Commit before ' + what + '?', 'Commit')) return false
+  // Every field's commit may drop checkpoints, not only the one in view.
+  if (!await confirmDroppedCheckpoints(open)) return false
   for (const other of open) {
     if (other === editing) {
-      if (!await commitTransaction()) return false
+      if (!await commitTransaction(true)) return false
     } else {
       try {
         if (!await other.commit(commitDrafts.get(other))) return false
@@ -2583,21 +2640,29 @@ function showSaveState() {
   const edits = editQueue.state.get()
   const savers = [autosaver.state.get(), areaSaver.state.get()]
   const failedSave = savers.find(state => state.status === 'error')
-  const failed = edits.retrying || !!failedSave
+  // An error without retrying is a refused edit; the plot reloads from the server.
+  const failed = edits.error !== undefined || !!failedSave
   const saving = edits.pending > 0 || savers.some(state => state.status === 'pending' || state.status === 'saving')
   const saved = edits.savedAt !== undefined || savers.some(state => state.status === 'saved')
   const state = failed ? 'error' : saving ? 'saving' : saved ? 'saved' : 'idle'
   saveState.dataset.state = state
   saveState.textContent = { error: '⚠ Not saved', saving: 'Saving…', saved: '✓ Saved', idle: '' }[state]
-  saveState.title = failed ? ((edits.retrying ? edits.error : failedSave?.error) ?? '') + ' Retrying…'
+  saveState.title = failed ? (edits.error !== undefined ? edits.error + (edits.retrying ? ' Retrying…' : '')
+    : (failedSave?.error ?? '') + ' Retrying…')
     : saved && !saving ? 'All changes are stored on the server.' : ''
 }
 
-/** The server refused an edit, so its labels and the viewer's differ. Reload them from the server. */
-function editRejected(message: string) {
+/**
+ * The server refused an edit, so its labels and the viewer's differ. Reload them from the server.
+ * A conflict means another tab or window stored edits since this one loaded the plot.
+ */
+function editRejected(message: string, conflict: boolean) {
   const dataset = cloud
   if (!dataset) return
-  void openPlot(dataset.id, 'An edit was not saved (' + message + '). The plot was reloaded from the server.')
+  void openPlot(dataset.id, conflict
+    ? 'This plot was changed in another tab or window, so your latest edits were not saved. '
+      + 'The plot was reloaded with the stored edits: make your edits again, and edit the plot in only one tab or window.'
+    : 'An edit was not saved (' + message + '). The plot was reloaded from the server.')
 }
 
 async function downloadCloud(kind: 'project' | 'laz') {
@@ -2610,7 +2675,13 @@ async function downloadCloud(kind: 'project' | 'laz') {
   renderUi()
   try {
     if (!await editQueue.flush()) throw Error('Some edits are not stored on the server yet. Try again in a moment.')
-    await autosaver.flush()
+    // The project takes review progress and class lists from the server's copy of the session.
+    if (!await autosaver.flush() && project) {
+      throw Error('Review progress and class lists are not stored on the server ('
+        + (autosaver.state.get().error ?? 'the save failed') + '), so the project would miss recent changes. '
+        + 'The viewer keeps trying; save the project again in a moment.')
+    }
+    if (cloud !== dataset) return
     const response = await request(cloudUrl(dataset) + (project ? '/project.pctproject' : '/export.laz'))
     const file = await response.blob()
     const download = document.createElement('a')
@@ -2856,7 +2927,7 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
   const start = Date.now()
   try {
     // Picked like a click in the view, so a click between the points of a tree still takes the tree.
-    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    const point = await trackPick(viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0))
     if (serial !== pickRequest || !wandTool() || edits !== activeEdits) return
     const what = mode === 'semantic' ? 'class' : 'instance'
     if (point === undefined) return void notify('Click on a point.')
@@ -3148,7 +3219,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     const [positions, colors, area] = await Promise.all([
       buffer(url + '/positions', dataset.pointCount * 12),
       colorUrl ? buffer(colorUrl, dataset.pointCount * 3) : undefined,
-      dataset.areaPoints ? buffer(url + '/area').catch(() => undefined) : undefined,
+      dataset.areaPoints ? buffer(url + '/area').catch(() => null) : undefined,
     ])
     colorRequest++
     groupRequest++
@@ -3158,12 +3229,14 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     if (dataset.camera) viewport.setCameraView(dataset.camera)
     // A distance from one plot rarely suits another.
     setFarLimit(undefined)
+    if (cloud?.id !== dataset.id) hiddenClasses.clear()
     cloud = dataset
     compactable = dataset.compactable
     // SNAP prepares the plot in the background, so the Segment tool's clicks are quick.
     void segmenter?.prepare()
     for (const saver of [autosaver, areaSaver, cameraSaver]) saver.reset()
     editQueue.reset(url + '/edits', dataset.editSeq)
+    plotTabs.show(dataset.id)
     toasts.clear()
     try {
       localStorage.setItem(LAST_PLOT, dataset.id)
@@ -3259,12 +3332,15 @@ async function loadTutorial(dataset: Cloud) {
 }
 
 /** Isolates the area the server kept for the plot being opened, if it fits. */
-function restoreArea(ranges: ArrayBuffer | undefined) {
-  if (!ranges || !cloud) return
+function restoreArea(ranges: ArrayBuffer | null | undefined) {
+  if (ranges === undefined || !cloud) return
   try {
-    setScope(decodeRanges(ranges, cloud.pointCount))
+    if (!ranges) throw Error('The saved area could not be downloaded.')
+    const points = decodeRanges(ranges, cloud.pointCount)
+    if (!points.length) throw Error('The server returned an empty area.')
+    setScope(points)
   } catch {
-    // The view opens on the whole plot; the next change of the area replaces the stored one.
+    warn('Could not restore the area. You are viewing the whole plot.')
     return
   }
   void findAreaOrigin(cloud, scope!.points)
@@ -3457,7 +3533,7 @@ async function selectPoint(x: number, y: number) {
   const start = performance.now()
   try {
     // Picked like the orbit pivot, so a click between the points of a tree still takes the tree.
-    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    const point = await trackPick(viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0))
     if (serial !== pickRequest) return
     const group = point === undefined ? 0 : edits.groups[point]
     if (point === undefined || !group) {
@@ -3744,7 +3820,7 @@ function showPalette() {
 }
 
 function registerCommands() {
-  const canEdit = () => !!activeEdits && !opening && !pending()
+  const canEdit = () => !!activeEdits && !opening && !pending() && !brush.active
   const instances = () => canEdit() && mode === 'instances'
   commands.register(
     {
@@ -3763,14 +3839,14 @@ function registerCommands() {
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
-    { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled, run: () => void changeHistory('undo') },
-    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo / forward', enabled: () => !redoButton.disabled, run: () => void changeHistory('redo') },
+    { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled && !brush.active, run: () => void changeHistory('undo') },
+    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo / forward', enabled: () => !redoButton.disabled && !brush.active, run: () => void changeHistory('redo') },
     {
       id: 'commit',
       keys: ['Mod+Enter'],
       label: 'Commit the edit',
       whileTyping: true,
-      enabled: () => !!editing.transaction && !!cloud && !opening && !pending(),
+      enabled: () => !!editing.transaction && !!cloud && !opening && !pending() && !brush.active,
       run: () => void commitTransaction(),
     },
     { id: 'discard-transaction', keys: [], label: 'Discard the open edit…', enabled: () => !!editing.transaction && !pending(), run: () => void discardTransaction() },

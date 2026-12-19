@@ -10,4 +10,9 @@ export type ProjectManifest = { version: 1, selectedInstanceField: number | null
 /**
  * Class names, colors, and keys per field name, so one class list fits every plot with that field.
  */
-classes?: { [key in string]?: Array<ClassDefinition> }, };
+classes?: { [key in string]?: Array<ClassDefinition> }, 
+/**
+ * Names of class values per field name, from the library's `manifest.json`, so a project
+ * opened without that library still shows them. A saved class list takes precedence.
+ */
+classNames?: { [key in string]?: { [key in string]?: string } }, };

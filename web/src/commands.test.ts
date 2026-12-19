@@ -30,6 +30,22 @@ describe('chord', () => {
 })
 
 describe('Commands', () => {
+  it('matches a held-back key whatever its command can do now, and replays it once prevented', () => {
+    const commands = new Commands()
+    let selected = false
+    const run = vi.fn()
+    commands.register({ id: 'assign', keys: ['1'], enabled: () => selected, run })
+    const event = key('1')
+    // A click's pick is still running: the key belongs to a command, though it can't run yet.
+    expect(commands.matches(event)).toBe(true)
+    expect(commands.matches(key('q'))).toBe(false)
+    Object.assign(event, { defaultPrevented: true })
+    selected = true
+    expect(commands.handle(event)).toBe(false)
+    expect(commands.handle(event, true)).toBe(true)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
   it('runs the first enabled command for a chord', () => {
     const commands = new Commands()
     const disabled = vi.fn()
@@ -43,6 +59,26 @@ describe('Commands', () => {
     expect(disabled).not.toHaveBeenCalled()
     expect(enabled).toHaveBeenCalledOnce()
     expect(event.preventDefault).toHaveBeenCalled()
+  })
+
+  it('leaves the arrow keys to a focused slider', () => {
+    class FakeElement {
+      constructor(private readonly selector: string) {}
+      closest(selector: string) { return selector === this.selector ? this : null }
+    }
+    vi.stubGlobal('Element', FakeElement)
+    try {
+      const commands = new Commands()
+      const run = vi.fn()
+      commands.register({ id: 'review-next', keys: ['ArrowRight'], run })
+      const slider = new FakeElement('input[type="range"]')
+      expect(commands.handle(key('ArrowRight', { target: slider } as never))).toBe(false)
+      expect(commands.matches(key('ArrowRight', { target: slider } as never))).toBe(false)
+      expect(commands.handle(key('ArrowRight', { target: new FakeElement('canvas') } as never))).toBe(true)
+      expect(run).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+    }
   })
 
   it('ignores repeats, handled events, and unknown chords', () => {

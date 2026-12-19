@@ -49,7 +49,7 @@ Evaluating annotation errors needs to know what the annotators started from: lab
 
 ### Library
 
-The library lists LAS/LAZ files in folders without importing them (see `src/library.rs`). The folders come from `<data>/library.json` (`<data>` is the folder that holds `plots`) and `POINT_CLOUD_LIBRARY`. The server reads only each file's header for the list and computes fingerprints on a background thread, cached in `<data>/library-index.json` by path, size and change time; `indexing` in the list is true until all are known. A library file matches a workspace when their fingerprints match. Requests name library files by the `key` from the list, never by path, so the server opens only files it found. A `manifest.json` in a library folder gives collection names, descriptions and class names, which `PlotDetails.classNames` passes on. A `<name>.tutorial.json` next to a library file (written by `tutorial/build_scene.py`) marks it as the tutorial: `PlotEntry.tutorial` is true in the list, and `PlotDetails.tutorial` carries the file's contents, the point ranges and checks the viewer's checklist reads.
+The library lists LAS/LAZ files in folders without importing them (see `src/library.rs`). The folders come from `<data>/library.json` (`<data>` is the folder that holds `plots`) and `POINT_CLOUD_LIBRARY`. The server reads only each file's header for the list and computes fingerprints on a background thread, cached in `<data>/library-index.json` by path, size and change time; `indexing` in the list is true until all are known. A library file matches a workspace when their fingerprints match. Requests name library files by the `key` from the list, never by path, so the server opens only files it found. A `manifest.json` in a library folder gives collection names, descriptions and class names, which `PlotDetails.classNames` passes on. A project of the plot keeps these names in `project.json` (`classNames`), so it shows them where the library isn't; the library's names win where both exist, and saving the session without `classNames` keeps the stored ones. A `<name>.tutorial.json` next to a library file (written by `tutorial/build_scene.py`) marks it as the tutorial: `PlotEntry.tutorial` is true in the list, and `PlotDetails.tutorial` carries the file's contents, the point ranges and checks the viewer's checklist reads.
 
 The plot ID is the first 16 hex characters of the SHA-256 fingerprint of the LAZ, so importing the same file again resumes its workspace (`resumed: true`). Importing a `.pctproject` uses its embedded `cloud.laz` and starts the session from its `project.json`. A project with saved areas also holds `areas.json` (the list of [`SavedArea`](../web/src/api-types/SavedArea.ts)) and `areas/<id>.bin` for each; importing it checks them against the cloud and keeps them. Projects without saved areas leave these entries out, so earlier versions still open them. The server keeps one plot in memory and loads another one on its first request.
 
@@ -140,9 +140,10 @@ Points that already have the destination label are left out. A step or commit th
 **Order:** `seq` counts edits per plot, starting at 1. [`PlotDetails`](../web/src/api-types/PlotDetails.ts) `editSeq` is the last stored one.
 
 - `seq = last + 1`: the edit is written to the log, then applied. Response: [`EditAccepted`](../web/src/api-types/EditAccepted.ts).
-- `seq ≤ last`: already applied. The server answers the same way, so resending after a lost response is harmless.
+- `seq ≤ last`, and the same operation and points as the stored edit with that `seq`: already applied. The server answers the same way, so resending after a lost response is harmless.
+- `seq ≤ last` with a different operation or points: `409` with `expectedSeq`. Another viewer, such as a second tab on the same plot, stored that `seq` first.
 - `seq > last + 1`: `409` with `expectedSeq`.
-- An invalid edit: `400`. The viewer then reloads the plot.
+- An invalid edit: `400`. The viewer reloads the plot after a `400` or `409`.
 
 ### Edit sources
 
