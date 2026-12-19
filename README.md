@@ -36,7 +36,7 @@ The checklist at the top of the left panel shows the current step and its keys. 
 
 **Skip this step** moves on, **Hide** folds the list, and **Restart** discards all edits to the plot and starts the checklist again. The browser remembers which actions you completed and which steps you skipped. The last step asks a few questions about the tool. Please send your answers to whoever gave it to you.
 
-**?** shows every key and what the mouse does. The list comes from the same registry as the keys themselves, so it always matches.
+**?** shows every key and what the mouse does, and says in a line each what the words the keys use mean: area, context, focus, review, peek and commit. The list comes from the same registry as the keys themselves, so it always matches.
 
 ### Plots
 
