@@ -3209,7 +3209,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     const [positions, colors, area] = await Promise.all([
       buffer(url + '/positions', dataset.pointCount * 12),
       colorUrl ? buffer(colorUrl, dataset.pointCount * 3) : undefined,
-      dataset.areaPoints ? buffer(url + '/area').catch(() => undefined) : undefined,
+      dataset.areaPoints ? buffer(url + '/area').catch(() => null) : undefined,
     ])
     colorRequest++
     groupRequest++
@@ -3320,12 +3320,15 @@ async function loadTutorial(dataset: Cloud) {
 }
 
 /** Isolates the area the server kept for the plot being opened, if it fits. */
-function restoreArea(ranges: ArrayBuffer | undefined) {
-  if (!ranges || !cloud) return
+function restoreArea(ranges: ArrayBuffer | null | undefined) {
+  if (ranges === undefined || !cloud) return
   try {
-    setScope(decodeRanges(ranges, cloud.pointCount))
+    if (!ranges) throw Error('The saved area could not be downloaded.')
+    const points = decodeRanges(ranges, cloud.pointCount)
+    if (!points.length) throw Error('The server returned an empty area.')
+    setScope(points)
   } catch {
-    // The view opens on the whole plot; the next change of the area replaces the stored one.
+    warn('Could not restore the area. You are viewing the whole plot.')
     return
   }
   void findAreaOrigin(cloud, scope!.points)
