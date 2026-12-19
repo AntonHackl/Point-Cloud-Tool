@@ -184,6 +184,8 @@ kbd {
 .review-parts[data-kind="missing"]:not([data-minor]) { background: #1c3330; color: #8adfd0; }
 /* Two trees in one, or a top without its stem. */
 .review-parts[data-kind="stems"] { background: #2a2340; color: #cdb8ff; }
+/* A piece of the crown in another tree's space. */
+.review-parts[data-kind="crown"] { background: #1f2f1c; color: #b5e09a; }
 .no-field { margin: 0; line-height: 1.45; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 

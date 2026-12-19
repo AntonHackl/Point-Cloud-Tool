@@ -6,6 +6,7 @@ import { ORPHAN_GAP, type GroupOrphans } from './orphans'
 import type { InstanceOrphansInput } from './instance-orphans.worker'
 import type { GroupStems } from './stems'
 import type { StemsInput } from './stems.worker'
+import type { GroupCrown } from './crowns'
 
 export { STRAY_GAP }
 
@@ -207,6 +208,8 @@ export async function findGround(positions: Float32Array, signal: AbortSignal) {
   }
 }
 
+type StemsResult = { stems: GroupStems[]; crowns: GroupCrown[]; heights: Float32Array }
+
 export async function findStems(
   positions: Float32Array, heights: Float32Array | undefined, groups: Uint32Array, unassigned: Uint8Array, signal: AbortSignal,
 ) {
@@ -215,10 +218,10 @@ export async function findStems(
   const input: StemsInput = { positions, heights, groups: groups.slice(), unassigned }
   let cancel: () => void
   try {
-    return await new Promise<{ stems: GroupStems[]; heights: Float32Array }>((resolve, reject) => {
+    return await new Promise<StemsResult>((resolve, reject) => {
       cancel = () => reject(signal.reason)
       signal.addEventListener('abort', cancel, { once: true })
-      worker.onmessage = ({ data }: MessageEvent<{ stems: GroupStems[]; heights: Float32Array }>) => resolve(data)
+      worker.onmessage = ({ data }: MessageEvent<StemsResult>) => resolve(data)
       worker.onerror = event => reject(Error(event.message || 'Could not check the stems.'))
       worker.postMessage(input, [input.groups.buffer])
     })
