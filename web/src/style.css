@@ -416,6 +416,7 @@ kbd {
 .frame-rate-bars > span { flex: 0 0 3px; background: var(--accent); border-right: 1px solid #0d171d; }
 
 .neighbour-list { max-height: 30vh; overflow: auto; }
+.stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
 .palette-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; }
 
 /* Command search (Ctrl+K) */

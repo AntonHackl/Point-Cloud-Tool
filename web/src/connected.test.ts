@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { connectedPart } from './connected'
+import { connectedPart, connectedParts } from './connected'
 
 /** Points along x at the given positions, all in group 1 unless `groups` says otherwise. */
 function line(xs: number[], groups = xs.map(() => 1)) {
@@ -57,5 +57,48 @@ describe('connectedPart', () => {
     const part = connectedPart(positions, groups, 0, 0.2)
     expect(part.length).toBe(count)
     expect(performance.now() - start).toBeLessThan(3000)
+  })
+})
+
+describe('connectedParts', () => {
+  it('labels interleaved points by the first point in each part', () => {
+    const { positions, groups } = line([-3, 5, -2.9, 2, 5.1, -2.8])
+    const { labels, sizes } = connectedParts(positions, 0.5)
+    expect([...labels]).toEqual([0, 1, 0, 2, 1, 0])
+    expect(sizes).toEqual([3, 2, 1])
+    for (let seed = 0; seed < labels.length; seed++) {
+      const members = Array.from(labels.keys()).filter(point => labels[point] === labels[seed])
+      expect([...connectedPart(positions, groups, seed, 0.5)]).toEqual(members)
+    }
+  })
+
+  it('includes corner neighbours and keeps separate cubes one empty cube apart', () => {
+    const positions = [0, 0, 0, 0.51, 0.51, 0.51, 1.55, 0.51, 0.51]
+    const { labels, sizes } = connectedParts(positions, 0.5)
+    expect([...labels]).toEqual([0, 0, 1])
+    expect(sizes).toEqual([2, 1])
+  })
+
+  it('handles an empty instance and an invalid gap', () => {
+    expect(connectedParts([], 0.5).sizes).toEqual([])
+    expect(connectedParts([0, 0, 0], 0).sizes).toEqual([])
+  })
+
+  it('labels 200,000 points in well under a second', () => {
+    const count = 200_000
+    const positions = new Float32Array(count * 3)
+    // Two connected grids with a stray point every 2 m alongside them.
+    for (let point = 0; point < count; point++) {
+      const row = Math.floor(point / 500)
+      positions[point * 3] = (point % 500) * (row === 0 ? 2 : 0.45)
+      positions[point * 3 + 1] = row === 0 ? -5 : row * 0.45 + (row >= 200 ? 2 : 0)
+    }
+    const start = performance.now()
+    const { labels, sizes } = connectedParts(positions, 0.5)
+    const elapsed = performance.now() - start
+    expect(labels.length).toBe(count)
+    expect(sizes.length).toBe(502)
+    expect(sizes.slice(-2)).toEqual([99_500, 100_000])
+    expect(elapsed).toBeLessThan(750)
   })
 })

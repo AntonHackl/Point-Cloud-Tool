@@ -20,11 +20,8 @@ export function connectedPart(
 ): Uint32Array {
   const group = groups[seed]
   if (group === undefined || !allowed(seed) || !(gap > 0)) return new Uint32Array(0)
-  // The points of the label, and the bounds of their cubes.
   let candidates = new Uint32Array(1024)
   let count = 0
-  const low = [Infinity, Infinity, Infinity]
-  const high = [-Infinity, -Infinity, -Infinity]
   for (let point = 0; point < groups.length; point++) {
     if (groups[point] !== group || !allowed(point)) continue
     if (count === candidates.length) {
@@ -33,6 +30,47 @@ export function connectedPart(
       candidates = grown
     }
     candidates[count++] = point
+  }
+  const { cubeOf, labels, flood } = binPoints(positions, count, gap, candidates)
+  const seedIndex = binarySearch(candidates, count, seed)
+  flood(cubeOf[seedIndex], 0)
+  let taken = 0
+  for (let index = 0; index < count; index++) if (labels[cubeOf[index]] === 0) taken++
+  const part = new Uint32Array(taken)
+  taken = 0
+  for (let index = 0; index < count; index++) if (labels[cubeOf[index]] === 0) part[taken++] = candidates[index]
+  return part
+}
+
+/**
+ * Labels every part of a single instance, given packed xyz for its selectable points.
+ * The parts use the Wand's cube connectivity and are numbered in first-point order.
+ */
+export function connectedParts(positions: ArrayLike<number>, gap: number) {
+  const count = positions.length / 3
+  const sizes: number[] = []
+  if (!count || !(gap > 0)) return { labels: new Int32Array(0), sizes }
+
+  const { cubeOf, labels, flood } = binPoints(positions, count, gap)
+  for (let cube = 0; cube < labels.length; cube++) {
+    if (labels[cube] !== -1) continue
+    flood(cube, sizes.length)
+    sizes.push(0)
+  }
+  const pointLabels = cubeOf.map(cube => {
+    const label = labels[cube]
+    sizes[label]++
+    return label
+  })
+  return { labels: pointLabels, sizes }
+}
+
+/** Bins the candidate points once, then labels cubes by flooding from a starting cube. */
+function binPoints(positions: ArrayLike<number>, count: number, gap: number, candidates?: Uint32Array) {
+  const low = [Infinity, Infinity, Infinity]
+  const high = [-Infinity, -Infinity, -Infinity]
+  for (let index = 0; index < count; index++) {
+    const point = candidates ? candidates[index] : index
     for (let axis = 0; axis < 3; axis++) {
       const cube = Math.floor(positions[point * 3 + axis] / gap)
       if (cube < low[axis]) low[axis] = cube
@@ -49,7 +87,7 @@ export function connectedPart(
   const cubeY: number[] = []
   const cubeZ: number[] = []
   for (let index = 0; index < count; index++) {
-    const point = candidates[index]
+    const point = candidates ? candidates[index] : index
     const x = Math.floor(positions[point * 3] / gap) - low[0]
     const y = Math.floor(positions[point * 3 + 1] / gap) - low[1]
     const z = Math.floor(positions[point * 3 + 2] / gap) - low[2]
@@ -64,39 +102,33 @@ export function connectedPart(
     }
     cubeOf[index] = cube
   }
-  // Grow from the seed's cube through touching cubes.
-  const reached = new Uint8Array(cubeX.length)
+  const labels = new Int32Array(cubeX.length).fill(-1)
   const queue = new Int32Array(cubeX.length)
-  const seedIndex = binarySearch(candidates, count, seed)
-  let head = 0
-  let tail = 0
-  reached[cubeOf[seedIndex]] = 1
-  queue[tail++] = cubeOf[seedIndex]
-  while (head < tail) {
-    const cube = queue[head++]
-    const x = cubeX[cube]
-    const y = cubeY[cube]
-    const z = cubeZ[cube]
-    for (let dz = -1; dz <= 1; dz++) {
-      for (let dy = -1; dy <= 1; dy++) {
-        for (let dx = -1; dx <= 1; dx++) {
-          const nx = x + dx
-          const ny = y + dy
-          if (nx < 0 || ny < 0 || nx >= sizeX || ny >= sizeY) continue
-          const next = cubes.get(keyOf(nx, ny, z + dz))
-          if (next === undefined || reached[next]) continue
-          reached[next] = 1
-          queue[tail++] = next
+  function flood(start: number, label: number) {
+    let tail = 1
+    labels[start] = label
+    queue[0] = start
+    for (let head = 0; head < tail; head++) {
+      const cube = queue[head]
+      const x = cubeX[cube]
+      const y = cubeY[cube]
+      const z = cubeZ[cube]
+      for (let dz = -1; dz <= 1; dz++) {
+        for (let dy = -1; dy <= 1; dy++) {
+          for (let dx = -1; dx <= 1; dx++) {
+            const nx = x + dx
+            const ny = y + dy
+            if (nx < 0 || ny < 0 || nx >= sizeX || ny >= sizeY) continue
+            const next = cubes.get(keyOf(nx, ny, z + dz))
+            if (next === undefined || labels[next] !== -1) continue
+            labels[next] = label
+            queue[tail++] = next
+          }
         }
       }
     }
   }
-  let taken = 0
-  for (let index = 0; index < count; index++) if (reached[cubeOf[index]]) taken++
-  const part = new Uint32Array(taken)
-  taken = 0
-  for (let index = 0; index < count; index++) if (reached[cubeOf[index]]) part[taken++] = candidates[index]
-  return part
+  return { cubeOf, labels, flood }
 }
 
 function binarySearch(values: Uint32Array, count: number, value: number) {

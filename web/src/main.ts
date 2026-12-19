@@ -42,6 +42,8 @@ import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
 import { connectedPart } from './connected'
+import { findStrayParts, STRAY_GAP } from './stray-parts'
+import type { StrayParts } from './stray-parts.worker'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
@@ -82,6 +84,9 @@ const farLimitControl = element<HTMLLabelElement>('far-limit')
 const farLimitSlider = element<HTMLInputElement>('far-limit-slider')
 const farLimitValue = element<HTMLOutputElement>('far-limit-value')
 const focusButton = element<HTMLButtonElement>('focus-mode')
+const strayPartsRow = element('stray-parts')
+const strayPartsCount = element('stray-parts-count')
+const selectStrayPartsButton = element<HTMLButtonElement>('select-stray-parts')
 const classToggles = element('class-toggles')
 const undoButton = element<HTMLButtonElement>('undo-move')
 const redoButton = element<HTMLButtonElement>('redo-move')
@@ -332,6 +337,13 @@ let neighbours: Neighbour[] = []
 let neighbourCache: { key: string; result: ReturnType<typeof neighbourhood> } | undefined
 /** Counts edits, so cached neighbour searches know when the labels changed. */
 let editRevision = 0
+type StraySearch = {
+  key: string
+  edits: InstanceEdits
+  controller: AbortController
+  result?: StrayParts
+}
+let strayCache: StraySearch | undefined
 const NEIGHBOUR_KEYS = 5
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
 let baseColors = 'grey'
@@ -464,6 +476,7 @@ try {
     event.preventDefault()
   })
   focusButton.addEventListener('click', cycleFocus)
+  selectStrayPartsButton.addEventListener('click', selectStrayParts)
   element('neighbour-list').addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
     if (!row || !activeEdits) return
@@ -1207,6 +1220,7 @@ function renderUi() {
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
   focusButton.hidden = mode !== 'instances'
+  renderStrayParts()
   editClassesButton.disabled = busy || !activeEdits
   renderNoInstanceField()
   reviewControls()
@@ -1668,6 +1682,60 @@ function renderNeighbours() {
     item.append(button)
     return item
   }))
+}
+
+function canSelectStrayParts() {
+  return !!strayCache?.result?.count && !opening && !pending() && !drafting() && !brush.active
+    && !moveSelection && !extending && !cutting
+}
+
+/** Search only for the focused instance, and restart when its labels or selectability change. */
+function renderStrayParts() {
+  const edits = activeEdits
+  const group = activeGroup
+  const positions = viewport.positions
+  if (mode !== 'instances' || opening || !group || !edits || !positions) {
+    strayCache?.controller.abort()
+    strayCache = undefined
+    strayPartsRow.hidden = true
+    return
+  }
+  const key = group + ':' + editRevision + ':' + viewport.selectabilityRevision
+  if (strayCache?.key !== key || strayCache.edits !== edits) {
+    strayCache?.controller.abort()
+    const cache: StraySearch = { key, edits, controller: new AbortController() }
+    strayCache = cache
+    const { signal } = cache.controller
+    void findStrayParts(positions, edits.groups, group, point => viewport.canSelect(point), signal).then(result => {
+      if (signal.aborted) return
+      cache.result = result
+      renderStrayParts()
+    }).catch(error => {
+      if (!signal.aborted) report(error)
+    })
+  }
+  const result = strayCache.result
+  strayPartsRow.hidden = !result?.count
+  selectStrayPartsButton.disabled = !canSelectStrayParts()
+  if (result?.count) {
+    strayPartsCount.textContent = counts.format(result.count) + (result.count === 1 ? ' stray part' : ' stray parts')
+      + ' · ' + counts.format(result.points.length) + (result.points.length === 1 ? ' point' : ' points')
+  }
+}
+
+function selectStrayParts() {
+  const result = strayCache?.result
+  const label = activeEdits?.instances.get(activeGroup)?.label
+  if (!result || label === undefined || !canSelectStrayParts()) return
+  pickRequest++
+  segmenter?.finish()
+  const previous = selectionNow()
+  const draft: StepDraft = {
+    kind: 'other', reason: 'stray parts of instance ' + label + ' (' + STRAY_GAP + ' m gap)',
+    mode: 'replace', start: Date.now(),
+  }
+  showLassoCount(viewport.setSelection(result.points))
+  recordSelection(previous, 'Selected stray parts', draft)
 }
 
 /** Moves the selected points to an instance, as with Move to… and a click on it. */
@@ -4109,6 +4177,7 @@ function registerCommands() {
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
     { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope) && !drafting() && !pending(), run: toggleIsolation },
     { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
+    { id: 'select-stray-parts', keys: [], label: 'Select the stray parts of the instance', enabled: canSelectStrayParts, run: selectStrayParts },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
     { id: 'peek', keys: ['v'], label: 'Peek: hold to see the colors under the selection', enabled: () => selectedCount() > 0 && !peeking, run: () => setPeek(true) },
     { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },
