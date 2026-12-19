@@ -46,6 +46,8 @@ const LAST_PLOT = 'point-cloud-tool:last-plot'
 /** `?debug` in the URL shows the frame rate and, in the Segment tool, the prepared tiles and the click window. */
 const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
+/** How often the viewer explained that a class key without a selection only shows the class; 3 or more: never again. */
+const ASSIGN_HINTS = 'point-cloud-tool:assign-hints'
 const NO_POINTS = new Uint32Array(0)
 const LASSO_NAMES: Record<SelectionOp, string> = { replace: 'Lasso', add: 'Lasso +', subtract: 'Lasso −' }
 const SEGMENT_NAMES: Record<SelectionOp, string> = { replace: 'Segment', add: 'Segment +', subtract: 'Segment −' }
@@ -1799,7 +1801,38 @@ function renderClasses(edits: InstanceEdits) {
 function chooseClass(group: number, quick = false) {
   if (!activeEdits || opening || !classCatalog.some(entry => entry.group === group)) return
   if (selectedCount() > 0) assignClass(group, quick)
-  else showInstance(activeEdits, group)
+  else {
+    showInstance(activeEdits, group)
+    explainAssigning(group)
+  }
+}
+
+/**
+ * Newcomers expect a class key to give the class they clicked in the view a new class, but
+ * without a selection the key only shows its class. The first few times, this says so.
+ */
+function explainAssigning(group: number) {
+  const label = activeEdits?.instances.get(group)?.label
+  if (label === undefined || assignHints() >= 3) return
+  storeAssignHints(assignHints() + 1)
+  toasts.show('Nothing is selected, so this only shows ' + className(label) + '. To give points this class, select them first '
+    + 'with the Lasso (X), Brush (B) or Wand (W), then press its key.', { kind: 'assign-hint', duration: 9000 })
+}
+
+function assignHints() {
+  try {
+    return Number(localStorage.getItem(ASSIGN_HINTS)) || 0
+  } catch {
+    return 3
+  }
+}
+
+function storeAssignHints(count: number) {
+  try {
+    localStorage.setItem(ASSIGN_HINTS, String(count))
+  } catch {
+    // Without storage the hint shows again in the next session, which is harmless.
+  }
 }
 
 /** Sends each group's color to the GPU: class colors in Semantic mode, label colors otherwise. */
@@ -2479,6 +2512,11 @@ function assignClass(group: number, quick = false) {
     return
   }
   recordEdit(edit, selection, counts.format(changed) + ' points → ' + name, 'class', quick)
+  // Whoever assigned a class knows how; the hint about class keys without a selection isn't needed.
+  if (assignHints() < 3) {
+    storeAssignHints(3)
+    toasts.clear('assign-hint')
+  }
 }
 
 async function applyTreeEdit(operation: 'split' | 'unassign', quick = false) {
