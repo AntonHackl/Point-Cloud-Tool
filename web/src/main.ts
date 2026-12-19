@@ -2171,6 +2171,7 @@ function randomId() {
 /** Sets the area; undefined puts the whole cloud back in it. The server stores it. */
 function setScope(points: Uint32Array | undefined) {
   if (points === scope?.points) return
+  cancelMove()
   if (cloud && !opening) areaSaver.markDirty()
   segmenter?.finish()
   // Polygons drawn inside the old scope must not reach further in the new one.
