@@ -35,6 +35,8 @@ button {
   white-space: nowrap;
 }
 button:disabled, select:disabled, input:disabled { opacity: .5; cursor: default; }
+/* Looks disabled but still reacts, for example to say why it can't be used. */
+button[aria-disabled="true"]:not(:disabled) { opacity: .5; }
 button:not(:disabled):hover { border-color: var(--accent); }
 button:focus-visible, select:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
 select { color: inherit; background: var(--raised); border: 1px solid var(--line); border-radius: 6px; padding: .35rem .45rem; }
@@ -58,7 +60,8 @@ kbd {
 .topbar {
   height: var(--topbar);
   display: grid;
-  grid-template-columns: minmax(0, 1fr) auto minmax(0, 1fr);
+  /* The controls on the right never shrink; the plot name gives way first. */
+  grid-template-columns: minmax(0, 1fr) auto minmax(max-content, 1fr);
   align-items: center;
   gap: 1rem;
   padding: 0 12px;
@@ -77,6 +80,8 @@ kbd {
 .mode-tabs button[aria-selected="true"] { background: #21403e; color: var(--accent); }
 .mode select { max-width: 14rem; }
 .top-status { display: flex; align-items: center; justify-content: flex-end; gap: .4rem; }
+.top-status > * { flex: none; }
+#point-count { white-space: nowrap; }
 .review-progress { display: flex; align-items: center; gap: .45rem; margin-right: .4rem; color: var(--muted); font-size: .85rem; white-space: nowrap; font-variant-numeric: tabular-nums; }
 .progress-bar { width: 4.5rem; height: 5px; border-radius: 3px; background: #24343c; overflow: hidden; }
 .progress-bar > span { display: block; height: 100%; width: 0; background: var(--accent); }
@@ -153,6 +158,19 @@ kbd {
 .class-visibility button { flex: 1; padding: .25rem .5rem; font-size: .82rem; }
 .tools #focus-mode[aria-pressed="true"] { background: #21403e; border-color: var(--accent); color: var(--accent); }
 #review-trees { max-height: 40vh; overflow: auto; }
+.tutorial { padding: 8px; border: 1px solid #3a5a58; border-radius: 8px; background: #17282d; }
+.tutorial h2 .muted { margin-left: .3rem; font-weight: 400; }
+.tutorial-buttons { display: flex; gap: 4px; }
+.tutorial-buttons button { padding: .15rem .45rem; font-size: .78rem; }
+.tutorial.collapsed .tutorial-steps { display: none; }
+.tutorial-steps { list-style: none; padding: 0; margin: 0; display: grid; gap: 4px; }
+.tutorial-step { color: var(--muted); font-size: .88rem; }
+.tutorial-step.done { color: var(--accent); }
+.tutorial-step.current { display: grid; gap: 6px; padding: 6px 0; color: inherit; }
+.tutorial-step.current .tutorial-title { font-weight: 650; }
+.tutorial-step p { margin: 0; line-height: 1.45; }
+.tutorial-step p.tutorial-missing { color: var(--accent); }
+.tutorial-step button { justify-self: start; padding: .15rem .5rem; font-size: .78rem; }
 .review-card { display: grid; gap: 7px; padding: 8px; border: 1px solid #3a5a58; border-radius: 8px; background: #17282d; margin-bottom: 8px; }
 .review-current { font-weight: 650; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
@@ -166,29 +184,41 @@ kbd {
 #viewport[data-lasso="replace"] canvas, #viewport[data-lasso="add"] canvas, #viewport[data-lasso="subtract"] canvas { cursor: crosshair; }
 #viewport[data-brush="add"] canvas, #viewport[data-brush="subtract"] canvas { cursor: none; }
 #viewport .viewport-crosshair { inset: auto; z-index: 1; pointer-events: none; image-rendering: pixelated; }
-.empty { position: absolute; z-index: 1; inset: 0; display: grid; place-items: center; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
+.empty { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1.5rem; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
+.start-tutorial { display: grid; justify-items: center; gap: 0.75rem; max-width: 26rem; pointer-events: auto; }
+.start-tutorial[hidden] { display: none; }
+.start-tutorial h2 { margin: 0; color: var(--text); font-size: 1.25rem; }
+.start-tutorial p { margin: 0; }
+.start-tutorial button { padding: 0.5rem 1.25rem; font-size: 1rem; }
 .tools, .view-tools, .notices, .bottom, .hint, .frame-rate { position: absolute; z-index: 2; }
-.tools, .view-tools {
-  top: 10px;
+.tools, .view-tools, .view-group {
   display: flex;
   align-items: center;
   gap: 6px;
+}
+.tools, .view-tools { top: 10px; }
+/* The view tools are two bars side by side, so they can stack when the view is narrow. */
+.tools, .view-group {
   padding: 4px;
   border: 1px solid var(--line);
   border-radius: 8px;
   background: rgb(20 32 38 / .92);
 }
-.tools { left: 10px; flex-wrap: wrap; max-width: calc(100% - var(--view-tools-width, 0px) - 30px); }
-.view-tools { right: 10px; }
+/* The tools on the left keep room for their widest button; the view tools wrap before they reach them. */
+.tools { left: 10px; flex-wrap: wrap; min-width: var(--tools-min); max-width: max(var(--tools-min), calc(100% - var(--view-tools-width, 0px) - 30px)); }
+.view-tools { right: 10px; flex-wrap: wrap; justify-content: flex-end; max-width: calc(100% - var(--tools-min) - 30px); pointer-events: none; }
+.view-group { flex-wrap: wrap; justify-content: flex-end; pointer-events: auto; }
+#viewport { --tools-min: 11.6rem; }
 .tools [aria-pressed="true"] { background: var(--selection); border-color: var(--selection); color: #3a0b25; }
 .brush-size { display: flex; align-items: center; gap: .4rem; padding: 0 .3rem; color: var(--muted); font-size: .85rem; }
 .brush-size[hidden] { display: none; }
-.brush-size input { width: 7rem; accent-color: var(--selection); }
-.brush-size output { min-width: 3.2rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
+.brush-size { flex: 1 1 auto; min-width: 0; }
+.brush-size input { flex: 1 1 7rem; width: 7rem; min-width: 3rem; accent-color: var(--selection); }
+.brush-size output { min-width: 3.2rem; color: #e6eef2; font-variant-numeric: tabular-nums; white-space: nowrap; }
 .color-control { display: flex; align-items: center; gap: .4rem; padding-left: .3rem; color: var(--muted); font-size: .85rem; }
-.color-control select { max-width: 11rem; }
+.color-control select { max-width: 9.5rem; }
 .point-size { display: flex; align-items: center; gap: .4rem; padding: 0 .3rem; color: var(--muted); font-size: .85rem; }
-.point-size input { width: 6rem; accent-color: var(--accent); }
+.point-size input { width: 5rem; accent-color: var(--accent); }
 .point-size[hidden] { display: none; }
 .split-button { display: flex; }
 .split-button > button:first-child { border-top-right-radius: 0; border-bottom-right-radius: 0; }
@@ -205,7 +235,20 @@ kbd {
 .point-size output { min-width: 2.8rem; color: #e6eef2; font-variant-numeric: tabular-nums; }
 /* While the history drawer is open, the bars in the middle center on the space left of it. */
 .history-open { --drawer-space: calc(20rem + 20px); }
-.notices { top: 60px; left: calc((100% - var(--drawer-space, 0px)) / 2); transform: translateX(-50%); display: grid; gap: 6px; width: min(34rem, max(16rem, calc(100% - 32px - var(--drawer-space, 0px)))); pointer-events: none; }
+/*
+ * The chips and the edit bar sit below the view tools, centered, but move right of
+ * the tools on the left when the view is too narrow to center them beside those.
+ */
+.notices {
+  --notices-width: min(34rem, max(16rem, calc(100% - 32px - var(--drawer-space, 0px))), calc(100% - var(--tools-right, 0px) - 20px - var(--drawer-space, 0px)));
+  top: calc(var(--view-tools-bottom, 53px) + 7px);
+  left: max(calc((100% - var(--drawer-space, 0px)) / 2), calc(var(--tools-right, 0px) + 10px + var(--notices-width) / 2));
+  transform: translateX(-50%);
+  display: grid;
+  gap: 6px;
+  width: var(--notices-width);
+  pointer-events: none;
+}
 .notices > * { pointer-events: auto; }
 .status, .gpu-warning { padding: .5rem .75rem; border-radius: 6px; background: #20303a; overflow-wrap: anywhere; }
 .status:empty { display: none; }
@@ -239,7 +282,7 @@ kbd {
 .history-drawer {
   position: absolute;
   z-index: 2;
-  top: 56px;
+  top: calc(var(--view-tools-bottom, 51px) + 5px);
   right: 10px;
   bottom: 40px;
   width: min(20rem, calc(100% - 20px));
@@ -347,8 +390,6 @@ kbd {
 
 .neighbour-list { max-height: 30vh; overflow: auto; }
 .palette-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; }
-.annotator-button { padding: .3rem .55rem; color: var(--muted); font-size: .85rem; white-space: nowrap; }
-.annotator-button[data-unset] { color: #ffd28a; }
 
 /* Command search (Ctrl+K) */
 .palette { width: min(36rem, calc(100vw - 2rem)); padding: 0; margin-top: 12vh; overflow: hidden; }
@@ -375,6 +416,13 @@ dialog p { margin-bottom: .75rem; }
 .dialog-actions { display: flex; justify-content: space-between; gap: .5rem; flex-wrap: wrap; margin-top: 1rem; }
 .dialog-actions > div { display: flex; gap: .5rem; flex-wrap: wrap; }
 .confirm-dialog { max-width: 26rem; }
+.shortcuts { width: 46rem; max-width: calc(100vw - 2rem); }
+/* One grid for both groups, so their key columns line up. */
+.shortcuts-body { display: grid; grid-template-columns: max-content 1fr; gap: .3rem .9rem; align-items: baseline; max-height: 62vh; overflow: auto; }
+.shortcuts-body section, .shortcuts-body dl { display: contents; }
+.shortcuts h3 { grid-column: 1 / -1; margin: .75rem 0 .1rem; font-size: .9rem; color: var(--muted); }
+.shortcuts dt { text-align: right; }
+.shortcuts dd { margin: 0; }
 .confirm-dialog .dialog-actions { justify-content: flex-end; }
 button.danger { color: var(--error); background: var(--error-bg); border-color: #7a3d3d; font-weight: 650; }
 .class-editor { width: 40rem; }
@@ -389,6 +437,11 @@ button.danger { color: var(--error); background: var(--error-bg); border-color: 
 .class-editor select { width: auto; padding: .3rem .4rem; }
 .form-error { color: #ffb4a8; min-height: 1.2em; margin: .5rem 0 0; }
 .form-error:empty { display: none; }
+
+/* On smaller screens the top bar drops the point count, the progress bar and a label, so the plot name stays readable. */
+@media (max-width: 1240px) {
+  #point-count, .progress-bar, .palette-label { display: none; }
+}
 
 @media (max-width: 900px) {
   .topbar { grid-template-columns: minmax(0, 1fr) auto; height: auto; padding: 8px 12px; }

@@ -4,7 +4,7 @@ import { ago, formatPoints, groupTree, listLines, matches, recentEntries, status
 
 const entry = (name: string, groups: string[], workspace?: Partial<PlotEntry['workspace'] & object>, description?: string): PlotEntry => ({
   key: groups.join('/') + '/' + name, library: groups[0] !== 'Uploaded', name, groups, collection: groups.join(' / '),
-  description: description ?? null, pointCount: 1000, hasRgb: false, instances: true, sameAs: null,
+  description: description ?? null, pointCount: 1000, hasRgb: false, instances: true, sameAs: null, tutorial: false,
   workspace: workspace ? { id: workspace.id ?? name, edited: workspace.edited ?? false, updatedAt: workspace.updatedAt ?? 0 } : null,
 })
 

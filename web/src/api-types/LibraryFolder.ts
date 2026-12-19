@@ -5,6 +5,6 @@
  */
 export type LibraryFolder = { path: string, 
 /**
- * Set through `POINT_CLOUD_LIBRARY`, so it can't be removed in the viewer.
+ * Set through `POINT_CLOUD_LIBRARY`, or the release's samples, so it can't be removed in the viewer.
  */
 fixed: boolean, exists: boolean, };

@@ -25,6 +25,7 @@ describe('chord', () => {
     expect(formatChord('Mod+Shift+z', false)).toBe('Ctrl+Shift+Z')
     expect(formatChord('Mod+Shift+z', true)).toBe('⌘⇧Z')
     expect(formatChord('Escape', false)).toBe('Esc')
+    expect(formatChord('ArrowLeft', false)).toBe('←')
   })
 })
 

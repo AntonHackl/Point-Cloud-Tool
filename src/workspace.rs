@@ -113,6 +113,9 @@ pub struct PlotDetails {
     pub areas: Vec<SavedArea>,
     /// Class names from the library's manifest, by field name and label.
     pub class_names: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    /// The tutorial of a library file (`<name>.tutorial.json` next to it), or null.
+    #[ts(type = "unknown")]
+    pub tutorial: Option<serde_json::Value>,
     /// Whether the edit log may be compacted: not once an edit recorded its source,
     /// which evaluating annotation errors needs whole.
     pub compactable: bool,
@@ -469,7 +472,17 @@ impl Workspaces {
     }
 
     pub fn open(&self, id: &str) -> Result<Plot, String> {
-        Plot::open(id.to_owned(), self.directory(id)?)
+        self.open_with(id, &Default::default())
+    }
+
+    /// Opens a plot whose integer fields use the given labels for unassigned points,
+    /// unless the file declares its own (see `Cloud::assume_unassigned`).
+    pub fn open_with(
+        &self,
+        id: &str,
+        unassigned: &std::collections::BTreeMap<String, i64>,
+    ) -> Result<Plot, String> {
+        Plot::open(id.to_owned(), self.directory(id)?, unassigned)
     }
 
     pub fn delete(&self, id: &str) -> Result<(), String> {
@@ -497,12 +510,17 @@ struct PlotState {
 }
 
 impl Plot {
-    fn open(id: String, directory: PathBuf) -> Result<Self, String> {
+    fn open(
+        id: String,
+        directory: PathBuf,
+        unassigned: &std::collections::BTreeMap<String, i64>,
+    ) -> Result<Self, String> {
         let info: PlotInfo = serde_json::from_slice(
             &std::fs::read(directory.join(INFO)).map_err(|error| error.to_string())?,
         )
         .map_err(|error| format!("The workspace is damaged: {error}"))?;
-        let cloud = Cloud::open(directory.join(SOURCE), 0, info.name.clone())?;
+        let mut cloud = Cloud::open(directory.join(SOURCE), 0, info.name.clone())?;
+        cloud.assume_unassigned(unassigned);
         let session = match std::fs::read(directory.join(SESSION)) {
             Ok(bytes) => Some(ProjectManifest::decode(&bytes)?),
             Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
@@ -586,6 +604,7 @@ impl Plot {
             camera: state.camera,
             areas: state.saved.clone(),
             class_names: Default::default(),
+            tutorial: None,
             compactable: state.edits.compactable().is_ok(),
         }
     }

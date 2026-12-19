@@ -24,4 +24,8 @@ hasRgb: boolean | null, instances: boolean | null, workspace: WorkspaceStatus | 
 /**
  * Another library file with the same content. Both share one workspace.
  */
-sameAs: string | null, };
+sameAs: string | null, 
+/**
+ * A library file with a `<name>.tutorial.json` next to it: the start screen offers it.
+ */
+tutorial: boolean, };

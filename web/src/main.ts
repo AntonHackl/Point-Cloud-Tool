@@ -21,17 +21,18 @@ import { Edit, revertPlan, type Commit, type FieldChange } from './history'
 import { Editing, OutOfSync, type EditTool, type Moved, type View } from './editing'
 import { boxOf, CONTEXT, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
 import { openPalette, type PaletteItem } from './palette'
+import { openShortcuts, shortcutRows } from './shortcuts'
 import { formatPoints, openFolderEditor, openPlotBrowser } from './plot-browser'
 import type { PlotEntry } from './api-types/PlotEntry'
 import { InstanceEdits } from './instance-edits'
 import { Brush, radiusAt, sliderPosition } from './brush'
 import { Lasso } from './lasso'
 import { operationFor, type SelectionOp } from './polygon'
-import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, Segmenter, type SegmentDomain, type SegmentObject } from './segment'
-import type { SegmentStatus } from './api-types/SegmentStatus'
+import { describeMap, describeResult, DOMAINS, requestMap, requestSegment, requestStatus, Segmenter, type SegmentDomain, type SegmentObject } from './segment'
 import { createStore } from './store'
 import { Toasts } from './toasts'
 import { compareTreeIds, loadReview, type ReviewProgress, type ReviewTree } from './tree-review'
+import { parseTutorial, TutorialPanel } from './tutorial'
 import type {
   Cloud, EditMode, Field, FreeLabels, LabelEntry, LabelTable, PlotList, ProjectManifest,
 } from './types'
@@ -39,11 +40,9 @@ import { Viewport } from './viewport'
 import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
-import { editSource, sameSelection, single, SelectionTracker, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
+import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
-/** The annotator code stored with each edit, set once per browser. */
-const ANNOTATOR = 'point-cloud-tool:annotator'
 /** `?debug` in the URL shows the frame rate and, in the Segment tool, the prepared tiles and the click window. */
 const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
@@ -67,6 +66,7 @@ const lassoButton = element<HTMLButtonElement>('lasso')
 const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
 const brushButton = element<HTMLButtonElement>('brush')
 const segmentButton = element<HTMLButtonElement>('segment')
+const wandButton = element<HTMLButtonElement>('wand')
 const segmentDomain = element<HTMLSelectElement>('segment-domain')
 const brushSize = element<HTMLLabelElement>('brush-size')
 const brushSizeSlider = element<HTMLInputElement>('brush-size-slider')
@@ -82,7 +82,6 @@ const exportButton = element<HTMLButtonElement>('export-laz')
 const saveProjectButton = element<HTMLButtonElement>('save-project')
 const discardButton = element<HTMLButtonElement>('discard-edits')
 const compactButton = element<HTMLButtonElement>('compact-log')
-const annotatorButton = element<HTMLButtonElement>('annotator-button')
 const menuButton = element<HTMLButtonElement>('menu-button')
 const menu = element('menu')
 const areasButton = element<HTMLButtonElement>('areas-button')
@@ -97,7 +96,6 @@ const ssaoStrengthSlider = element<HTMLInputElement>('ssao-strength-slider')
 const ssaoStrengthValue = element<HTMLOutputElement>('ssao-strength-value')
 const ssaoRadiusSlider = element<HTMLInputElement>('ssao-radius-slider')
 const ssaoRadiusValue = element<HTMLOutputElement>('ssao-radius-value')
-const startReviewButton = element<HTMLButtonElement>('start-review')
 const previousTreeButton = element<HTMLButtonElement>('review-previous')
 const nextTreeButton = element<HTMLButtonElement>('review-next')
 const markReviewedButton = element<HTMLButtonElement>('review-done')
@@ -112,6 +110,12 @@ const actionBar = element('action-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
+const tutorial = new TutorialPanel({
+  section: element('tutorial'),
+  segmentWorks: () => segmenter?.state.get().service !== 'off',
+  restart: discardEdits,
+  notify,
+})
 const transactionBar = element<HTMLFormElement>('transaction-bar')
 const commitMessage = element<HTMLInputElement>('commit-message')
 const historyButton = element<HTMLButtonElement>('history-button')
@@ -193,6 +197,9 @@ let brush: Brush
 let segmenter: Segmenter | undefined
 /** The Segment tool is on. */
 const segmentTool = () => !!segmenter?.state.get().tool
+/** The Wand is on: a click selects every point with the label of the point clicked. */
+let wandOn = false
+const wandTool = () => wandOn
 /** The Segment tool has clicks on an object. */
 const segmenting = () => !!segmenter?.active
 /** The selection before the Segment tool's current object, for its step in the history. */
@@ -243,6 +250,8 @@ const areaHistory = new AreaHistory()
  */
 let contextShown = false
 let contextHeld = false
+/** V is held: the selection is drawn like the other points, to see the colors under it. */
+let peeking = false
 /** When G went down, to tell a tap from a hold. */
 let contextPressed = 0
 /** Highlight the points the open edit changes. */
@@ -266,8 +275,6 @@ const stepsOf = new WeakMap<Uint32Array, SelectionSteps>()
 const sourceSession = randomId()
 /** The server would compact the open plot's edit log: no operation in it records a source. */
 let compactable = false
-/** The annotator code was asked for since the page loaded, so opening another plot doesn't ask again. */
-let annotatorAsked = false
 /** What the history drawer last showed, so it redraws only after a change. */
 let historyShown = ''
 let activeField: number | undefined
@@ -284,8 +291,6 @@ let activeEdits: InstanceEdits | undefined
 const reviewByField = new Map<number, ReviewProgress>()
 let reviewProgress: ReviewProgress | undefined
 let reviewRows: ReviewTree[] = []
-let reviewRequest = 0
-let reviewLoading = false
 /** The labels of every field loaded since the plot opened, kept up to date by edits, undo, and redo. */
 const fieldLabels = new Map<number, InstanceEdits>()
 let moveSelection: Uint32Array | undefined
@@ -325,6 +330,7 @@ let farLimitScrolled = false
 try {
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y, event) => {
     if (segmentTool()) void segmentClick(x, y, event)
+    else if (wandTool()) void wandClick(x, y, event)
     else void selectPoint(x, y)
   })
   showGpu()
@@ -339,7 +345,7 @@ try {
   ssaoStrengthSlider.addEventListener('input', () => display.set({ ssaoStrength: clampSsaoStrength(Number(ssaoStrengthSlider.value)) }))
   ssaoRadiusSlider.addEventListener('input', () => display.set({ ssaoRadius: clampSsaoRadius(Number(ssaoRadiusSlider.value)) }))
   lasso = new Lasso(viewportContainer, {
-    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool() && !segmentTool(),
+    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool() && !segmentTool() && !wandTool(),
     finish: (path, op, started) => {
       const previous = selectionNow()
       const corners = path.map(({ x, y }): [number, number] => [tenth(x), tenth(y)])
@@ -369,6 +375,7 @@ try {
     change: ({ tool, op, radius }) => selection.set({ brush: tool, erasing: op === 'subtract', brushRadius: radius }),
   })
   segmenter = new Segmenter({
+    status: requestStatus,
     segment: (clicks, domain) => {
       if (!cloud) return Promise.reject(Error('No plot is open.'))
       return requestSegment(cloud.id, clicks, domain)
@@ -404,10 +411,13 @@ try {
     return option
   }))
   segmentDomain.addEventListener('change', () => segmenter?.setDomain(segmentDomain.value as SegmentDomain))
-  segmentButton.addEventListener('click', () => setTool(segmentTool() ? 'view' : 'segment'))
+  segmentButton.addEventListener('click', () => void toggleSegment())
+  // Whether SNAP runs decides how the Segment button looks; a plot opened meanwhile is prepared once it does.
+  void segmenter.checkService()
   selection.subscribe(() => renderUi())
   lassoButton.addEventListener('click', () => setTool(lassoTool() ? 'view' : 'lasso'))
   brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
+  wandButton.addEventListener('click', () => setTool(wandTool() ? 'view' : 'wand'))
   brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   farLimitSlider.addEventListener('input', () => setFarLimit(farLimitAt(Number(farLimitSlider.value), viewport.farRange())))
@@ -458,7 +468,13 @@ try {
   window.addEventListener('keyup', event => {
     if (event.key.toLowerCase() === 'g' && contextHeld) releaseContext(performance.now() - contextPressed < TAP_MS)
   })
-  window.addEventListener('blur', () => { if (contextHeld) releaseContext(false) })
+  window.addEventListener('keyup', event => {
+    if (event.key.toLowerCase() === 'v' && peeking) setPeek(false)
+  })
+  window.addEventListener('blur', () => {
+    if (contextHeld) releaseContext(false)
+    if (peeking) setPeek(false)
+  })
   element('show-changes').addEventListener('click', toggleShowChanges)
   historyList.addEventListener('pointerover', event => {
     const item = historyItemAt(event.target as HTMLElement)
@@ -488,6 +504,9 @@ try {
   exportButton.addEventListener('click', () => { void downloadCloud('laz') })
   saveProjectButton.addEventListener('click', () => { void downloadCloud('project') })
   discardButton.addEventListener('click', () => { void discardEdits() })
+  // The tutorial's first step: moving the view by hand.
+  viewportContainer.addEventListener('wheel', () => tutorial.event('view-moved'), { passive: true })
+  viewportContainer.addEventListener('pointermove', event => { if (event.buttons) tutorial.event('view-moved') })
   compactButton.addEventListener('click', () => { void compactLog() })
   open.addEventListener('click', () => input.click())
   for (const next of ['semantic', 'instances'] as const) {
@@ -507,7 +526,6 @@ try {
     const button = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-action]')
     if (button && !button.disabled) runAction(button.dataset.action as Action, Number(button.dataset.group), event.shiftKey)
   })
-  startReviewButton.addEventListener('click', () => { void startReview() })
   previousTreeButton.addEventListener('click', () => stepReview(-1))
   nextTreeButton.addEventListener('click', () => stepReview(1))
   markReviewedButton.addEventListener('click', markReviewed)
@@ -547,7 +565,10 @@ try {
   })
   registerCommands()
   window.addEventListener('keydown', event => { commands.handle(event) })
-  new ResizeObserver(placeOverlays).observe(viewportContainer)
+  const overlays = new ResizeObserver(placeOverlays)
+  for (const observed of [viewportContainer, element('view-tools'), document.querySelector<HTMLElement>('.tools')!]) {
+    overlays.observe(observed)
+  }
   autosaver.state.subscribe(showSaveState)
   editQueue.state.subscribe(showSaveState)
   areaSaver.state.subscribe(showSaveState)
@@ -566,6 +587,7 @@ try {
   })
   plotButton.addEventListener('click', showPlotBrowser)
   element('open-plot').addEventListener('click', showPlotBrowser)
+  element('start-tutorial-button').addEventListener('click', () => { void startTutorial() })
   element('library-folders').addEventListener('click', () => void editLibraryFolders())
   // Dropping LAS/LAZ or project files on the window uploads the first one, like Open file…;
   // a `*.labels.json` dropped with it says where its labels came from.
@@ -589,8 +611,6 @@ try {
     input.value = ''
     if (files.length) openFiles(files)
   })
-  annotatorButton.addEventListener('click', () => void askAnnotator())
-  renderAnnotator()
   color.addEventListener('change', () => {
     const field = cloud?.fields.find(field => String(field.id) === color.value)
     if (field) scale.value = field.categorical ? 'categories' : 'gradient'
@@ -700,6 +720,12 @@ function pressContext() {
   contextHeld = true
   contextPressed = performance.now()
   applyContext()
+}
+
+/** V: while held, the selection shows the plain colors under it. */
+function setPeek(peek: boolean) {
+  peeking = peek
+  viewport.setPeek(peek)
 }
 
 /** G came up: a tap keeps the flip, a hold undoes it. */
@@ -1093,7 +1119,15 @@ function renderUi() {
   lassoButton.setAttribute('aria-pressed', String(lassoTool()))
   brushButton.setAttribute('aria-pressed', String(brushTool()))
   segmentButton.setAttribute('aria-pressed', String(segmentTool()))
+  wandButton.setAttribute('aria-pressed', String(wandTool()))
   const segmentState = segmenter?.state.get()
+  // Without SNAP the button looks disabled, but a click still says why.
+  const service = segmentState?.service
+  tutorial.setSegmentWorks(service !== 'off')
+  segmentButton.setAttribute('aria-disabled', String(service !== 'ready'))
+  segmentButton.title = service === 'ready' || service === undefined
+    ? 'Click an object to select it, computed by SNAP; more clicks add missed parts (S)'
+    : service === 'starting' ? 'Segment: SNAP is starting, ready in a few seconds (S)' : (segmentState?.serviceError ?? 'Segment is off') + ' (S)'
   segmentDomain.parentElement!.hidden = !segmentTool()
   if (segmentState && segmentDomain.value !== segmentState.domain) segmentDomain.value = segmentState.domain
   brushSize.hidden = !brushTool()
@@ -1129,7 +1163,7 @@ function renderUi() {
     : ''
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
-  lassoButton.disabled = brushButton.disabled = segmentButton.disabled = busy || !cloud
+  lassoButton.disabled = brushButton.disabled = segmentButton.disabled = wandButton.disabled = busy || !cloud
   focusButton.disabled = busy || !activeEdits
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
@@ -1171,12 +1205,23 @@ function actionModel(): ActionBarModel {
 
 /**
  * Keeps the overlays of the view apart: the action bar sits above the hint line,
- * however many lines it wraps to, and the tools on the left wrap before they reach
- * the view tools on the right.
+ * however many lines it wraps to, the tools on the left wrap before they reach
+ * the view tools on the right, and the bars in the middle sit below the view tools
+ * and right of the tools when those reach as low.
  */
 function placeOverlays() {
+  const viewTools = element('view-tools')
+  const tools = document.querySelector<HTMLElement>('.tools')!
   viewportContainer.style.setProperty('--hint-height', hint.offsetHeight + 'px')
-  viewportContainer.style.setProperty('--view-tools-width', element('view-tools').offsetWidth + 'px')
+  // The view tools wrap within a wide box, so their width is how far their groups reach to the left.
+  const groups = [...viewTools.children] as HTMLElement[]
+  const reach = viewTools.offsetWidth - Math.min(...groups.map(group => group.offsetLeft))
+  viewportContainer.style.setProperty('--view-tools-width', reach + 'px')
+  const viewToolsBottom = viewTools.offsetTop + viewTools.offsetHeight
+  viewportContainer.style.setProperty('--view-tools-bottom', viewToolsBottom + 'px')
+  // The bars in the middle start below the view tools, so they only make room for tools reaching lower.
+  const toolsBelow = tools.offsetTop + tools.offsetHeight > viewToolsBottom
+  viewportContainer.style.setProperty('--tools-right', toolsBelow ? tools.offsetLeft + tools.offsetWidth + 'px' : '0px')
 }
 
 /** One line at the bottom of the view with what the mouse and keys do right now. */
@@ -1208,6 +1253,11 @@ function renderHint() {
       parts.push(['Click', 'an object'], ['Shift / Ctrl+click', 'add / remove an object'])
     }
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['S', 'back to view'])
+  } else if (wandTool()) {
+    title = 'Wand'
+    const what = mode === 'semantic' ? 'class' : 'instance'
+    parts.push(['Click', 'select its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (mode === 'semantic' ? 'a class' : 'an instance')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
+      ['Scroll', 'zoom'], ['W', 'back to view'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
     parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
@@ -1219,9 +1269,10 @@ function renderHint() {
   } else {
     title = 'View'
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['Click', 'select'], ['X', 'lasso'], ['B', 'brush'], ['S', 'segment'],
-      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot'], ...(currentOrigin() && !currentOrigin()!.changed ? [['Shift+A', 'done, next area']] : [])] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'])
-    if (!markReviewedButton.disabled) parts.push(['Space', 'done, next'])
+      ['Shift / Ctrl+click', 'lasso add / remove'], ['H', 'hide, again to show'], ['Shift+H', scope ? 'isolate / end' : 'isolate'], ...(scope ? [['G', 'tap / hold: context'], ['R', 'cut from area'], ['A', 'whole plot'], ...(currentOrigin() && !currentOrigin()!.changed ? [['Shift+A', 'done, next area']] : [])] as [string, string][] : lastArea ? [['A', 'back to the area']] as [string, string][] : []), ['I', 'focus'], ['F', 'frame'], ['C', 'colors'], ['Ctrl+K', 'all commands'], ['?', 'keys'])
+    if (!markReviewedButton.disabled) parts.push(['Space', reviewRows.some(row => row.group === activeGroup) ? 'done, next' : 'start review'])
   }
+  if (selectedCount() > 0 && !moveSelection && !drafting()) parts.push(['Hold V', 'colors under the selection'])
   if (extending && !moveSelection) {
     title = 'Extend · ' + title
     parts.unshift(['Lasso / brush faded points', 'add them to the area'], ['E / Esc', 'stop extending'])
@@ -1232,7 +1283,7 @@ function renderHint() {
   const heading = document.createElement('b')
   heading.textContent = title
   requestAnimationFrame(placeOverlays)
-  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || segmentTool() || drafting() ? 'lasso' : 'view'
+  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || segmentTool() || wandTool() || drafting() ? 'lasso' : 'view'
   hint.replaceChildren(heading, ...parts.map(([keys, meaning]) => {
     const item = document.createElement('span')
     const key = document.createElement('kbd')
@@ -1546,6 +1597,7 @@ function cycleFocus() {
 
 /** F: frames the selection, else the instance in focus or the selected class or instance. */
 function frameView() {
+  tutorial.event('framed')
   const box = viewport.selectionBox() ?? scopeBox()
   if (box) return viewport.frameBox(box.min, box.max)
   const focused = focusTarget && instanceBoxes ? boxOf(instanceBoxes, focusTarget) : undefined
@@ -1806,51 +1858,42 @@ function applyClassLists() {
 }
 
 function reviewControls() {
-  const busy = opening || pending() || reviewLoading || !!moveSelection
+  const busy = opening || pending() || !!moveSelection
   const index = reviewRows.findIndex(row => row.group === activeGroup)
-  startReviewButton.disabled = busy || !activeEdits
   previousTreeButton.disabled = busy || !reviewProgress || index <= 0
   nextTreeButton.disabled = busy || !reviewProgress || index >= reviewRows.length - 1
-  markReviewedButton.disabled = busy || !reviewProgress || index < 0
+  // Without a selected instance, Space starts with the next one to review.
+  markReviewedButton.disabled = busy || !reviewProgress || (index < 0 && !nextToReview())
 }
 
 function resetReview() {
-  reviewRequest++
-  reviewLoading = false
   reviewProgress = undefined
   reviewRows = []
   reviewList.replaceChildren()
-  startReviewButton.hidden = false
-  element('review-queue').hidden = true
   element('review-status').textContent = ''
   element('review-progress').hidden = true
 }
 
-async function startReview(saved?: ReviewProgress) {
-  const dataset = cloud
+/**
+ * Opens the review queue of the instance field. It shows the whole cloud and selects nothing:
+ * Space, Skip, or a row in the list starts with an instance.
+ */
+function openReview(saved?: ReviewProgress) {
   const field = activeField
   const edits = activeEdits
-  if (!dataset || field === undefined || !edits || reviewLoading) return
-  const serial = ++reviewRequest
-  reviewLoading = true
-  reviewControls()
-  try {
-    if (serial !== reviewRequest || cloud !== dataset || activeEdits !== edits) return
-    reviewProgress = saved ?? reviewByField.get(field) ?? { reviewed: new Set() }
-    reviewByField.set(field, reviewProgress)
-    startReviewButton.hidden = true
-    element('review-queue').hidden = false
-    updateReviewRows(edits)
-    const current = reviewRows.find(row => row.label === reviewProgress?.current && !reviewProgress.reviewed.has(row.label))
-    const next = current ?? reviewRows.find(row => !reviewProgress?.reviewed.has(row.label))
-    if (next && !opening) focusReviewTree(next.group)
-    else renderReview()
-  } finally {
-    if (serial === reviewRequest) {
-      reviewLoading = false
-      renderUi()
-    }
-  }
+  if (!cloud || field === undefined || !edits) return
+  reviewProgress = saved ?? reviewByField.get(field) ?? { reviewed: new Set() }
+  reviewByField.set(field, reviewProgress)
+  updateReviewRows(edits)
+  renderReview()
+}
+
+/** The instance review goes to next: where it stopped, else the first not reviewed yet. */
+function nextToReview() {
+  const progress = reviewProgress
+  if (!progress) return
+  const unfinished = (tree: ReviewTree) => !progress.reviewed.has(tree.label)
+  return reviewRows.find(row => row.label === progress.current && unfinished(row)) ?? reviewRows.find(unfinished)
 }
 
 function updateReviewRows(edits: InstanceEdits) {
@@ -1910,7 +1953,8 @@ function renderReview() {
   element('review-status').textContent = counts.format(total - reviewed) + ' to go'
   element('review-current').textContent = current
     ? 'Instance ' + current.label + ' · ' + counts.format(current.pointCount) + ' points'
-    : reviewed === total ? 'All instances reviewed ✓' : 'Pick an instance from the list.'
+    : reviewed === total ? 'All instances reviewed ✓' : 'Press Space to start, or pick an instance from the list.'
+  element('review-done-label').textContent = current ? 'Done → next' : 'Start'
   element('review-progress').hidden = false
   element('review-progress-text').textContent = counts.format(reviewed) + ' / ' + counts.format(total) + ' reviewed'
   element('review-progress-bar').style.width = (total ? reviewed / total * 100 : 0) + '%'
@@ -1937,7 +1981,12 @@ function stepReview(direction: -1 | 1) {
 function markReviewed() {
   const progress = reviewProgress
   const index = reviewRows.findIndex(row => row.group === activeGroup)
-  if (!progress || index < 0 || markReviewedButton.disabled) return
+  if (!progress || markReviewedButton.disabled) return
+  if (index < 0) {
+    const next = nextToReview()
+    if (next) focusReviewTree(next.group)
+    return
+  }
   progress.reviewed.add(reviewRows[index].label)
   sessionChanged()
   const unfinished = (tree: ReviewTree) => !progress.reviewed.has(tree.label)
@@ -2051,42 +2100,9 @@ function snapStep(op: SelectionOp, { clicks, domain, info, started }: SegmentObj
   }
 }
 
-/** What every operation's source carries: format version, time, session, and annotator. */
+/** What every operation's source carries: format version, time and session. */
 function baseSource(): SourceBase {
-  const base: SourceBase = { v: 1, at: Date.now(), session: sourceSession }
-  const code = annotator()
-  if (code) base.annotator = code
-  return base
-}
-
-/** The annotator code set in this browser, if any. */
-function annotator() {
-  try {
-    return localStorage.getItem(ANNOTATOR) ?? undefined
-  } catch {
-    return undefined
-  }
-}
-
-function renderAnnotator() {
-  const code = annotator()
-  annotatorButton.textContent = 'Annotator: ' + (code ?? 'none')
-  annotatorButton.toggleAttribute('data-unset', !code)
-}
-
-/** Asks for the annotator code; an empty one removes it. */
-async function askAnnotator() {
-  annotatorAsked = true
-  const code = await askText('Annotator code, stored with each edit to tell annotators apart when evaluating annotation errors, such as P07. '
-    + 'Leave it empty to store none.', 'Save', annotator() ?? '', 40)
-  if (code === undefined) return
-  try {
-    if (code.trim()) localStorage.setItem(ANNOTATOR, code.trim())
-    else localStorage.removeItem(ANNOTATOR)
-  } catch {
-    warn('This browser does not allow storing the annotator code.')
-  }
-  renderAnnotator()
+  return { v: 1, at: Date.now(), session: sourceSession }
 }
 
 /** Rounds to a tenth, for screen positions in CSS pixels. */
@@ -2132,30 +2148,29 @@ function setScope(points: Uint32Array | undefined) {
 
 /**
  * Shift+H: with a selection, works on it alone (or narrows the scope to it); the rest
- * fades into context. Without one, isolates the instance or class clicked in the view.
- * With nothing selected, or the scope selected, ends the isolation.
+ * fades into context. With nothing selected, or the scope selected, ends the isolation.
+ * A class or instance clicked in the view is only looked at: the Wand (W) selects it.
  */
 function toggleIsolation() {
   if (!cloud || opening || pending() || drafting()) return
   const selected = selectionNow()
   const before = scope?.points
-  const target = selected.length ? selected : !before ? activeGroupPoints() : undefined
-  if (target?.length && !(before && sameSelection(target, before))) {
-    const what = selected.length ? '' : ' ' + (mode === 'semantic' ? className(activeEdits!.instances.get(activeGroup)!.label) : 'instance ' + activeEdits!.instances.get(activeGroup)!.label)
-    changeArea(target, (before ? 'Narrowed the area' : 'Isolated' + what) + ' · ' + counts.format(target.length) + ' points', selected, selected)
+  if (selected.length && !(before && sameSelection(selected, before))) {
+    changeArea(selected, (before ? 'Narrowed the area' : 'Isolated') + ' · ' + counts.format(selected.length) + ' points', selected, selected)
   } else if (before) {
     endIsolation()
   }
 }
 
-/** The points of the instance or class clicked in the view, sorted. */
-function activeGroupPoints() {
-  const edits = activeEdits
-  if (!edits || !activeGroup || !edits.instances.has(activeGroup)) return undefined
-  const points = new Uint32Array(edits.count(activeGroup))
-  let count = 0
-  for (let point = 0; point < edits.groups.length; point++) if (edits.groups[point] === activeGroup) points[count++] = point
-  return points.subarray(0, count)
+/** Ctrl+A: selects every point that can be selected, the points in the area that aren't hidden. */
+function selectAll() {
+  if (!cloud || opening || pending() || drafting() || moveSelection) return
+  segmenter?.finish()
+  const draft: StepDraft = { kind: 'other', reason: 'select all', mode: 'replace', start: Date.now(), context: selectionContext() }
+  const previous = selectionNow()
+  showLassoCount(viewport.setSelection(allPointsExcept(cloud.pointCount, NO_POINTS)))
+  recordSelection(previous, 'Selected all', draft)
+  renderUi()
 }
 
 /** Shows the whole cloud again; Ctrl+Z brings the area back. */
@@ -2296,6 +2311,8 @@ async function commitTransaction() {
     commitMessage.value = ''
     pickRequest++
     clearLasso()
+    // The edit is done, so the tool goes too: the next click looks at the result.
+    setTool('view')
     toasts.clear('edit')
     if (result.commit) confirmEdit('Committed: ' + result.commit.message)
     renderUi()
@@ -2603,6 +2620,7 @@ async function downloadCloud(kind: 'project' | 'laz') {
     download.click()
     setTimeout(() => URL.revokeObjectURL(download.href), 30_000)
     if (cloud === dataset) notify('Downloaded ' + download.download + '.')
+    if (!project) tutorial.event('exported')
   } catch (error) {
     if (cloud === dataset) warn(error instanceof Error ? error.message : 'Could not download the file.')
   } finally {
@@ -2613,16 +2631,18 @@ async function downloadCloud(kind: 'project' | 'laz') {
 
 async function discardEdits() {
   const dataset = cloud
-  if (!dataset || opening) return
+  if (!dataset || opening) return false
   const sure = await askConfirm('Discard all edits to ' + dataset.name
     + '? The points go back to their labels in the original file. Review progress and class lists stay.', 'Discard all edits', true)
-  if (!sure || cloud !== dataset) return
+  if (!sure || cloud !== dataset) return false
   try {
     await editQueue.flush()
     await request(cloudUrl(dataset) + '/edits', { method: 'DELETE' })
     await openPlot(dataset.id, 'All edits were discarded.', false)
+    return true
   } catch (error) {
     report(error)
+    return false
   }
 }
 
@@ -2693,6 +2713,7 @@ function afterChanges(changes: readonly FieldChange[]) {
     if (mode === 'instances' && instanceBoxes) computeInstanceBoxes()
   }
   editRevision++
+  tutorial.update()
   if (focusMode !== 'normal' || hiddenSet()?.size) updateVisibility()
   if (edits && activeGroup) showInstance(edits, activeGroup)
   else renderReview()
@@ -2722,6 +2743,7 @@ async function changeHistory(direction: 'undo' | 'redo', quiet = false, editsOnl
     toasts.clear('edit')
     showMove(moved)
     if (!inside && !quiet) notify((direction === 'undo' ? 'Undone: ' : 'Redone: ') + moved.message)
+    if (!inside) tutorial.event(direction)
   } catch (error) {
     editingFailed(dataset, error, direction + ' the edit')
   }
@@ -2789,7 +2811,10 @@ function showInstance(edits: InstanceEdits, group: number) {
     }
   }
   if (mode === 'instances' && instanceFocus() && group !== focusTarget) setFocus(focusMode, group)
-  if (mode === 'instances') updateNeighbours()
+  if (mode === 'instances') {
+    updateNeighbours()
+    tutorial.event('instance-selected')
+  }
   if (reviewProgress) {
     if (reviewProgress.current !== instance.label) sessionChanged()
     reviewProgress.current = instance.label
@@ -2798,30 +2823,81 @@ function showInstance(edits: InstanceEdits, group: number) {
   renderUi()
 }
 
-/** Switches between the view and the Lasso, Brush and Segment tools. The selection stays either way. */
-function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment') {
-  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : 'view'
+/** Switches between the view and the Lasso, Brush, Segment and Wand tools. The selection stays either way. */
+function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment' | 'wand') {
+  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : wandTool() ? 'wand' : 'view'
   if (tool === current) return
   if (tool !== 'view') {
     cancelMove()
     pickRequest++
   }
+  wandOn = tool === 'wand'
   lasso.setTool(tool === 'lasso')
   brush.setTool(tool === 'brush')
   segmenter?.setTool(tool === 'segment')
-  // The Segment tool clicks like the view: the left button still rotates.
+  // The Segment tool and the Wand click like the view: the left button still rotates.
   viewport.setLassoTool(tool === 'lasso' || tool === 'brush')
-  if (tool === 'segment') void checkSegmentService()
+  renderUi()
 }
 
-/** Warns when the Segment tool turns on but the SNAP service can't be reached. */
-async function checkSegmentService() {
+/**
+ * A click with the Wand: selects every point with the label of the point clicked, the
+ * class in Semantic mode or the instance in Instances mode. Shift adds it to the
+ * selection, Ctrl takes it out. Like the lasso it keeps to what can be selected: the
+ * points in the area that aren't hidden.
+ */
+async function wandClick(x: number, y: number, event: PointerEvent) {
+  const edits = activeEdits
+  const field = activeField
+  if (!cloud || opening || pending()) return
+  if (!edits || field === undefined) return void notify('Choose a field to edit first: the Wand selects by its labels.')
+  const op = operationFor(event)
+  const serial = ++pickRequest
+  const start = Date.now()
   try {
-    const status = await (await request('/api/segment/status')).json() as SegmentStatus
-    if (!status.available && segmentTool()) warn(status.error ?? 'The SNAP service is not available.')
+    // Picked like a click in the view, so a click between the points of a tree still takes the tree.
+    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    if (serial !== pickRequest || !wandTool() || edits !== activeEdits) return
+    const what = mode === 'semantic' ? 'class' : 'instance'
+    if (point === undefined) return void notify('Click on a point.')
+    const group = edits.groups[point]
+    const label = group ? edits.instances.get(group)?.label : undefined
+    if (label === undefined) return void notify('This point has no ' + what + '.')
+    const points = new Uint32Array(edits.count(group))
+    let count = 0
+    for (let index = 0; index < edits.groups.length; index++) if (edits.groups[index] === group) points[count++] = index
+    const previous = selectionNow()
+    const next = op === 'replace' ? points.subarray(0, count) : op === 'add' ? union(previous, points.subarray(0, count)) : without(previous, points.subarray(0, count))
+    showLassoCount(viewport.setSelection(next))
+    const name = mode === 'semantic' ? className(label) : 'instance ' + label
+    recordSelection(previous, (op === 'add' ? 'Added ' : op === 'subtract' ? 'Removed ' : 'Selected ') + name,
+      { kind: 'instance', field, label: String(label), mode: op, start, view: viewport.stepView(), context: selectionContext() })
+    renderUi()
   } catch (error) {
-    report(error)
+    if (serial === pickRequest) report(error)
   }
+}
+
+/**
+ * Turns the Segment tool on or off. It only turns on while SNAP is ready; otherwise this says
+ * why and asks the server again, so a service that came up meanwhile turns on with the next try.
+ */
+async function toggleSegment() {
+  if (!segmenter) return
+  if (segmentTool()) return setTool('view')
+  const { service, serviceError } = segmenter.state.get()
+  if (service === 'ready') return setTool('segment')
+  // Off is known already: say so right away, since asking can take seconds while nothing answers.
+  if (service === 'off') {
+    warn(serviceError ?? 'Segment is off.')
+    void segmenter.checkService()
+    return
+  }
+  const status = await segmenter.checkService()
+  if (status?.state === 'ready') setTool('segment')
+  else if (status?.state === 'off') warn(status.error ?? 'Segment is off.')
+  else if (status?.state === 'starting') notify('Segment: SNAP is starting, ready in a few seconds.')
+  else warn('The local server does not answer.')
 }
 
 /** A click in the Segment tool: a point on the object, picked a little generously. */
@@ -2944,7 +3020,8 @@ async function openStartPlot() {
     const ids = new Set(list.entries.flatMap(entry => entry.workspace ? [entry.workspace.id] : []))
     const id = remembered && ids.has(remembered) ? remembered : list.defaultPlot
     if (id) await openPlot(id)
-    else showPlotBrowser()
+    // On a first start the start screen offers the tutorial, so leave it in view.
+    else if (!tutorialEntry()) showPlotBrowser()
   } catch (error) {
     report(error)
   }
@@ -2954,7 +3031,21 @@ async function refreshPlots(rescan = false): Promise<PlotList> {
   const list: PlotList = await (await request('/api/plots' + (rescan ? '?rescan=true' : ''))).json()
   plotList = list
   showPlotName()
+  element('start-tutorial').hidden = !tutorialEntry()
   return list
+}
+
+/** The library file with a tutorial next to it, which the start screen and Ctrl+K offer. */
+function tutorialEntry() {
+  return plotList?.entries.find(entry => entry.tutorial)
+}
+
+/** Opens the tutorial plot, where it left off, and shows its checklist. */
+async function startTutorial() {
+  const entry = tutorialEntry()
+  if (!entry) return
+  await openEntry(entry)
+  if (tutorial.active) tutorial.show()
 }
 
 /** The plot entry of the plot in the view. */
@@ -3019,7 +3110,7 @@ async function removeEntry(entry: PlotEntry) {
 }
 
 function fillColorOptions(dataset: Cloud) {
-  color.replaceChildren(new Option('Labels of the edited field', 'labels'), new Option('Solid grey', 'grey'))
+  color.replaceChildren(new Option('Edited labels', 'labels'), new Option('Solid grey', 'grey'))
   if (dataset.hasRgb) color.add(new Option('RGB', 'rgb'))
   for (const field of dataset.fields) color.add(new Option(field.name, String(field.id)))
 }
@@ -3141,9 +3232,30 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     renderUi()
   }
   if (loaded) void refreshPlots().catch(report)
-  // Each edit stores who made it; ask once per page load until a code is set.
-  if (loaded && !annotatorAsked && !annotator()) void askAnnotator()
+  if (loaded && cloud) void loadTutorial(cloud)
   if (loaded && instanceField.value) await updateInstanceField(true)
+}
+
+/** Opens the checklist for a tutorial plot and loads the labels its checks read. */
+async function loadTutorial(dataset: Cloud) {
+  const data = parseTutorial(dataset.tutorial, dataset.pointCount)
+  tutorial.open(data, dataset.fingerprint)
+  if (!data) return
+  // The drawer stays open across sessions; one already open counts as opened.
+  if (!historyDrawer.hidden) tutorial.event('history')
+  const classField = dataset.fields.find(field => field.name === data.fields.class)
+  const instanceFieldInfo = dataset.fields.find(field => field.name === data.fields.instance)
+  if (!classField || !instanceFieldInfo) return
+  try {
+    const [classes, instances] = await Promise.all([loadField(dataset, classField.id), loadField(dataset, instanceFieldInfo.id)])
+    if (cloud !== dataset) return
+    tutorial.setLabels({
+      classOf: point => classes.edits.instances.get(classes.edits.groups[point])?.label,
+      instanceOf: point => instances.edits.groups[point],
+    })
+  } catch (error) {
+    if (cloud === dataset) warn('Could not load the labels for the tutorial: ' + (error instanceof Error ? error.message : error))
+  }
 }
 
 /** Isolates the area the server kept for the plot being opened, if it fits. */
@@ -3286,11 +3398,7 @@ async function updateInstanceField(keepStatus = false) {
     if (serial !== groupRequest) return
     renderUi()
     if (!opening) status(note, noteIsError)
-    const progress = reviewByField.get(activeField)
-    if (!semantic && progress) {
-      reviewByField.set(activeField, progress)
-      await startReview(progress)
-    }
+    if (!semantic) openReview(reviewByField.get(activeField))
   } catch (error) {
     if (serial !== groupRequest) return
     instanceField.value = ''
@@ -3337,6 +3445,9 @@ async function loadPair(dataset: Cloud, serial: number) {
   }
 }
 
+/** How far from a click, in CSS pixels, a point can be and still be the one clicked. */
+const CLICK_RADIUS = 16
+
 async function selectPoint(x: number, y: number) {
   const dataset = cloud
   const field = activeField
@@ -3345,7 +3456,8 @@ async function selectPoint(x: number, y: number) {
   const serial = ++pickRequest
   const start = performance.now()
   try {
-    const point = await viewport.pick(x, y)
+    // Picked like the orbit pivot, so a click between the points of a tree still takes the tree.
+    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
     if (serial !== pickRequest) return
     const group = point === undefined ? 0 : edits.groups[point]
     if (point === undefined || !group) {
@@ -3399,7 +3511,7 @@ function stepBack() {
   else if (extending) toggleExtend()
   else if (cutting) toggleCut()
   else if (brushTool() && selectedCount() > 0) clearSelectionStep()
-  else if (lassoTool() || brushTool() || segmentTool()) setTool('view')
+  else if (lassoTool() || brushTool() || segmentTool() || wandTool()) setTool('view')
   else if (selectedCount() > 0) clearSelectionStep()
   else if (focusMode !== 'normal') setFocus('normal')
   else if (hiddenPoints) showHiddenPoints()
@@ -3445,6 +3557,7 @@ function toggleHistory(show = historyDrawer.hidden) {
   viewportContainer.classList.toggle('history-open', show)
   historyButton.setAttribute('aria-pressed', String(show))
   historyShown = ''
+  if (show) tutorial.event('history')
   try {
     localStorage.setItem(HISTORY_OPEN, String(show))
   } catch {
@@ -3535,6 +3648,15 @@ async function jumpHistory(list: 'step' | 'commit', position: number) {
 }
 
 /** Ctrl+K: every command that can run now, plus classes, instances, colorings, fields, and plots. */
+function showShortcuts() {
+  if (document.querySelector('dialog[open]')) return
+  closeMenu()
+  openShortcuts({
+    rows: shortcutRows(commands.all()),
+    startTutorial: tutorialEntry() ? () => { void startTutorial() } : undefined,
+  })
+}
+
 function showPalette() {
   if (!cloud || opening) return
   closeMenu()
@@ -3628,15 +3750,16 @@ function registerCommands() {
     {
       id: 'back',
       keys: ['Escape'],
-      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || selectedCount() > 0
+      help: { text: 'Step back: cancel the polygon, leave the tool, clear the selection, show hidden points, …' },
+      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || wandTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || extending || cutting || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
-    { id: 'palette', keys: ['Mod+k'], whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
+    { id: 'palette', keys: ['Mod+k'], help: { text: 'Search all commands' }, whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
     { id: 'segment-next', keys: ['Enter'], label: 'Segment: next object', enabled: segmenting, run: () => segmenter!.finish() },
     { id: 'segment-undo', keys: ['Backspace'], label: 'Segment: undo the last click', enabled: segmenting, run: () => void segmenter!.undoClick() },
     { id: 'finish-polygon', keys: ['Enter'], label: 'Finish the polygon', enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
-    { id: 'remove-corner', keys: ['Backspace'], enabled: drafting, run: () => lasso.removeLastCorner() },
+    { id: 'remove-corner', keys: ['Backspace'], help: { text: 'Lasso: remove the last corner' }, enabled: drafting, run: () => lasso.removeLastCorner() },
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
@@ -3654,13 +3777,16 @@ function registerCommands() {
     { id: 'history', keys: [], label: 'History: show / hide', enabled: () => !!cloud, run: () => toggleHistory() },
     { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
-    { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => setTool(segmentTool() ? 'view' : 'segment') },
+    { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => void toggleSegment() },
+    { id: 'wand', keys: ['w'], label: 'Wand on / off: a click selects a whole class or instance', enabled: () => !wandButton.disabled, run: () => setTool(wandTool() ? 'view' : 'wand') },
     { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
-    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || !!activeGroup) && !drafting() && !pending(), run: toggleIsolation },
+    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope) && !drafting() && !pending(), run: toggleIsolation },
+    { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
+    { id: 'peek', keys: ['v'], label: 'Peek: hold to see the colors under the selection', enabled: () => selectedCount() > 0 && !peeking, run: () => setPeek(true) },
     { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },
     { id: 'extend', keys: ['e'], label: 'Extend the isolated area on / off', enabled: () => (!!scope || extending) && !drafting(), run: toggleExtend },
     { id: 'toggle-area', keys: ['a'], label: 'Switch between the area and the whole plot', enabled: () => (!!scope || !!lastArea) && !drafting() && !pending(), run: toggleArea },
@@ -3714,6 +3840,10 @@ function registerCommands() {
     ...Array.from({ length: NEIGHBOUR_KEYS }, (_, index) => [false, true].map(quick => ({
       id: 'neighbour-' + (index + 1) + (quick ? '-commit' : ''),
       keys: [(quick ? 'Shift+' : '') + (index + 1)],
+      help: index ? false as const : {
+        keys: (quick ? 'Shift+' : '') + '1 – ' + NEIGHBOUR_KEYS,
+        text: 'Instances: move the selection to that neighbour' + (quick ? ', and commit' : ''),
+      },
       enabled: () => instances() && selectedCount() > 0 && !drafting() && !moveSelection && !!neighbours[index],
       run: () => moveSelectionTo(neighbours[index].group, quick),
     }))).flat(),
@@ -3725,7 +3855,6 @@ function registerCommands() {
     { id: 'points-larger', keys: [], label: 'Points: larger', run: () => display.set({ pointSize: stepPointSize(display.get().pointSize, 1) }) },
     { id: 'view-top', keys: [], label: 'View from the top', enabled: () => !!cloud, run: () => viewport.viewFrom('top') },
     { id: 'view-side', keys: [], label: 'View from the side', enabled: () => !!cloud, run: () => viewport.viewFrom('side') },
-    { id: 'start-review', keys: [], label: 'Start review', enabled: () => !startReviewButton.hidden && !startReviewButton.disabled && mode === 'instances', run: () => void startReview() },
     { id: 'edit-classes', keys: [], label: 'Edit classes…', enabled: () => !editClassesButton.disabled && mode === 'semantic', run: editClasses },
     { id: 'show-classes', keys: [], label: 'Show all classes', enabled: () => !!hiddenSet()?.size, run: () => setAllClasses(true) },
     { id: 'hide-classes', keys: [], label: 'Hide all classes', enabled: () => !!classSource(), run: () => setAllClasses(false) },
@@ -3736,11 +3865,17 @@ function registerCommands() {
     { id: 'library-folders', keys: [], label: 'Library folders…', enabled: () => !opening, run: () => void editLibraryFolders() },
     { id: 'save-project', keys: [], label: 'Save project', enabled: () => !saveProjectButton.disabled, run: () => void downloadCloud('project') },
     { id: 'export-laz', keys: [], label: 'Export LAZ', enabled: () => !exportButton.disabled, run: () => void downloadCloud('laz') },
+    { id: 'shortcuts', keys: ['?'], label: 'Help: keys and mouse', run: showShortcuts },
+    { id: 'start-tutorial', keys: [], label: 'Help: start the tutorial', enabled: () => !!tutorialEntry() && !opening, run: () => { void startTutorial() } },
     { id: 'discard-edits', keys: [], label: 'Discard all edits…', enabled: () => !discardButton.disabled, run: () => void discardEdits() },
     { id: 'compact-log', keys: [], label: 'Compact the edit log…', enabled: () => !compactButton.disabled, run: () => void compactLog() },
     ...['1', '2', '3', '4', '5', '6', '7', '8', '9', '0'].flatMap(key => [false, true].map(quick => ({
       id: 'class-' + key + (quick ? '-commit' : ''),
       keys: [(quick ? 'Shift+' : '') + key],
+      help: key !== '1' ? false as const : {
+        keys: (quick ? 'Shift+' : '') + '1 – 9, 0',
+        text: 'Semantic: give the selection the class with that key' + (quick ? ', and commit' : ''),
+      },
       enabled: () => canEdit() && classForKey(key) !== undefined && (!quick || selectedCount() > 0),
       run: () => chooseClass(classForKey(key)!, quick),
     }))),

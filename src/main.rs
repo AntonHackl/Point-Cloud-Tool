@@ -118,6 +118,8 @@ struct PlotEntry {
     workspace: Option<WorkspaceStatus>,
     /// Another library file with the same content. Both share one workspace.
     same_as: Option<String>,
+    /// A library file with a `<name>.tutorial.json` next to it: the start screen offers it.
+    tutorial: bool,
 }
 
 #[derive(Serialize, TS)]
@@ -148,6 +150,15 @@ struct PlotList {
 struct OpenLibraryPlot {
     key: String,
 }
+
+/// Set when building the Windows release (`.github/workflows/release.yml`), which is started
+/// with a double-click: the server then opens the viewer in the browser, and its window stays
+/// open after an error so that it can be read.
+pub const RELEASE: bool = option_env!("POINT_CLOUD_RELEASE").is_some();
+
+/// The port without `POINT_CLOUD_PORT`, and how many after it are tried when it is taken.
+const DEFAULT_PORT: u16 = 3000;
+const FALLBACK_PORTS: u16 = 20;
 
 const FRONTEND_BUILD_HINT: &str = "Viewer files are missing. From the project root, run pnpm --dir web install --frozen-lockfile and pnpm --dir web build, then restart the server.";
 
@@ -236,20 +247,107 @@ async fn keep_labels(plot: &Arc<Plot>, labels: Option<Vec<u8>>) -> Result<(), Ap
     blocking(move || plot.import_labels(&bytes).map(drop).map_err(ApiError::invalid)).await
 }
 
-#[tokio::main]
-async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let port = std::env::var("POINT_CLOUD_PORT").map_or(Ok(3000), |value| value.parse::<u16>())?;
-    let listener = tokio::net::TcpListener::bind(("127.0.0.1", port)).await?;
+fn main() -> std::process::ExitCode {
+    let result = tokio::runtime::Runtime::new()
+        .map_err(Box::from)
+        .and_then(|runtime| runtime.block_on(run()));
+    match result {
+        Ok(()) => std::process::ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("Point Cloud Tool stopped: {error}");
+            if RELEASE {
+                eprintln!("Press Enter to close this window.");
+                let _ = std::io::stdin().read_line(&mut String::new());
+            }
+            std::process::ExitCode::FAILURE
+        }
+    }
+}
+
+/// Binds `POINT_CLOUD_PORT`, else the default port or, when another program has it, one of
+/// the next ports. `None` when the default port is this tool, already running.
+async fn bind() -> Result<Option<tokio::net::TcpListener>, Box<dyn std::error::Error>> {
+    if let Ok(value) = std::env::var("POINT_CLOUD_PORT") {
+        let port = value.parse::<u16>()?;
+        return Ok(Some(tokio::net::TcpListener::bind(("127.0.0.1", port)).await?));
+    }
+    let mut taken = None;
+    for port in DEFAULT_PORT..DEFAULT_PORT + FALLBACK_PORTS {
+        match tokio::net::TcpListener::bind(("127.0.0.1", port)).await {
+            Ok(listener) => return Ok(Some(listener)),
+            Err(_) if port == DEFAULT_PORT && already_running(port).await => return Ok(None),
+            Err(error) => taken = Some(error),
+        }
+    }
+    Err(taken.expect("a port was tried").into())
+}
+
+/// Whether this tool answers at the port, so that a second start doesn't edit the same plots.
+async fn already_running(port: u16) -> bool {
+    let client = reqwest::Client::builder()
+        .timeout(std::time::Duration::from_secs(5))
+        .build()
+        .expect("an HTTP client without TLS always builds");
+    let reply = client
+        .get(format!("http://127.0.0.1:{port}/api/plots"))
+        .send()
+        .await;
+    let Ok(response) = reply else { return false };
+    response.status().is_success()
+        && response
+            .headers()
+            .get(header::CONTENT_TYPE)
+            .is_some_and(|value| value.as_bytes().starts_with(b"application/json"))
+}
+
+/// Opens the viewer in the default browser, unless `POINT_CLOUD_BROWSER` is `off`.
+fn open_browser(url: &str) {
+    if std::env::var("POINT_CLOUD_BROWSER").is_ok_and(|value| value.eq_ignore_ascii_case("off")) {
+        return;
+    }
+    let opened = if cfg!(windows) {
+        std::process::Command::new("cmd")
+            .args(["/C", "start", "", url])
+            .spawn()
+    } else if cfg!(target_os = "macos") {
+        std::process::Command::new("open").arg(url).spawn()
+    } else {
+        std::process::Command::new("xdg-open").arg(url).spawn()
+    };
+    if let Err(error) = opened {
+        eprintln!("Could not open the browser ({error}). Open {url} yourself.");
+    }
+}
+
+async fn run() -> Result<(), Box<dyn std::error::Error>> {
+    let Some(listener) = bind().await? else {
+        let url = format!("http://127.0.0.1:{DEFAULT_PORT}");
+        println!("Point Cloud Tool is already running at {url}");
+        if RELEASE {
+            open_browser(&url);
+        }
+        return Ok(());
+    };
+    let port = listener.local_addr()?.port();
     let workspaces = Workspaces::from_env()?;
     println!("Storing plots in {}", workspaces.root().display());
     // The library's configuration sits next to the plots folder.
-    let library = Arc::new(Library::new(
+    let mut library = Library::new(
         workspaces
             .root()
             .parent()
             .unwrap_or(workspaces.root())
             .to_path_buf(),
-    ));
+    );
+    // The release ships example plots in a folder next to the executable.
+    if let Some(samples) = std::env::current_exe()?
+        .parent()
+        .map(|directory| directory.join("samples"))
+        .filter(|samples| samples.is_dir())
+    {
+        library = library.with_fixed(samples);
+    }
+    let library = Arc::new(library);
     let scan = Arc::clone(&library);
     tokio::task::spawn_blocking(move || scan.rescan()).await?;
     println!(
@@ -258,12 +356,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         library.folders().len()
     );
     index_in_background(&library);
+    let startup_library = Arc::clone(&library);
     let (workspaces, default_plot, loaded) = tokio::task::spawn_blocking(move || {
+        let library = startup_library;
         let default_plot = import_default(&workspaces);
         // Load the default plot now so the first page load is fast.
         let loaded = default_plot
             .as_ref()
-            .and_then(|id| match workspaces.open(id) {
+            .and_then(|id| match workspaces.open_with(id, &library.unassigned(id)) {
                 Ok(plot) => {
                     println!(
                         "Loaded {} ({} points)",
@@ -281,6 +381,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     })
     .await?;
 
+    // The Segment tool's status needs to know what came of starting SNAP, below.
+    let snap = Snap::from_env(port);
     let api = Router::new()
         .route(
             "/api/plots",
@@ -349,7 +451,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             library,
             default_plot,
             loaded: Mutex::new(loaded),
-            snap: Snap::from_env(port),
+            snap: snap.clone(),
         }));
     let app = match frontend_dir(&std::env::current_exe()?) {
         Some(directory) => api.fallback_service(ServeDir::new(directory)),
@@ -362,12 +464,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     };
 
-    println!(
-        "Point Cloud Tool is running at http://{}",
-        listener.local_addr()?
-    );
+    let url = format!("http://{}", listener.local_addr()?);
+    println!("Point Cloud Tool is running at {url}");
+    if RELEASE {
+        println!("Keep this window open while you use it. Closing it stops the tool.");
+        open_browser(&url);
+    }
     let executable = std::env::current_exe()?;
-    tokio::spawn(async move { segment::start_service(port, &executable).await });
+    tokio::spawn(async move { segment::start_service(&snap, port, &executable).await });
     axum::serve(listener, app).await?;
     Ok(())
 }
@@ -385,7 +489,10 @@ async fn plot(app: &Arc<App>, id: &str) -> Result<Arc<Plot>, ApiError> {
     *loaded = None;
     let state = Arc::clone(app);
     let id = id.to_owned();
-    let plot = tokio::task::spawn_blocking(move || state.workspaces.open(&id))
+    let plot = tokio::task::spawn_blocking(move || {
+        let unassigned = state.library.unassigned(&id);
+        state.workspaces.open_with(&id, &unassigned)
+    })
         .await
         .map_err(ApiError::internal)?
         .map_err(ApiError::internal)?;
@@ -440,6 +547,7 @@ fn index_in_background(library: &Arc<Library>) {
 fn details(app: &App, plot: &Plot, resumed: bool) -> PlotDetails {
     let mut details = plot.details(resumed);
     details.class_names = app.library.class_names(&details.fingerprint);
+    details.tutorial = app.library.tutorial(&details.fingerprint);
     details
 }
 
@@ -504,6 +612,7 @@ async fn list_plots(
                 instances: Some(file.instances),
                 workspace,
                 same_as,
+                tutorial: file.has_tutorial(),
             }
         })
         .collect();
@@ -523,6 +632,7 @@ async fn list_plots(
                 instances: None,
                 workspace: Some(status(plot)),
                 same_as: None,
+                tutorial: false,
             }),
     );
     Ok(no_store(Json(PlotList {

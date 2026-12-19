@@ -1,5 +1,5 @@
 use std::{
-    collections::{HashMap, HashSet},
+    collections::{BTreeMap, HashMap, HashSet},
     io::{BufReader, Read},
     path::{Path, PathBuf},
     sync::{Arc, Mutex},
@@ -187,6 +187,8 @@ struct Field {
     kind: Kind,
     data: Vec<u8>,
     no_data: Option<Value>,
+    /// `no_data` comes from a library manifest, not from the file's descriptor.
+    assumed_no_data: bool,
     scale: f64,
     extra_offset: Option<usize>,
     scalar_descriptor: Option<usize>,
@@ -207,6 +209,7 @@ impl Field {
             kind,
             data: Vec::new(),
             no_data: None,
+            assumed_no_data: false,
             scale: 1.0,
             extra_offset: None,
             scalar_descriptor: None,
@@ -623,6 +626,33 @@ impl Cloud {
         crate::project::write(laz.path(), manifest, areas)
     }
 
+    /// Treats `values[name]` as the unassigned label of the integer Extra Bytes field
+    /// `name` when the file declares none, as a library manifest says. Points with that
+    /// label then belong to no instance, and an export declares it.
+    pub fn assume_unassigned(&mut self, values: &BTreeMap<String, i64>) {
+        for field in &mut self.fields {
+            let Some(&value) = values.get(&field.info.name) else {
+                continue;
+            };
+            let Some((min, max)) = field.kind.integer_range() else {
+                continue;
+            };
+            if field.no_data.is_some()
+                || field.scalar_descriptor.is_none()
+                || !(min..=max).contains(&i128::from(value))
+            {
+                continue;
+            }
+            field.no_data = Some(if min < 0 {
+                Value::Signed(value)
+            } else {
+                Value::Unsigned(value as u64)
+            });
+            field.assumed_no_data = true;
+        }
+        *self.groups.lock().expect("groups lock") = None;
+    }
+
     fn reserved_tree_values(&self, id: usize) -> Option<(HashSet<i128>, Option<i128>)> {
         let field = self.fields.get(id)?;
         field.scalar_descriptor?;
@@ -714,7 +744,11 @@ impl Cloud {
             return Err("An edit field has incomplete point assignments.".into());
         }
         let mut previous = None;
-        let mut no_data = None;
+        // A label assumed from a manifest goes into the exported descriptor.
+        let mut no_data = literal_field
+            .and_then(|(_, unassigned)| unassigned)
+            .filter(|_| field.assumed_no_data)
+            .map(|value| (value as i64).to_le_bytes());
         for entry in &mut entries {
             let point = u32::from_le_bytes(entry[..4].try_into().unwrap());
             if point as usize >= self.meta.point_count || previous.is_some_and(|last| point <= last)
@@ -1099,6 +1133,70 @@ mod tests {
             .map(|point| point.unwrap().extra_bytes)
             .collect();
         assert_eq!(extra, [vec![0, 0], vec![1, 255], vec![2, 1], vec![3, 254]]);
+    }
+
+    #[test]
+    fn a_manifest_label_marks_unassigned_points_and_is_declared_on_export() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("trees.las");
+        let mut builder = Builder::from((1, 4));
+        builder.point_format.extra_bytes = 1;
+        let mut descriptor = vec![0; 192];
+        descriptor[2] = 2; // A signed byte without a declared missing value.
+        descriptor[4..15].copy_from_slice(b"instance_id");
+        builder.vlrs.push(Vlr {
+            user_id: "LASF_Spec".into(),
+            record_id: 4,
+            data: descriptor,
+            ..Vlr::default()
+        });
+        let mut writer = Writer::from_path(&path, builder.into_header().unwrap()).unwrap();
+        for label in [-1_i8, -1, 3, 3] {
+            writer
+                .write_point(Point {
+                    extra_bytes: vec![label as u8],
+                    ..Point::default()
+                })
+                .unwrap();
+        }
+        writer.close().unwrap();
+
+        let mut cloud = Cloud::read(&path, 1, "trees.las".into()).unwrap();
+        let field = cloud
+            .meta
+            .fields
+            .iter()
+            .find(|field| field.name == "instance_id")
+            .unwrap()
+            .id;
+        assert_eq!(cloud.instance(field, 0).unwrap().1.as_deref(), Some("-1"));
+        cloud.assume_unassigned(&BTreeMap::from([("instance_id".into(), -1)]));
+        assert_eq!(cloud.instance(field, 0).unwrap().1, None);
+        assert_eq!(cloud.instance(field, 2).unwrap().1.as_deref(), Some("3"));
+        let labels = cloud.tree_labels(field, None, &[]).unwrap();
+        assert_eq!(labels.unassigned.as_deref(), Some("-1"));
+
+        let mut assignments = Vec::new();
+        for (point, label) in [(0_u32, 5_i64), (2, -1)] {
+            assignments.extend(point.to_le_bytes());
+            assignments.extend(label.to_le_bytes());
+        }
+        let output = cloud
+            .export_laz(
+                vec![FieldEdits {
+                    id: field,
+                    literal: true,
+                    assignments: assignments.into(),
+                }],
+                None,
+            )
+            .unwrap();
+        // The exported file declares -1 itself, so it reads the same without a manifest.
+        let reopened = Cloud::read(output.path(), 2, "edited.laz".into()).unwrap();
+        let labels: Vec<_> = (0..4)
+            .map(|point| reopened.instance(field, point).unwrap().1)
+            .collect();
+        assert_eq!(labels, [Some("5".into()), None, None, Some("3".into())]);
     }
 
     #[test]

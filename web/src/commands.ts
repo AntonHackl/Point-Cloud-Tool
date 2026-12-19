@@ -14,6 +14,11 @@ export type Command = {
   whileTyping?: boolean
   /** Runs again while the key is held. */
   repeat?: boolean
+  /**
+   * The command's row in the key overlay (?): `text` replaces the label and `keys` the listed
+   * keys, such as "1 – 9, 0" for a family of commands. False leaves the command out.
+   */
+  help?: { text?: string; keys?: string } | false
 }
 
 const isMac = typeof navigator !== 'undefined' && /Mac|iPhone|iPad/.test(navigator.platform)
@@ -32,6 +37,8 @@ export function chord(event: Pick<KeyboardEvent, 'key' | 'ctrlKey' | 'metaKey' |
   return parts.join('+')
 }
 
+const ARROWS: Record<string, string> = { ArrowLeft: '←', ArrowRight: '→', ArrowUp: '↑', ArrowDown: '↓' }
+
 /** Formats a chord for display, such as `Ctrl+Shift+Z` or `⌘⇧Z`. */
 export function formatChord(value: string, mac = isMac) {
   const parts = value.split('+').map(part => {
@@ -39,6 +46,7 @@ export function formatChord(value: string, mac = isMac) {
     if (part === 'Shift') return mac ? '⇧' : 'Shift'
     if (part === 'Alt') return mac ? '⌥' : 'Alt'
     if (part === 'Escape') return 'Esc'
+    if (part.startsWith('Arrow')) return ARROWS[part] ?? part
     return part.length === 1 ? part.toUpperCase() : part
   })
   return parts.join(mac ? '' : '+')
@@ -56,6 +64,11 @@ export class Commands {
 
   keys(id: string) {
     return this.commands.get(id)?.keys ?? []
+  }
+
+  /** Every command, in the order registered, for the key overlay. */
+  all() {
+    return [...this.commands.values()]
   }
 
   /** The labelled commands that can run now, for the command search. */

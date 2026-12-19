@@ -38,8 +38,7 @@
         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>
       </button>
       <span id="save-state" class="save-state" role="status" aria-live="polite"></span>
-      <button id="annotator-button" class="annotator-button" type="button" title="The annotator code stored with each edit, for evaluating annotation errors. Click to change it.">Annotator: none</button>
-      <button id="palette-button" class="palette-button" type="button" title="Search all commands (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K">Commands <kbd aria-hidden="true">Ctrl K</kbd></button>
+      <button id="palette-button" class="palette-button" type="button" title="Search all commands (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K" aria-label="Commands"><span class="palette-label">Commands</span> <kbd aria-hidden="true">Ctrl K</kbd></button>
       <div class="menu">
         <button id="menu-button" class="icon-button" type="button" aria-label="File" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">⋯</button>
         <div id="menu" class="menu-list" role="menu" hidden>
@@ -59,6 +58,16 @@
   </header>
   <main class="workspace">
     <aside class="panel" aria-label="Editing panel">
+      <section id="tutorial" class="panel-section tutorial" aria-label="Tutorial" hidden>
+        <div class="panel-head">
+          <h2>Tutorial <span class="tutorial-count muted"></span></h2>
+          <span class="tutorial-buttons">
+            <button type="button" data-tutorial="restart" title="Discard all edits and start the tutorial again">Restart</button>
+            <button type="button" data-tutorial="hide" aria-expanded="true">Hide</button>
+          </span>
+        </div>
+        <ol class="tutorial-steps"></ol>
+      </section>
       <p id="selection" class="selection" aria-live="polite"></p>
       <section id="semantic-classes" class="panel-section">
         <div class="panel-head"><h2>Classes</h2><span class="muted">number keys assign</span></div>
@@ -72,11 +81,10 @@
       </section>
       <section id="instance-review" class="panel-section" hidden>
         <div class="panel-head"><h2>Review</h2><span id="review-status" class="muted" role="status"></span></div>
-        <button id="start-review" type="button" disabled>Start review</button>
-        <div id="review-queue" hidden>
+        <div id="review-queue">
           <div class="review-card">
             <p id="review-current" class="review-current"></p>
-            <button id="review-done" class="primary" type="button" aria-keyshortcuts="Space">Done → next <kbd aria-hidden="true">Space</kbd></button>
+            <button id="review-done" class="primary" type="button" aria-keyshortcuts="Space"><span id="review-done-label">Done → next</span> <kbd aria-hidden="true">Space</kbd></button>
             <div class="review-actions">
               <button id="review-previous" type="button" aria-keyshortcuts="ArrowLeft">◀ Back <kbd aria-hidden="true">←</kbd></button>
               <button id="review-next" type="button" aria-keyshortcuts="ArrowRight">Skip <kbd aria-hidden="true">→</kbd></button>
@@ -93,6 +101,11 @@
     </aside>
     <section id="viewport" aria-label="3D point cloud" tabindex="0">
       <div id="empty" class="empty">
+        <div id="start-tutorial" class="start-tutorial" hidden>
+          <h2>New here?</h2>
+          <p>The tutorial is a small plot that a model labelled, with mistakes to fix. A checklist guides you; it takes about 20 minutes.</p>
+          <button id="start-tutorial-button" type="button" class="primary">Start the tutorial</button>
+        </div>
         <p>Choose a plot (Ctrl+O), or drop a LAS/LAZ file here.</p>
       </div>
       <canvas id="pivot-crosshair" class="viewport-crosshair" aria-hidden="true" hidden></canvas>
@@ -110,6 +123,7 @@
           <span>Scan</span>
           <select id="segment-domain" aria-label="Scan type for Segment"></select>
         </label>
+        <button id="wand" type="button" aria-pressed="false" aria-keyshortcuts="W" title="Click a point to select every point with its label: the whole class, or the whole instance. Shift+click adds, Ctrl+click removes (W)" disabled>Wand <kbd aria-hidden="true">W</kbd></button>
         <label id="far-limit" class="brush-size" title="How far the lasso and brush reach. Points beyond are not drawn or selected. Alt+scroll changes it." hidden>
           <span>Depth</span>
           <input id="far-limit-slider" type="range" min="0" max="1000" step="1" aria-label="Depth limit">
@@ -118,6 +132,7 @@
         <button id="focus-mode" type="button" aria-pressed="false" aria-keyshortcuts="I" title="The selected instance with its neighbours, then alone, then everything (I)" disabled><span id="focus-label">Focus</span> <kbd aria-hidden="true">I</kbd></button>
       </div>
       <div id="view-tools" class="view-tools">
+        <div class="view-group" role="group" aria-label="Display">
         <label class="color-control" title="Press C to switch between labels and the other coloring">
           <span>Colors <kbd aria-hidden="true">C</kbd></span>
           <select id="color" disabled></select>
@@ -162,6 +177,8 @@
             </label>
           </div>
         </div>
+        </div>
+        <div class="view-group" role="group" aria-label="View">
         <div class="menu">
           <button id="areas-button" type="button" aria-haspopup="menu" aria-expanded="false" aria-controls="areas-menu" title="Saved areas: save the isolated area, or go back to one. A switches between the area and the whole plot." disabled>Areas</button>
           <div id="areas-menu" class="menu-list areas-menu" role="menu" aria-label="Saved areas" hidden></div>
@@ -169,6 +186,7 @@
         <button id="view-top" type="button" title="Look straight down">Top</button>
         <button id="view-side" type="button" title="Look horizontally from the current side">Side</button>
         <button id="reset" type="button" title="Frame the whole plot. F frames the selection or the instance in focus." disabled>Reset view</button>
+        </div>
       </div>
       <div class="notices">
         <p id="gpu-warning" class="gpu-warning" role="alert" hidden></p>

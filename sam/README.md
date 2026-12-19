@@ -20,7 +20,7 @@ The checkpoint is SNAP-C (199 MB), the model trained on all domains together.
 
 The Segment tool needs this service running next to the Point Cloud Tool's server. Once `sam/.venv` is set up (above), **the server starts it** with that environment's Python and prints its output with a `SNAP:` prefix. The service watches the server's process and stops when it ends, however it ends, even when it is killed. The server doesn't start it when:
 
-- `POINT_CLOUD_SAM=off` is set: the server runs without it, and the Segment tool says the service isn't running. Use this when you don't need the tool, since the service holds about 1 GB of GPU memory, up to 3.5 GB while it prepares a plot, and each checkout's server starts its own.
+- `POINT_CLOUD_SAM=off` is set: the server runs without it, and the Segment button looks disabled and says why when clicked. Use this when you don't need the tool, since the service holds about 1 GB of GPU memory, up to 3.5 GB while it prepares a plot, and each checkout's server starts its own.
 - `POINT_CLOUD_SAM_URL` names a service elsewhere.
 - A service already answers at its port, for example one started by hand: the server uses it.
 

@@ -327,7 +327,7 @@ export function openPlotBrowser(handlers: BrowserHandlers) {
     setActive(index >= 0 ? index : 0)
     const missing = data.folders.filter(folder => !folder.exists).map(folder => folder.path)
     footer.textContent = [
-      data.entries.length + ' plots',
+      data.entries.length + (data.entries.length === 1 ? ' plot' : ' plots'),
       data.indexing ? 'checking which files you worked on…' : '',
       missing.length ? 'missing folder: ' + missing.join(', ') : '',
       '↑↓ choose · → ← open or fold · Enter open · Esc close',

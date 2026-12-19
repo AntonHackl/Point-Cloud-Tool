@@ -19,8 +19,8 @@ use crate::{
 /// The format version of `EditSource`.
 pub const SOURCE_VERSION: u32 = 1;
 
-/// Where an operation came from. `at`, `session` and `annotator` come with every
-/// operation; the rest only with an edit: a step, or a commit that carries changes.
+/// Where an operation came from. `at` and `session` come with every operation; the
+/// rest only with an edit: a step, or a commit that carries changes.
 ///
 /// After the points of an edit's assignments, the points part holds each step's added
 /// points, then its removed points, every run sorted ascending. Starting from nothing,
@@ -38,7 +38,8 @@ pub struct EditSource {
     pub at: u64,
     /// A random ID per viewer page load, to group operations into sessions.
     pub session: String,
-    /// The annotator code set in the viewer, such as "P07".
+    /// An annotator code, such as "P07". The viewer no longer sends it, since each plot
+    /// has one annotator; logs written before may still carry it.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub annotator: Option<String>,
@@ -134,7 +135,8 @@ pub enum StepKind {
         #[ts(type = "Array<[number, number, number]>")]
         dabs: Vec<[f64; 3]>,
     },
-    /// The whole of an instance within the area, as Merge takes it.
+    /// Every point of one label within the area: an instance as Merge takes it, or the
+    /// class or instance the Wand selects.
     Instance {
         #[ts(type = "number")]
         field: usize,
