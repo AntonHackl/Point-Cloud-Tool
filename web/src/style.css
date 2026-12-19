@@ -427,7 +427,13 @@ kbd {
 .frame-rate-bars { grid-area: 1 / 1 / 3 / 2; display: flex; align-items: end; justify-content: flex-end; background: #0d171d; border-bottom: 1px solid var(--line); }
 .frame-rate-bars > span { flex: 0 0 3px; background: var(--accent); border-right: 1px solid #0d171d; }
 
-.neighbour-list { max-height: 30vh; overflow: auto; }
+/*
+ * The Neighbours section keeps one height, about six rows, or four and the stray parts line, whatever
+ * the instance in focus has: the list takes what is left and scrolls. So the review's Done,
+ * Back and Skip below it stay where they were from one instance to the next.
+ */
+#neighbour-section:not([hidden]) { display: flex; flex: none; flex-direction: column; gap: 8px; height: 21rem; }
+.neighbour-list { flex: 1 1 0; min-height: 0; overflow: auto; align-content: start; }
 /* While a click on a row moves points there, each row shows where they would go. */
 .neighbour-list.moves .class-name::before { content: '→'; color: var(--accent); margin-right: 2px; }
 .stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
