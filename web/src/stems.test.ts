@@ -70,6 +70,19 @@ describe('stemsPerGroup', () => {
     expect(stemsPerGroup(positions, heights, groups, unassigned)).toEqual([{ group: 2, stems: 0, points: [], below: 1 }])
   })
 
+  test('a crown nearest one stem and touching another tree names both, nearest stem first', () => {
+    const whole = tree(10, 10)
+    const top: number[] = []
+    for (let i = 0; i < whole.length; i += 3) if (whole[i + 2] >= 7) top.push(whole[i], whole[i + 1], whole[i + 2])
+    // Instance 2's stem stands 4 m away, but a long branch of it runs along the crown's lowest metre.
+    const reaching = tree(14, 10)
+    for (let x = 10.2; x < 14; x += 0.02) reaching.push(x, 10, 7.5)
+    const { positions, groups, unassigned, heights } = plot(
+      { points: ground(20), group: 0 }, { points: tree(12.5, 10), group: 1 }, { points: reaching, group: 2 }, { points: top, group: 3 },
+    )
+    expect(stemsPerGroup(positions, heights, groups, unassigned)).toEqual([{ group: 3, stems: 0, points: [], maybe: [1, 2] }])
+  })
+
   test('a stem with no instance under a crown', () => {
     const whole = tree(10, 10)
     const stem: number[] = []

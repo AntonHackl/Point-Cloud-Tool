@@ -110,6 +110,7 @@ const selectOrphansButton = element<HTMLButtonElement>('select-orphan-points')
 const stemRow = element('stem-check')
 const stemText = element('stem-check-text')
 const stemButton = element<HTMLButtonElement>('stem-check-action')
+const stemOtherButton = element<HTMLButtonElement>('stem-check-other')
 const crownRow = element('crown-check')
 const crownText = element('crown-check-text')
 const crownButton = element<HTMLButtonElement>('crown-check-action')
@@ -629,7 +630,8 @@ try {
   selectStrayPartsButton.addEventListener('click', selectStrayParts)
   nextStrayPartButton.addEventListener('click', selectNextStrayPart)
   selectOrphansButton.addEventListener('click', selectOrphans)
-  stemButton.addEventListener('click', fixStems)
+  stemButton.addEventListener('click', () => fixStems(0))
+  stemOtherButton.addEventListener('click', () => fixStems(1))
   crownButton.addEventListener('click', selectCrown)
   splitTreesButton.addEventListener('click', () => treeSplit ? cancelTreeSplit() : startTreeSplit())
   element('neighbour-list').addEventListener('click', event => {
@@ -2569,6 +2571,7 @@ function renderStemCheck() {
   const found = focusedStems()
   const edits = activeEdits
   stemRow.hidden = !found
+  stemOtherButton.hidden = true
   if (!found || !edits) return
   if (found.stems >= 2) {
     stemText.textContent = found.stems + ' stems near the ground: this may be ' + found.stems + ' trees'
@@ -2580,6 +2583,7 @@ function renderStemCheck() {
     return
   }
   const below = found.below === undefined ? undefined : edits.instances.get(found.below)?.label
+  const maybe = (found.maybe ?? []).map(group => edits.instances.get(group)?.label)
   stemRow.title = 'No column of points rises from 0.5 to 3 m above the ground: this may be the top of a tree whose stem '
     + 'belongs to another instance, or a tree whose stem has no instance.'
   if (found.grounded) {
@@ -2590,17 +2594,35 @@ function renderStemCheck() {
   } else if (below !== undefined) {
     stemText.textContent = 'No stem near the ground; below it stands the stem of instance ' + below
     stemButton.textContent = 'Merge into ' + below
-    stemButton.title = 'Move all points of this instance to instance ' + below + ', if this is the top of that tree (Undo takes it back)'
+    stemButton.title = mergeTitle(below)
     stemButton.hidden = false
     stemButton.disabled = !canMergeBelow()
+  } else if (maybe.length === 2 && maybe.every(label => label !== undefined)) {
+    // The nearest stem and the instance it touches most differ; the nearest stem is right more often.
+    stemText.textContent = 'No stem near the ground; this may be the top of instance ' + maybe[0] + ' (nearest stem) or '
+      + maybe[1] + ' (touches it most)'
+    stemRow.title += ' The stem nearest its middle and the instance touching its lowest points differ: look at both before you merge.'
+    for (const [button, label] of [[stemButton, maybe[0]], [stemOtherButton, maybe[1]]] as const) {
+      button.textContent = 'Merge into ' + label
+      button.title = mergeTitle(label!)
+      button.hidden = false
+      button.disabled = !canMergeBelow()
+    }
   } else {
     stemText.textContent = 'No stem near the ground' + (found.below !== undefined ? '; the stem below has no instance' : '')
     stemButton.hidden = true
   }
 }
 
-/** The button of the stem check: Split into trees seeded on the stems, or the merge into the instance below. */
-function fixStems() {
+function mergeTitle(label: string) {
+  return 'Move all points of this instance to instance ' + label + ', if this is the top of that tree (Undo takes it back)'
+}
+
+/**
+ * The buttons of the stem check: Split into trees seeded on the stems, or the merge into the
+ * instance below (`choice` picks one of the two it may be the top of).
+ */
+function fixStems(choice: 0 | 1) {
   const found = focusedStems()
   if (!found) return
   if (found.stems >= 2) {
@@ -2610,9 +2632,10 @@ function fixStems() {
     lookAcrossStems(activeGroup, found.points)
     return
   }
-  if (found.below === undefined || !activeEdits?.instances.get(found.below) || !canMergeBelow()) return
+  const target = found.below ?? found.maybe?.[choice]
+  if (target === undefined || !activeEdits?.instances.get(target) || !canMergeBelow()) return
   startMerge()
-  if (moveSelection) finishMove(found.below)
+  if (moveSelection) finishMove(target)
 }
 
 /** Frames an instance looking across the line between the two stem points furthest apart. */

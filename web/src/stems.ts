@@ -35,6 +35,11 @@ const STEM_POINT_HEIGHT = 1.3
  */
 export const BELOW_RADIUS = 1
 const BELOW_MIN_POINTS = 20
+/** A stem's place across: the middle of its points this high above the ground and 1 m up, if at least this many. */
+const SPOT_FROM = 1
+const SPOT_MIN_POINTS = 20
+/** Points of another instance this close to a top's lowest metre touch it. */
+const TOUCH_REACH = 0.5
 /**
  * An instance with no stem whose points reach this close to the ground is not the top of a
  * tree: it stands on the ground, and a section of its stem is missing. The stems near its
@@ -125,11 +130,11 @@ function filter(grid: Float32Array, width: number, depth: number, pick: (a: numb
 /**
  * An instance whose stems look wrong: `stems` is 0 or 2 and more. `points` holds one point
  * per stem (indices into the plot), about 1.3 m above the ground, as a click on each stem.
- * With no stem, `below` is the group (instance, or none) of most stem-band points under the
- * instance's lowest metre, as a stem the instance may be the top of; or `grounded` is set
- * when its points reach down to the ground (`GROUNDED`), and nothing is named.
+ * With no stem, `below` is the instance whose tree it likely tops, or the group of a stem with no
+ * instance under it, and `maybe` the instances it may top when the signs differ (`findBelow`);
+ * or `grounded` is set when its points reach down to the ground (`GROUNDED`), and nothing is named.
  */
-export type GroupStems = { group: number; stems: number; points: number[]; below?: number; grounded?: boolean }
+export type GroupStems = { group: number; stems: number; points: number[]; below?: number; maybe?: number[]; grounded?: boolean }
 
 /**
  * The instances with no stem or more than one (see the top of this file). `heights` from
@@ -161,12 +166,28 @@ export function stemsPerGroup(
     const found = stemsOf(positions, heights, band.get(group) ?? [])
     if (found.stems !== 1) result.push({ group, ...found })
   }
-  findBelow(positions, heights, groups, result.filter(entry => !entry.stems))
+  findBelow(positions, heights, groups, unassigned, result.filter(entry => !entry.stems), top, total)
   return result
 }
 
-/** Sets `below` for instances with no stem: whose stem-band points stand under their lowest metre. */
-function findBelow(positions: ArrayLike<number>, heights: Float32Array, groups: ArrayLike<number>, stemless: GroupStems[]) {
+/**
+ * Names, for each instance with no stem that doesn't reach the ground, the instance whose tree it
+ * likely tops (`below`), when two signs agree: the stem nearest its middle across, the distance
+ * divided by that stem's tree height (a tall tree's crown reaches farther), and the instance that
+ * touches its lowest metre most (points within `TOUCH_REACH`). When they differ, `maybe` names
+ * both, nearest stem first. When there aren't two to compare and the points with no instance under
+ * its lowest metre rise as a stem column, `below` is their group: the stem has no instance.
+ *
+ * On a model's instances of 11 FOR-instance plots, 195 stemless tops had their tree's stem in
+ * another instance or in none. This named one for 116, right for 98 (84 %); for 67 more it named
+ * two, the first right for 35 and the second for 18. The stem right under the lowest metre, named
+ * before, was right for 70 of 142 (49 %): for 58 it said wrongly that the stem had no instance,
+ * as low vegetation without one stood there.
+ */
+function findBelow(
+  positions: ArrayLike<number>, heights: Float32Array, groups: ArrayLike<number>, unassigned: Uint8Array,
+  stemless: GroupStems[], tops: ReadonlyMap<number, number>, totals: ReadonlyMap<number, number>,
+) {
   if (!stemless.length) return
   const byGroup = new Map(stemless.map(entry => [entry.group, entry]))
   const lowest = new Map<number, number>()
@@ -179,35 +200,149 @@ function findBelow(positions: ArrayLike<number>, heights: Float32Array, groups: 
     byGroup.get(group)!.grounded = true
     lowest.delete(group)
   }
-  // The middle of each instance's lowest metre, across.
+  if (!lowest.size) return
+  // Each top's middle across, its lowest metre of points binned into cubes, and every instance's
+  // stem: the middle across of its points 1 to 2 m above the ground.
+  const middles = new Map<number, [number, number, number]>()
+  const low = new Map<number, number[]>()
+  const spots = new Map<number, { xs: number[]; ys: number[] }>()
+  for (let point = 0; point < groups.length; point++) {
+    const group = groups[point]
+    const height = heights[point]
+    const floor = lowest.get(group)
+    if (floor !== undefined) {
+      const middle = middles.get(group) ?? [0, 0, 0]
+      middle[0] += positions[point * 3]
+      middle[1] += positions[point * 3 + 1]
+      middle[2]++
+      middles.set(group, middle)
+      if (height <= floor + 1) {
+        const key = cubeKey(positions, point, TOUCH_REACH)
+        let list = low.get(key)
+        if (!list) low.set(key, list = [])
+        list.push(point)
+      }
+    }
+    if (height >= SPOT_FROM && height < SPOT_FROM + 1 && !(unassigned[group] ?? 1)) {
+      let spot = spots.get(group)
+      if (!spot) spots.set(group, spot = { xs: [], ys: [] })
+      spot.xs.push(positions[point * 3])
+      spot.ys.push(positions[point * 3 + 1])
+    }
+  }
+  const stems: { group: number; x: number; y: number; height: number }[] = []
+  for (const [group, { xs, ys }] of spots) {
+    if (xs.length < SPOT_MIN_POINTS || (totals.get(group) ?? 0) < STEM_MIN_POINTS || lowest.has(group)) continue
+    stems.push({ group, x: median(xs), y: median(ys), height: Math.max(tops.get(group) ?? 0, 1) })
+  }
+  const nearest = new Map<number, number>()
+  for (const [group, [x, y, count]] of middles) {
+    let best: number | undefined
+    let bestScore = Infinity
+    for (const stem of stems) {
+      const score = Math.hypot(stem.x - x / count, stem.y - y / count) / stem.height
+      if (score < bestScore) { best = stem.group; bestScore = score }
+    }
+    if (best !== undefined) nearest.set(group, best)
+  }
+  // The points of other instances within reach of each top's lowest metre, each counted once per top.
+  const near = new Set<number>()
+  for (const key of low.keys()) for (const offset of CUBE_OFFSETS) near.add(key + offset)
+  const touches = new Map<number, Map<number, number>>()
+  const counted = new Set<number>()
+  for (let point = 0; point < groups.length; point++) {
+    const group = groups[point]
+    if (unassigned[group] ?? 1) continue
+    const key = cubeKey(positions, point, TOUCH_REACH)
+    if (!near.has(key)) continue
+    counted.clear()
+    const x = positions[point * 3], y = positions[point * 3 + 1], z = positions[point * 3 + 2]
+    for (const offset of CUBE_OFFSETS) {
+      for (const other of low.get(key + offset) ?? []) {
+        const top = groups[other]
+        if (top === group || counted.has(top)) continue
+        const dx = positions[other * 3] - x, dy = positions[other * 3 + 1] - y, dz = positions[other * 3 + 2] - z
+        if (dx * dx + dy * dy + dz * dz > TOUCH_REACH * TOUCH_REACH) continue
+        counted.add(top)
+        let counts = touches.get(top)
+        if (!counts) touches.set(top, counts = new Map())
+        counts.set(group, (counts.get(group) ?? 0) + 1)
+      }
+    }
+  }
+  const undecided: number[] = []
+  for (const group of lowest.keys()) {
+    const entry = byGroup.get(group)!
+    let touching: number | undefined
+    let most = 0
+    for (const [other, count] of touches.get(group) ?? []) if (count > most) { touching = other; most = count }
+    const stem = nearest.get(group)
+    if (stem !== undefined && stem === touching) entry.below = stem
+    else {
+      if (stem !== undefined && touching !== undefined) entry.maybe = [stem, touching]
+      else undecided.push(group)
+    }
+  }
+  findStemWithoutInstance(positions, heights, groups, unassigned, byGroup, lowest, undecided)
+}
+
+/**
+ * For tops with no instance to name: when the points with no instance in the stem band under the
+ * middle of their lowest metre rise as a stem column, `below` is the group of those points.
+ */
+function findStemWithoutInstance(
+  positions: ArrayLike<number>, heights: Float32Array, groups: ArrayLike<number>, unassigned: Uint8Array,
+  byGroup: Map<number, GroupStems>, lowest: Map<number, number>, tops: number[],
+) {
+  if (!tops.length) return
   const sums = new Map<number, [number, number, number]>()
+  const wanted = new Set(tops)
   for (let point = 0; point < groups.length; point++) {
     const group = groups[point]
     const floor = lowest.get(group)
-    if (floor === undefined || heights[point] > floor + 1) continue
+    if (floor === undefined || !wanted.has(group) || heights[point] > floor + 1) continue
     const sum = sums.get(group) ?? [0, 0, 0]
     sum[0] += positions[point * 3]
     sum[1] += positions[point * 3 + 1]
     sum[2]++
     sums.set(group, sum)
   }
-  const centres = [...sums].map(([group, [x, y, n]]) => ({ group, x: x / n, y: y / n, counts: new Map<number, number>() }))
+  const centres = [...sums].map(([group, [x, y, n]]) => ({ group, x: x / n, y: y / n, points: [] as number[], owner: new Map<number, number>() }))
   const bandTop = STEM_FROM + STEM_SLICE * STEM_SLICES
   for (let point = 0; point < groups.length; point++) {
     const height = heights[point]
-    if (!(height >= STEM_FROM && height < bandTop)) continue
+    const group = groups[point]
+    if (!(height >= STEM_FROM && height < bandTop) || !(unassigned[group] ?? 1)) continue
     const x = positions[point * 3], y = positions[point * 3 + 1]
     for (const centre of centres) {
-      if (groups[point] === centre.group || Math.hypot(x - centre.x, y - centre.y) > BELOW_RADIUS) continue
-      centre.counts.set(groups[point], (centre.counts.get(groups[point]) ?? 0) + 1)
+      if (Math.hypot(x - centre.x, y - centre.y) > BELOW_RADIUS) continue
+      centre.points.push(point)
+      centre.owner.set(group, (centre.owner.get(group) ?? 0) + 1)
     }
   }
   for (const centre of centres) {
-    let best: number | undefined
-    let most = BELOW_MIN_POINTS - 1
-    for (const [group, count] of centre.counts) if (count > most) { best = group; most = count }
-    if (best !== undefined) byGroup.get(centre.group)!.below = best
+    if (centre.points.length < BELOW_MIN_POINTS || !stemsOf(positions, heights, centre.points).stems) continue
+    let owner = 0
+    let most = 0
+    for (const [group, count] of centre.owner) if (count > most) { owner = group; most = count }
+    const entry = byGroup.get(centre.group)!
+    entry.below = owner
+    delete entry.maybe
   }
+}
+
+/** A key for the cube of a point, numeric and with room for the cubes around it (`CUBE_OFFSETS`). */
+function cubeKey(positions: ArrayLike<number>, point: number, size: number) {
+  const x = Math.floor(positions[point * 3] / size) + 32768
+  const y = Math.floor(positions[point * 3 + 1] / size) + 32768
+  const z = Math.floor(positions[point * 3 + 2] / size) + 32768
+  return x + y * 65536 + z * 4294967296
+}
+const CUBE_OFFSETS = [-1, 0, 1].flatMap(dz => [-1, 0, 1].flatMap(dy => [-1, 0, 1].map(dx => dx + dy * 65536 + dz * 4294967296)))
+
+function median(values: number[]) {
+  const sorted = values.slice().sort((a, b) => a - b)
+  return sorted[sorted.length >> 1]
 }
 
 /** The stems among an instance's points in the band, by their indices into the plot. */
