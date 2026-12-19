@@ -38,7 +38,6 @@
         <svg viewBox="0 0 16 16" aria-hidden="true"><circle cx="8" cy="8" r="6"/><path d="M8 4.5V8l2.5 1.5"/></svg>
       </button>
       <span id="save-state" class="save-state" role="status" aria-live="polite"></span>
-      <button id="annotator-button" class="annotator-button" type="button" title="The annotator code stored with each edit, for evaluating annotation errors. Click to change it.">Annotator: none</button>
       <button id="palette-button" class="palette-button" type="button" title="Search all commands (Ctrl+K)" aria-keyshortcuts="Control+K Meta+K" aria-label="Commands"><span class="palette-label">Commands</span> <kbd aria-hidden="true">Ctrl K</kbd></button>
       <div class="menu">
         <button id="menu-button" class="icon-button" type="button" aria-label="File" aria-haspopup="menu" aria-expanded="false" aria-controls="menu">⋯</button>
@@ -124,6 +123,7 @@
           <span>Scan</span>
           <select id="segment-domain" aria-label="Scan type for Segment"></select>
         </label>
+        <button id="wand" type="button" aria-pressed="false" aria-keyshortcuts="W" title="Click a point to select every point with its label: the whole class, or the whole instance. Shift+click adds, Ctrl+click removes (W)" disabled>Wand <kbd aria-hidden="true">W</kbd></button>
         <label id="far-limit" class="brush-size" title="How far the lasso and brush reach. Points beyond are not drawn or selected. Alt+scroll changes it." hidden>
           <span>Depth</span>
           <input id="far-limit-slider" type="range" min="0" max="1000" step="1" aria-label="Depth limit">

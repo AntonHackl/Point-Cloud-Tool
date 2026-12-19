@@ -111,7 +111,7 @@ export const STEPS: TutorialStep[] = [
   },
   {
     id: 'split-trees', title: 'Split the touching trees',
-    text: 'The hardest one: the two trees on the left share one instance. Click them and press **Shift+H** to isolate them. Lasso one tree from the side (hold **G** to see the rest of the plot), then press **N** to give it a new instance.',
+    text: 'The hardest one: the two trees on the left share one instance. Press **W** for the *Wand*, click them to select the whole instance, and press **Shift+H** to isolate them. Lasso one tree from the side (hold **G** to see the rest of the plot), then press **N** to give it a new instance.',
     check: 'split-trees',
   },
   {

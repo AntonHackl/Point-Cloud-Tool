@@ -40,11 +40,9 @@ import { Viewport } from './viewport'
 import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
-import { editSource, sameSelection, single, SelectionTracker, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
+import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
-/** The annotator code stored with each edit, set once per browser. */
-const ANNOTATOR = 'point-cloud-tool:annotator'
 /** `?debug` in the URL shows the frame rate and, in the Segment tool, the prepared tiles and the click window. */
 const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
@@ -68,6 +66,7 @@ const lassoButton = element<HTMLButtonElement>('lasso')
 const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
 const brushButton = element<HTMLButtonElement>('brush')
 const segmentButton = element<HTMLButtonElement>('segment')
+const wandButton = element<HTMLButtonElement>('wand')
 const segmentDomain = element<HTMLSelectElement>('segment-domain')
 const brushSize = element<HTMLLabelElement>('brush-size')
 const brushSizeSlider = element<HTMLInputElement>('brush-size-slider')
@@ -83,7 +82,6 @@ const exportButton = element<HTMLButtonElement>('export-laz')
 const saveProjectButton = element<HTMLButtonElement>('save-project')
 const discardButton = element<HTMLButtonElement>('discard-edits')
 const compactButton = element<HTMLButtonElement>('compact-log')
-const annotatorButton = element<HTMLButtonElement>('annotator-button')
 const menuButton = element<HTMLButtonElement>('menu-button')
 const menu = element('menu')
 const areasButton = element<HTMLButtonElement>('areas-button')
@@ -199,6 +197,9 @@ let brush: Brush
 let segmenter: Segmenter | undefined
 /** The Segment tool is on. */
 const segmentTool = () => !!segmenter?.state.get().tool
+/** The Wand is on: a click selects every point with the label of the point clicked. */
+let wandOn = false
+const wandTool = () => wandOn
 /** The Segment tool has clicks on an object. */
 const segmenting = () => !!segmenter?.active
 /** The selection before the Segment tool's current object, for its step in the history. */
@@ -274,8 +275,6 @@ const stepsOf = new WeakMap<Uint32Array, SelectionSteps>()
 const sourceSession = randomId()
 /** The server would compact the open plot's edit log: no operation in it records a source. */
 let compactable = false
-/** The annotator code was asked for since the page loaded, so opening another plot doesn't ask again. */
-let annotatorAsked = false
 /** What the history drawer last showed, so it redraws only after a change. */
 let historyShown = ''
 let activeField: number | undefined
@@ -331,6 +330,7 @@ let farLimitScrolled = false
 try {
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y, event) => {
     if (segmentTool()) void segmentClick(x, y, event)
+    else if (wandTool()) void wandClick(x, y, event)
     else void selectPoint(x, y)
   })
   showGpu()
@@ -345,7 +345,7 @@ try {
   ssaoStrengthSlider.addEventListener('input', () => display.set({ ssaoStrength: clampSsaoStrength(Number(ssaoStrengthSlider.value)) }))
   ssaoRadiusSlider.addEventListener('input', () => display.set({ ssaoRadius: clampSsaoRadius(Number(ssaoRadiusSlider.value)) }))
   lasso = new Lasso(viewportContainer, {
-    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool() && !segmentTool(),
+    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool() && !segmentTool() && !wandTool(),
     finish: (path, op, started) => {
       const previous = selectionNow()
       const corners = path.map(({ x, y }): [number, number] => [tenth(x), tenth(y)])
@@ -417,6 +417,7 @@ try {
   selection.subscribe(() => renderUi())
   lassoButton.addEventListener('click', () => setTool(lassoTool() ? 'view' : 'lasso'))
   brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
+  wandButton.addEventListener('click', () => setTool(wandTool() ? 'view' : 'wand'))
   brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   farLimitSlider.addEventListener('input', () => setFarLimit(farLimitAt(Number(farLimitSlider.value), viewport.farRange())))
@@ -610,8 +611,6 @@ try {
     input.value = ''
     if (files.length) openFiles(files)
   })
-  annotatorButton.addEventListener('click', () => void askAnnotator())
-  renderAnnotator()
   color.addEventListener('change', () => {
     const field = cloud?.fields.find(field => String(field.id) === color.value)
     if (field) scale.value = field.categorical ? 'categories' : 'gradient'
@@ -1120,6 +1119,7 @@ function renderUi() {
   lassoButton.setAttribute('aria-pressed', String(lassoTool()))
   brushButton.setAttribute('aria-pressed', String(brushTool()))
   segmentButton.setAttribute('aria-pressed', String(segmentTool()))
+  wandButton.setAttribute('aria-pressed', String(wandTool()))
   const segmentState = segmenter?.state.get()
   // Without SNAP the button looks disabled, but a click still says why.
   const service = segmentState?.service
@@ -1163,7 +1163,7 @@ function renderUi() {
     : ''
   saveProjectButton.textContent = downloading === 'project' ? 'Saving project…' : 'Save project'
   exportButton.textContent = downloading === 'laz' ? 'Exporting LAZ…' : 'Export LAZ'
-  lassoButton.disabled = brushButton.disabled = segmentButton.disabled = busy || !cloud
+  lassoButton.disabled = brushButton.disabled = segmentButton.disabled = wandButton.disabled = busy || !cloud
   focusButton.disabled = busy || !activeEdits
   focusButton.setAttribute('aria-pressed', String(focusMode !== 'normal'))
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
@@ -1253,6 +1253,11 @@ function renderHint() {
       parts.push(['Click', 'an object'], ['Shift / Ctrl+click', 'add / remove an object'])
     }
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['S', 'back to view'])
+  } else if (wandTool()) {
+    title = 'Wand'
+    const what = mode === 'semantic' ? 'class' : 'instance'
+    parts.push(['Click', 'select its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (mode === 'semantic' ? 'a class' : 'an instance')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
+      ['Scroll', 'zoom'], ['W', 'back to view'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
     parts.push(['Drag', 'paint into the selection'], ['Ctrl+drag', 'erase'], ['Shift+scroll', 'size'], ['Alt+scroll', 'depth'], ['Right-drag', 'pan'],
@@ -1278,7 +1283,7 @@ function renderHint() {
   const heading = document.createElement('b')
   heading.textContent = title
   requestAnimationFrame(placeOverlays)
-  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || segmentTool() || drafting() ? 'lasso' : 'view'
+  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || segmentTool() || wandTool() || drafting() ? 'lasso' : 'view'
   hint.replaceChildren(heading, ...parts.map(([keys, meaning]) => {
     const item = document.createElement('span')
     const key = document.createElement('kbd')
@@ -2095,42 +2100,9 @@ function snapStep(op: SelectionOp, { clicks, domain, info, started }: SegmentObj
   }
 }
 
-/** What every operation's source carries: format version, time, session, and annotator. */
+/** What every operation's source carries: format version, time and session. */
 function baseSource(): SourceBase {
-  const base: SourceBase = { v: 1, at: Date.now(), session: sourceSession }
-  const code = annotator()
-  if (code) base.annotator = code
-  return base
-}
-
-/** The annotator code set in this browser, if any. */
-function annotator() {
-  try {
-    return localStorage.getItem(ANNOTATOR) ?? undefined
-  } catch {
-    return undefined
-  }
-}
-
-function renderAnnotator() {
-  const code = annotator()
-  annotatorButton.textContent = 'Annotator: ' + (code ?? 'none')
-  annotatorButton.toggleAttribute('data-unset', !code)
-}
-
-/** Asks for the annotator code; an empty one removes it. */
-async function askAnnotator() {
-  annotatorAsked = true
-  const code = await askText('Annotator code, stored with each edit to tell annotators apart when evaluating annotation errors, such as P07. '
-    + 'Leave it empty to store none.', 'Save', annotator() ?? '', 40)
-  if (code === undefined) return
-  try {
-    if (code.trim()) localStorage.setItem(ANNOTATOR, code.trim())
-    else localStorage.removeItem(ANNOTATOR)
-  } catch {
-    warn('This browser does not allow storing the annotator code.')
-  }
-  renderAnnotator()
+  return { v: 1, at: Date.now(), session: sourceSession }
 }
 
 /** Rounds to a tenth, for screen positions in CSS pixels. */
@@ -2176,30 +2148,29 @@ function setScope(points: Uint32Array | undefined) {
 
 /**
  * Shift+H: with a selection, works on it alone (or narrows the scope to it); the rest
- * fades into context. Without one, isolates the instance or class clicked in the view.
- * With nothing selected, or the scope selected, ends the isolation.
+ * fades into context. With nothing selected, or the scope selected, ends the isolation.
+ * A class or instance clicked in the view is only looked at: the Wand (W) selects it.
  */
 function toggleIsolation() {
   if (!cloud || opening || pending() || drafting()) return
   const selected = selectionNow()
   const before = scope?.points
-  const target = selected.length ? selected : !before ? activeGroupPoints() : undefined
-  if (target?.length && !(before && sameSelection(target, before))) {
-    const what = selected.length ? '' : ' ' + (mode === 'semantic' ? className(activeEdits!.instances.get(activeGroup)!.label) : 'instance ' + activeEdits!.instances.get(activeGroup)!.label)
-    changeArea(target, (before ? 'Narrowed the area' : 'Isolated' + what) + ' · ' + counts.format(target.length) + ' points', selected, selected)
+  if (selected.length && !(before && sameSelection(selected, before))) {
+    changeArea(selected, (before ? 'Narrowed the area' : 'Isolated') + ' · ' + counts.format(selected.length) + ' points', selected, selected)
   } else if (before) {
     endIsolation()
   }
 }
 
-/** The points of the instance or class clicked in the view, sorted. */
-function activeGroupPoints() {
-  const edits = activeEdits
-  if (!edits || !activeGroup || !edits.instances.has(activeGroup)) return undefined
-  const points = new Uint32Array(edits.count(activeGroup))
-  let count = 0
-  for (let point = 0; point < edits.groups.length; point++) if (edits.groups[point] === activeGroup) points[count++] = point
-  return points.subarray(0, count)
+/** Ctrl+A: selects every point that can be selected, the points in the area that aren't hidden. */
+function selectAll() {
+  if (!cloud || opening || pending() || drafting() || moveSelection) return
+  segmenter?.finish()
+  const draft: StepDraft = { kind: 'other', reason: 'select all', mode: 'replace', start: Date.now(), context: selectionContext() }
+  const previous = selectionNow()
+  showLassoCount(viewport.setSelection(allPointsExcept(cloud.pointCount, NO_POINTS)))
+  recordSelection(previous, 'Selected all', draft)
+  renderUi()
 }
 
 /** Shows the whole cloud again; Ctrl+Z brings the area back. */
@@ -2852,19 +2823,59 @@ function showInstance(edits: InstanceEdits, group: number) {
   renderUi()
 }
 
-/** Switches between the view and the Lasso, Brush and Segment tools. The selection stays either way. */
-function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment') {
-  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : 'view'
+/** Switches between the view and the Lasso, Brush, Segment and Wand tools. The selection stays either way. */
+function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment' | 'wand') {
+  const current = lassoTool() ? 'lasso' : brushTool() ? 'brush' : segmentTool() ? 'segment' : wandTool() ? 'wand' : 'view'
   if (tool === current) return
   if (tool !== 'view') {
     cancelMove()
     pickRequest++
   }
+  wandOn = tool === 'wand'
   lasso.setTool(tool === 'lasso')
   brush.setTool(tool === 'brush')
   segmenter?.setTool(tool === 'segment')
-  // The Segment tool clicks like the view: the left button still rotates.
+  // The Segment tool and the Wand click like the view: the left button still rotates.
   viewport.setLassoTool(tool === 'lasso' || tool === 'brush')
+  renderUi()
+}
+
+/**
+ * A click with the Wand: selects every point with the label of the point clicked, the
+ * class in Semantic mode or the instance in Instances mode. Shift adds it to the
+ * selection, Ctrl takes it out. Like the lasso it keeps to what can be selected: the
+ * points in the area that aren't hidden.
+ */
+async function wandClick(x: number, y: number, event: PointerEvent) {
+  const edits = activeEdits
+  const field = activeField
+  if (!cloud || opening || pending()) return
+  if (!edits || field === undefined) return void notify('Choose a field to edit first: the Wand selects by its labels.')
+  const op = operationFor(event)
+  const serial = ++pickRequest
+  const start = Date.now()
+  try {
+    // Picked like a click in the view, so a click between the points of a tree still takes the tree.
+    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    if (serial !== pickRequest || !wandTool() || edits !== activeEdits) return
+    const what = mode === 'semantic' ? 'class' : 'instance'
+    if (point === undefined) return void notify('Click on a point.')
+    const group = edits.groups[point]
+    const label = group ? edits.instances.get(group)?.label : undefined
+    if (label === undefined) return void notify('This point has no ' + what + '.')
+    const points = new Uint32Array(edits.count(group))
+    let count = 0
+    for (let index = 0; index < edits.groups.length; index++) if (edits.groups[index] === group) points[count++] = index
+    const previous = selectionNow()
+    const next = op === 'replace' ? points.subarray(0, count) : op === 'add' ? union(previous, points.subarray(0, count)) : without(previous, points.subarray(0, count))
+    showLassoCount(viewport.setSelection(next))
+    const name = mode === 'semantic' ? className(label) : 'instance ' + label
+    recordSelection(previous, (op === 'add' ? 'Added ' : op === 'subtract' ? 'Removed ' : 'Selected ') + name,
+      { kind: 'instance', field, label: String(label), mode: op, start, view: viewport.stepView(), context: selectionContext() })
+    renderUi()
+  } catch (error) {
+    if (serial === pickRequest) report(error)
+  }
 }
 
 /**
@@ -3222,8 +3233,6 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
   }
   if (loaded) void refreshPlots().catch(report)
   if (loaded && cloud) void loadTutorial(cloud)
-  // Each edit stores who made it; ask once per page load until a code is set.
-  if (loaded && !annotatorAsked && !annotator()) void askAnnotator()
   if (loaded && instanceField.value) await updateInstanceField(true)
 }
 
@@ -3502,7 +3511,7 @@ function stepBack() {
   else if (extending) toggleExtend()
   else if (cutting) toggleCut()
   else if (brushTool() && selectedCount() > 0) clearSelectionStep()
-  else if (lassoTool() || brushTool() || segmentTool()) setTool('view')
+  else if (lassoTool() || brushTool() || segmentTool() || wandTool()) setTool('view')
   else if (selectedCount() > 0) clearSelectionStep()
   else if (focusMode !== 'normal') setFocus('normal')
   else if (hiddenPoints) showHiddenPoints()
@@ -3742,7 +3751,7 @@ function registerCommands() {
       id: 'back',
       keys: ['Escape'],
       help: { text: 'Step back: cancel the polygon, leave the tool, clear the selection, show hidden points, …' },
-      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || selectedCount() > 0
+      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || wandTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || extending || cutting || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
@@ -3769,11 +3778,13 @@ function registerCommands() {
     { id: 'lasso', keys: ['x'], label: 'Lasso tool on / off', enabled: () => !lassoButton.disabled, run: () => setTool(lassoTool() ? 'view' : 'lasso') },
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
     { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => void toggleSegment() },
+    { id: 'wand', keys: ['w'], label: 'Wand on / off: a click selects a whole class or instance', enabled: () => !wandButton.disabled, run: () => setTool(wandTool() ? 'view' : 'wand') },
     { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
     { id: 'hide', keys: ['h'], label: 'Hide the selected points / show hidden points', enabled: () => (selectedCount() > 0 || !!hiddenPoints) && !drafting(), run: () => toggleHidden(false) },
-    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope || !!activeGroup) && !drafting() && !pending(), run: toggleIsolation },
+    { id: 'isolate', keys: ['Shift+h'], label: 'Isolate the selection / end the isolation', enabled: () => (selectedCount() > 0 || !!scope) && !drafting() && !pending(), run: toggleIsolation },
+    { id: 'select-all', keys: ['Mod+a'], label: 'Select everything in the area', enabled: () => !!cloud && !drafting() && !pending() && !moveSelection, run: selectAll },
     { id: 'show-changes', keys: ['d'], label: 'Show the points the edit changes on / off', enabled: () => !!editing.transaction && !drafting(), run: toggleShowChanges },
     { id: 'peek', keys: ['v'], label: 'Peek: hold to see the colors under the selection', enabled: () => selectedCount() > 0 && !peeking, run: () => setPeek(true) },
     { id: 'context', keys: ['g'], label: 'Context: tap to show / hide, hold to show while held', enabled: () => !!scope && !contextHeld, run: pressContext },

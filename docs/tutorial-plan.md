@@ -51,7 +51,7 @@ Each mistake teaches one tool:
 |---|---|
 | Half a car labelled as vegetation | **Segment**: one click on the car, then the class key |
 | A tree's stem labelled as ground | Lasso, class key, commit; then undo, redo and History |
-| The two touching trees share one instance | Isolate (Shift+H), Context (G), lasso half, **N** for a new instance |
+| The two touching trees share one instance | Wand (W), Isolate (Shift+H), Context (G), lasso half, **N** for a new instance |
 | Part of a crown belongs to the neighbouring tree | The Neighbours list and keys **1**–**5** |
 | The second car is split into two instances | Merge into… (**M**) |
 | A noise cluster floats above the scene | Brush, noise class |

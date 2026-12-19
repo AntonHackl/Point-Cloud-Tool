@@ -4,8 +4,8 @@ import type { SelectionContext } from "./SelectionContext";
 import type { SelectionStep } from "./SelectionStep";
 
 /**
- * Where an operation came from. `at`, `session` and `annotator` come with every
- * operation; the rest only with an edit: a step, or a commit that carries changes.
+ * Where an operation came from. `at` and `session` come with every operation; the
+ * rest only with an edit: a step, or a commit that carries changes.
  *
  * After the points of an edit's assignments, the points part holds each step's added
  * points, then its removed points, every run sorted ascending. Starting from nothing,
@@ -26,7 +26,8 @@ at: number,
  */
 session: string, 
 /**
- * The annotator code set in the viewer, such as "P07".
+ * An annotator code, such as "P07". The viewer no longer sends it, since each plot
+ * has one annotator; logs written before may still carry it.
  */
 annotator?: string, 
 /**

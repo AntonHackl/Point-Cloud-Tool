@@ -69,9 +69,9 @@ describe('edit sources', () => {
   it('lists the step points after one another and completes the steps', () => {
     const steps = single({ kind: 'instance', field: 0, label: '4', mode: 'replace', start: 1 }, points(4, 6), 2)
     expect([...stepPoints(completed(steps, points(4, 6, 8), 3))]).toEqual([4, 6, 8])
-    const base = { v: 1 as const, at: 3, session: 's', annotator: 'P07' }
+    const base = { v: 1 as const, at: 3, session: 's' }
     const { source, points: extra } = editSource(base, 'merge', points(4, 6), steps)
-    expect(source).toMatchObject({ v: 1, at: 3, session: 's', annotator: 'P07', tool: 'merge', selected: 2 })
+    expect(source).toMatchObject({ v: 1, at: 3, session: 's', tool: 'merge', selected: 2 })
     expect(source.steps).toEqual([{ kind: 'instance', field: 0, label: '4', mode: 'replace', start: 1, end: 2, added: 2, removed: 0 }])
     expect([...extra]).toEqual([4, 6])
   })

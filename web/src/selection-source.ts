@@ -23,7 +23,7 @@ export type TrackedStep = { readonly step: SelectionStep; readonly added: Uint32
 export type SelectionSteps = readonly TrackedStep[]
 
 /** What every operation's source carries. */
-export type SourceBase = Pick<EditSource, 'v' | 'at' | 'session' | 'annotator'>
+export type SourceBase = Pick<EditSource, 'v' | 'at' | 'session'>
 
 const NONE: Uint32Array = new Uint32Array(0)
 

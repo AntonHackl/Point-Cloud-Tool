@@ -146,7 +146,7 @@ Points that already have the destination label are left out. A step or commit th
 
 ### Edit sources
 
-To evaluate a model of annotation errors against the errors annotators make, the log records how each edit was made. Every operation the viewer sends carries an [`EditSource`](../web/src/api-types/EditSource.ts) in `source`: the format version `v` (1), the viewer's clock `at`, a random `session` per page load, and the `annotator` code set in the viewer (asked for when a plot opens; the button in the top bar changes it). A `step`, or a `commit` with `changes`, adds:
+To evaluate a model of annotation errors against the errors annotators make, the log records how each edit was made. Every operation the viewer sends carries an [`EditSource`](../web/src/api-types/EditSource.ts) in `source`: the format version `v` (1), the viewer's clock `at`, and a random `session` per page load. Each plot has one annotator, so the viewer sends no annotator code; the optional `annotator` field is still read, since logs written before may carry it. A `step`, or a `commit` with `changes`, adds:
 
 - `tool`: the kind of edit (`class`, `move`, `split`, `unassign`, `merge`, `revert`).
 - `selected`: how many points the selection it was made with held. The points it changed are among them; points the annotator missed are what ground truth shows, which the log can't.
