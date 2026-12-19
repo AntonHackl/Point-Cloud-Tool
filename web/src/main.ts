@@ -2465,7 +2465,12 @@ function renderStemCheck() {
   const below = found.below === undefined ? undefined : edits.instances.get(found.below)?.label
   stemRow.title = 'No column of points rises from 0.5 to 3 m above the ground: this may be the top of a tree whose stem '
     + 'belongs to another instance, or a tree whose stem has no instance.'
-  if (below !== undefined) {
+  if (found.grounded) {
+    stemText.textContent = 'No stem near the ground, though its points reach down to it: a section of its stem may be in another instance or in none'
+    stemRow.title = 'No column of points rises from 0.5 to 3 m above the ground, but the instance reaches the ground, so it is '
+      + 'not the top of another tree. Look for its stem section among the neighbours or the points with no instance.'
+    stemButton.hidden = true
+  } else if (below !== undefined) {
     stemText.textContent = 'No stem near the ground; below it stands the stem of instance ' + below
     stemButton.textContent = 'Merge into ' + below
     stemButton.title = 'Move all points of this instance to instance ' + below + ', if this is the top of that tree (Undo takes it back)'

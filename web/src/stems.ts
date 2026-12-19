@@ -35,6 +35,13 @@ const STEM_POINT_HEIGHT = 1.3
  */
 export const BELOW_RADIUS = 1
 const BELOW_MIN_POINTS = 20
+/**
+ * An instance with no stem whose points reach this close to the ground is not the top of a
+ * tree: it stands on the ground, and a section of its stem is missing. The stems near its
+ * lowest metre are its neighbours', so none is named. On a model's instances of 11 FOR-instance
+ * plots, every stemless instance whose stem another instance held started 3 m up or higher.
+ */
+export const GROUNDED = 1
 
 /**
  * The height of every point above the ground under it. The ground is the lowest point in
@@ -119,9 +126,10 @@ function filter(grid: Float32Array, width: number, depth: number, pick: (a: numb
  * An instance whose stems look wrong: `stems` is 0 or 2 and more. `points` holds one point
  * per stem (indices into the plot), about 1.3 m above the ground, as a click on each stem.
  * With no stem, `below` is the group (instance, or none) of most stem-band points under the
- * instance's lowest metre, as a stem the instance may be the top of.
+ * instance's lowest metre, as a stem the instance may be the top of; or `grounded` is set
+ * when its points reach down to the ground (`GROUNDED`), and nothing is named.
  */
-export type GroupStems = { group: number; stems: number; points: number[]; below?: number }
+export type GroupStems = { group: number; stems: number; points: number[]; below?: number; grounded?: boolean }
 
 /**
  * The instances with no stem or more than one (see the top of this file). `heights` from
@@ -165,6 +173,11 @@ function findBelow(positions: ArrayLike<number>, heights: Float32Array, groups: 
   for (let point = 0; point < groups.length; point++) {
     const group = groups[point]
     if (byGroup.has(group) && !(heights[point] >= (lowest.get(group) ?? Infinity))) lowest.set(group, heights[point])
+  }
+  for (const [group, floor] of lowest) {
+    if (floor >= GROUNDED) continue
+    byGroup.get(group)!.grounded = true
+    lowest.delete(group)
   }
   // The middle of each instance's lowest metre, across.
   const sums = new Map<number, [number, number, number]>()

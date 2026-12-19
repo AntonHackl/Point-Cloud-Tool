@@ -79,6 +79,21 @@ describe('stemsPerGroup', () => {
     expect(stemsPerGroup(positions, heights, groups, unassigned)).toEqual([{ group: 1, stems: 0, points: [], below: 0 }])
   })
 
+  test('a tree on the ground whose stem section another instance holds names no instance', () => {
+    // Tree 1's stem from 1 to 3.5 m went to instance 2, whose own stem stands 0.4 m away.
+    const whole = tree(10, 10)
+    const section: number[] = []
+    const rest: number[] = []
+    for (let i = 0; i < whole.length; i += 3) {
+      const z = whole[i + 2]
+      ;(z >= 1 && z < 3.5 && whole[i] === 10 && whole[i + 1] === 10 ? section : rest).push(whole[i], whole[i + 1], z)
+    }
+    const { positions, groups, unassigned, heights } = plot(
+      { points: ground(20), group: 0 }, { points: rest, group: 1 }, { points: [...tree(10.4, 10), ...section], group: 2 },
+    )
+    expect(stemsPerGroup(positions, heights, groups, unassigned)).toContainEqual({ group: 1, stems: 0, points: [], grounded: true })
+  })
+
   test('low branches in one or two slices are not a second stem', () => {
     const points = tree(10, 10)
     // A branch 2 m out at 2.2-2.8 m above the ground.
