@@ -248,6 +248,8 @@ export class Viewport {
   private readonly lassoMask = document.createElement('canvas').getContext('2d', { willReadFrequently: true })
   /** The polygons, strokes and point sets that make up the selection, replayed when the filter changes. */
   private lassoPolygons: SelectionStep[] = []
+  /** Result through the last completed step, separate from brush previews and flashes on the GPU attribute. */
+  private selectionCache: { last: SelectionStep; visibility: number; mask: Uint8Array } | undefined
   /** Points the steps start from instead of nothing, after `setSelection`. */
   private selectionBase: Uint32Array | undefined
   private lassoTool = false
@@ -259,7 +261,7 @@ export class Viewport {
   private stroke: StrokeGrid | undefined
   /** The last stroke's grid, reused while the camera, size, and visibility stay the same. */
   private strokeCache: { grid: StrokeGrid; visibility: number } | undefined
-  /** Counts visibility changes, for the stroke cache. */
+  /** Counts visibility changes for the stroke grid and selection. */
   private visibilityRevision = 0
   private lassoCount = 0
   /** A brush stroke in progress painted points, which count only once the stroke ends. */
@@ -296,7 +298,6 @@ export class Viewport {
   private pointSize = 3
   /** The depth limit of the Lasso and Brush tools in metres, if any. */
   private farLimit: number | undefined
-  private readonly cloudCenter = new Vector3()
   /** Called when the camera moves, for controls that depend on the view. */
   onViewChange: (() => void) | undefined
 
@@ -531,6 +532,7 @@ export class Viewport {
     this.geometry.setAttribute('visibility', new BufferAttribute(new Uint8Array(count).fill(255), 1).setUsage(DynamicDrawUsage))
     this.lassoPolygons = []
     this.selectionBase = undefined
+    this.selectionCache = undefined
     this.lassoCount = 0
     this.strokeCache = undefined
     this.motionGeometry = this.createMotionGeometry(this.geometry, count)
@@ -542,7 +544,6 @@ export class Viewport {
     this.scene.add(this.points)
     this.pickScene.add(this.pickPoints)
     this.radius = Math.max(Math.hypot(...bounds[1].map((max, axis) => max - bounds[0][axis])) / 2, 0.001)
-    this.cloudCenter.fromArray(bounds[0]).add(new Vector3().fromArray(bounds[1])).multiplyScalar(0.5)
     this.motionHistory.length = 0
     this.frameRateBars.replaceChildren()
     this.frameRateScale.textContent = '60'
@@ -878,7 +879,9 @@ export class Viewport {
 
   /** Distances a depth limit can usefully take from here: from close by to the far side of the cloud. */
   farRange(): FarRange {
-    const toCenter = this.camera.position.distanceTo(this.cloudCenter)
+    // Positions are relative to the centre of the file's bounds, so the cloud is centred on the origin.
+    // `bounds` are in the file's coordinates, often millions of metres away.
+    const toCenter = this.camera.position.length()
     const max = Math.max(toCenter + this.radius, this.camera.near * 10)
     return { min: Math.max(this.camera.near * 2, max / 1000), max }
   }
@@ -900,6 +903,7 @@ export class Viewport {
 
   /** Changes the selection by a polygon in screen coordinates, through the depth of the view. */
   applyLasso(path: readonly LassoPoint[], op: SelectionOp) {
+    if (op === 'subtract' && !this.lassoPolygons.length && !this.selectionBase) return this.lassoCount
     const width = this.container.clientWidth
     const height = this.container.clientHeight
     const raster = this.lassoMask && rasterizeLasso(this.lassoMask, path, width, height)
@@ -1060,6 +1064,7 @@ export class Viewport {
     if (!this.lassoPolygons.length) return
     const points = this.lassoSelection()
     this.lassoPolygons = []
+    this.selectionCache = undefined
     this.selectionBase = points.length ? points : undefined
   }
 
@@ -1073,27 +1078,34 @@ export class Viewport {
     return this.filterLasso()
   }
 
-  /** Rebuilds the selection from its starting points and polygons, keeping only visible points. */
+  /** Applies a new step or replays the selection when earlier steps or visibility changed. */
   filterLasso() {
     if (!this.geometry) return 0
     const attribute = this.geometry.getAttribute('lassoSelected')
-    const selected = attribute.array as Uint8Array
+    const displayed = attribute.array as Uint8Array
+    const steps = this.lassoPolygons
+    const last = steps.at(-1)
+    const cache = this.selectionCache
+    const selected = last ? cache?.mask ?? new Uint8Array(displayed.length) : displayed
     const xyz = this.geometry.getAttribute('position').array
     const visibility = this.geometry.getAttribute('visibility').array
     const allowed = (i: number) => this.selectable(visibility[i])
     let count = 0
     const base = this.selectionBase
-    if (!this.lassoPolygons.length || base) {
+    let first = 0
+    // Steps are immutable. Only an append leaves the cached step just before the new one.
+    if (cache && cache.visibility === this.visibilityRevision && cache.last === steps.at(-2)) {
+      first = steps.length - 1
+    } else if (!last || base) {
       if (this.lassoCount) for (let i = 0; i < selected.length; i++) if (selected[i] === 1) selected[i] = 0
-    }
-    if (base) {
-      for (const point of base) {
+      if (base) for (const point of base) {
         if (!allowed(point)) continue
         selected[point] = 1
         count++
       }
     }
-    for (const [index, polygon] of this.lassoPolygons.entries()) {
+    for (let index = first; index < steps.length; index++) {
+      const polygon = steps[index]
       let inside: (i: number) => boolean
       if ('mask' in polygon) {
         const { mask } = polygon
@@ -1105,6 +1117,8 @@ export class Viewport {
       // Without starting points, the first polygon always starts the selection over.
       count = combineSelection(selected, index === 0 && !base ? 'replace' : polygon.op, inside)
     }
+    this.selectionCache = last ? { last, visibility: this.visibilityRevision, mask: selected } : undefined
+    if (last) displayed.set(selected)
     if (count || this.lassoCount) {
       attribute.needsUpdate = true
       this.draw()
