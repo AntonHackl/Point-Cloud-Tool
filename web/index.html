@@ -88,6 +88,10 @@
           <span id="orphan-points-count" class="muted"></span>
           <button id="select-orphan-points" type="button" title="Select these points, then add them to the instance with Move to… (M)">Select</button>
         </div>
+        <div id="stem-check" class="stray-parts" hidden>
+          <span id="stem-check-text" class="muted"></span>
+          <button id="stem-check-action" type="button"></button>
+        </div>
         <ul id="neighbour-list" class="list neighbour-list" aria-label="Neighbouring instances, nearest first"></ul>
       </section>
       <section id="instance-review" class="panel-section" hidden>
@@ -105,7 +109,7 @@
           </div>
           <div class="review-list-head">
             <span class="muted">Instances</span>
-            <button id="review-stray-first" type="button" aria-pressed="false" title="List first the instances that fall apart or have points with no instance next to them, most such points first, so the likely mistakes come up first">Stray first</button>
+            <button id="review-stray-first" type="button" aria-pressed="false" title="List first the instances that likely need fixing: two stems or none near the ground, then those that fall apart or have points with no instance next to them, most such points first">Stray first</button>
           </div>
           <ol id="review-trees" class="list" aria-label="Instances to review"></ol>
         </div>

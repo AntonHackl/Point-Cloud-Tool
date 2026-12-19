@@ -46,7 +46,8 @@ import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
 import { connectedPart } from './connected'
-import { findOrphans, findOrphansPerInstance, findPartsPerInstance, findStrayParts, STRAY_GAP, type OrphanResult } from './stray-parts'
+import { findOrphans, findOrphansPerInstance, findPartsPerInstance, findStems, findStrayParts, STRAY_GAP, type OrphanResult } from './stray-parts'
+import type { GroupStems } from './stems'
 import { instanceClasses, ORPHAN_GAP, type GroupOrphans } from './orphans'
 import type { GroupParts } from './connected'
 import type { StrayParts } from './stray-parts.worker'
@@ -101,6 +102,9 @@ const selectStrayPartsButton = element<HTMLButtonElement>('select-stray-parts')
 const orphanRow = element('orphan-points')
 const orphanCount = element('orphan-points-count')
 const selectOrphansButton = element<HTMLButtonElement>('select-orphan-points')
+const stemRow = element('stem-check')
+const stemText = element('stem-check-text')
+const stemButton = element<HTMLButtonElement>('stem-check-action')
 const splitTreesButton = element<HTMLButtonElement>('split-trees')
 const treeSeedLabels = element('tree-seeds')
 const classToggles = element('class-toggles')
@@ -416,6 +420,10 @@ const STRAY_SHOWN = 10
 let instanceParts: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupParts> } | undefined
 /** The points with no instance next to each instance, for the review list; searched as `instanceParts` is. */
 let instanceOrphans: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupOrphans> } | undefined
+/** The instances with no stem or two and more (stems.ts), for the review list and Neighbours; searched as `instanceParts` is. */
+let instanceStems: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupStems> } | undefined
+/** Every point's height above the ground, for the stem check: the same for each search of a plot. */
+let groundHeights: { plot: string; heights: Float32Array } | undefined
 /**
  * Split into trees, while it runs: the instance being split, with its points in the area
  * (sorted), the seeds clicked (indices into those points), and the preview of the latest
@@ -594,6 +602,7 @@ try {
   focusButton.addEventListener('click', cycleFocus)
   selectStrayPartsButton.addEventListener('click', selectStrayParts)
   selectOrphansButton.addEventListener('click', selectOrphans)
+  stemButton.addEventListener('click', fixStems)
   splitTreesButton.addEventListener('click', () => treeSplit ? cancelTreeSplit() : startTreeSplit())
   element('neighbour-list').addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
@@ -1438,6 +1447,7 @@ function renderUi() {
   focusButton.hidden = mode !== 'instances'
   renderStrayParts()
   renderOrphans()
+  renderStemCheck()
   renderTreeSplit()
   // While a move waits for its destination, the other instances keep their colors, so the target can be told apart.
   viewport.setDimOthers(!moveSelection)
@@ -2181,6 +2191,95 @@ function updateInstanceOrphans() {
   return instanceOrphans.result
 }
 
+/**
+ * The instances with no stem near the ground, or two and more (stems.ts), once the search for
+ * the current labels is done. It runs over the whole plot a moment after the labels last
+ * changed, for the review list and for the instance in focus.
+ */
+function updateInstanceStems() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  if (mode !== 'instances' || !edits || !positions || activeField === undefined || !cloud) return
+  const plot = cloud.id
+  const field = plot + ':' + activeField
+  const key = field + ':' + editRevision
+  if (instanceStems?.key === key) return instanceStems.result
+  const previous = instanceStems
+  previous?.controller.abort()
+  window.clearTimeout(previous?.timer)
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => {
+    const heights = groundHeights?.plot === plot ? groundHeights.heights : undefined
+    void findStems(positions, heights, edits.groups, unassignedGroups(edits), controller.signal).then(result => {
+      groundHeights = { plot, heights: result.heights }
+      if (controller.signal.aborted || instanceStems?.controller !== controller) return
+      instanceStems.result = new Map(result.stems.map(entry => [entry.group, entry]))
+      renderReview()
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }, 800)
+  // Until the new search is done, the last result stays, so the markers don't flicker after each edit.
+  instanceStems = { field, key, controller, timer, result: previous?.field === field ? previous.result : undefined }
+  return instanceStems.result
+}
+
+/** The stem check of the instance in focus, when its stems look wrong. */
+function focusedStems() {
+  const edits = activeEdits
+  const group = activeGroup
+  if (mode !== 'instances' || opening || !edits || !group || edits.instances.get(group)?.label === undefined) return
+  return updateInstanceStems()?.get(group)
+}
+
+function canMergeBelow() {
+  return mode === 'instances' && !!activeEdits && !!activeGroup && !opening && !pending() && !brush.active && !treeSplit
+    && !moveSelection && !drafting()
+}
+
+/**
+ * Neighbours names an instance with two stems near the ground, and offers Split into trees with
+ * a seed on each; or one with no stem, and the instance whose stem stands below it, to merge into.
+ */
+function renderStemCheck() {
+  const found = focusedStems()
+  const edits = activeEdits
+  stemRow.hidden = !found
+  if (!found || !edits) return
+  if (found.stems >= 2) {
+    stemText.textContent = found.stems + ' stems near the ground: this may be ' + found.stems + ' trees'
+    stemRow.title = 'Columns of points rise from 0.5 to 3 m above the ground in ' + found.stems + ' places apart. '
+      + 'Split at the stems starts Split into trees with a seed on each.'
+    stemButton.textContent = 'Split at the stems…'
+    stemButton.hidden = false
+    stemButton.disabled = !canSplitTrees()
+    return
+  }
+  const below = found.below === undefined ? undefined : edits.instances.get(found.below)?.label
+  stemRow.title = 'No column of points rises from 0.5 to 3 m above the ground: this may be the top of a tree whose stem '
+    + 'belongs to another instance, or a tree whose stem has no instance.'
+  if (below !== undefined) {
+    stemText.textContent = 'No stem near the ground; below it stands the stem of instance ' + below
+    stemButton.textContent = 'Merge into ' + below
+    stemButton.title = 'Move all points of this instance to instance ' + below + ', if this is the top of that tree (Undo takes it back)'
+    stemButton.hidden = false
+    stemButton.disabled = !canMergeBelow()
+  } else {
+    stemText.textContent = 'No stem near the ground' + (found.below !== undefined ? '; the stem below has no instance' : '')
+    stemButton.hidden = true
+  }
+}
+
+/** The button of the stem check: Split into trees seeded on the stems, or the merge into the instance below. */
+function fixStems() {
+  const found = focusedStems()
+  if (!found) return
+  if (found.stems >= 2) return startTreeSplit(found.points)
+  if (found.below === undefined || !activeEdits?.instances.get(found.below) || !canMergeBelow()) return
+  startMerge()
+  if (moveSelection) finishMove(found.below)
+}
+
 /** Flags per group of the edited field: 1 for the groups that hold no instance. */
 function unassignedGroups(edits: InstanceEdits) {
   let highest = 0
@@ -2753,6 +2852,7 @@ function renderReview() {
   let reviewed = 0
   const parts = updateInstanceParts()
   const orphans = updateInstanceOrphans()
+  const stems = updateInstanceStems()
   const strayFirst = display.get().strayFirst
   strayFirstButton.setAttribute('aria-pressed', String(strayFirst))
   // Sorted in place, so Space, Back and Skip follow the order shown.
@@ -2760,7 +2860,9 @@ function renderReview() {
   const stray = (tree: ReviewTree) => {
     const count = parts?.get(tree.group)?.stray ?? 0
     const missing = orphans?.get(tree.group)?.points ?? 0
-    return (count >= STRAY_SHOWN ? count : 0) + (missing >= STRAY_SHOWN ? missing : 0)
+    // Two trees in one, or a top without its stem: the whole instance needs fixing.
+    const whole = stems?.has(tree.group) ? tree.pointCount : 0
+    return (count >= STRAY_SHOWN ? count : 0) + (missing >= STRAY_SHOWN ? missing : 0) + whole
   }
   reviewRows.sort(strayFirst ? (a, b) => stray(b) - stray(a) || compareTreeIds(a, b) : compareTreeIds)
   for (const tree of reviewRows) {
@@ -2773,6 +2875,7 @@ function renderReview() {
     const split = found && found.stray >= STRAY_SHOWN ? found : undefined
     const loose = orphans?.get(tree.group)
     const missing = loose && loose.points >= STRAY_SHOWN ? loose : undefined
+    const stemCheck = stems?.get(tree.group)
     if (done) reviewed++
     button.type = 'button'
     button.dataset.group = String(tree.group)
@@ -2780,7 +2883,9 @@ function renderReview() {
     button.setAttribute('aria-current', String(tree.group === activeGroup))
     button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, '
       + (split ? counts.format(split.stray) + (split.stray === 1 ? ' stray point, ' : ' stray points, ') : '')
-      + (missing ? counts.format(missing.points) + ' points with no instance next to it, ' : '') + (done ? 'reviewed' : 'not reviewed'))
+      + (missing ? counts.format(missing.points) + ' points with no instance next to it, ' : '')
+      + (stemCheck ? (stemCheck.stems ? stemCheck.stems + ' stems near the ground, ' : 'no stem near the ground, ') : '')
+      + (done ? 'reviewed' : 'not reviewed'))
     if (tree.group === activeGroup) selected = button
     const name = document.createElement('span')
     name.className = 'review-name'
@@ -2807,6 +2912,16 @@ function renderReview() {
       marker.textContent = '+' + counts.format(missing.points)
       marker.title = counts.format(missing.points) + (missing.points === 1 ? ' point' : ' points') + ' of stem, branches or another class of instance points have no instance and touch this one most ('
         + (missing.parts === 1 ? '1 part' : missing.parts + ' parts') + '). Select the instance, then Select under No instance in Neighbours.'
+      label.append(marker)
+    }
+    if (stemCheck) {
+      const marker = document.createElement('span')
+      marker.className = 'review-parts'
+      marker.dataset.kind = 'stems'
+      marker.textContent = stemCheck.stems ? stemCheck.stems + ' stems' : 'no stem'
+      marker.title = stemCheck.stems
+        ? stemCheck.stems + ' stems near the ground (0.5 to 3 m): this may be ' + stemCheck.stems + ' trees. Select the instance, then Split at the stems in Neighbours.'
+        : 'No stem near the ground (0.5 to 3 m): this may be the top of a tree whose stem is in another instance, or a tree whose stem has no instance. Select the instance to see what stands below.'
       label.append(marker)
     }
     button.append(label, detail)
@@ -3720,7 +3835,7 @@ function canApplyTreeSplit() {
  * instance's points in the area take part, hidden ones and those outside the height slice
  * included, so no part of the instance stays behind unseen.
  */
-function startTreeSplit() {
+function startTreeSplit(stems: readonly number[] = []) {
   const edits = activeEdits
   const field = activeField
   const group = activeGroup
@@ -3757,6 +3872,16 @@ function startTreeSplit() {
     }),
   }
   treeSplit = state
+  for (const point of stems) {
+    const index = indexOf(instance, point)
+    if (index >= 0 && !state.seeds.includes(index)) state.seeds.push(index)
+  }
+  if (state.seeds.length) {
+    toasts.show('A seed is on each of the ' + state.seeds.length + ' stems found; the colors show where each point would go. '
+      + 'Click a seed to remove it, a stem to add one; Enter applies.', { kind: 'split-trees', duration: 9000 })
+    seedsChanged(state)
+    return
+  }
   toasts.show('Click a point on the stem of each tree in instance ' + label + ', first the one that keeps its ID. '
     + 'From two seeds on, the colors show where each point goes; Enter applies.', { kind: 'split-trees', duration: 9000 })
   renderUi()
@@ -5179,7 +5304,7 @@ function registerCommands() {
       run: stepBack,
     },
     { id: 'palette', keys: ['Mod+k'], help: { text: 'Search all commands' }, whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
-    { id: 'split-trees', keys: [], label: 'Split into trees… (click a stem of each tree)', enabled: canSplitTrees, run: startTreeSplit },
+    { id: 'split-trees', keys: [], label: 'Split into trees… (click a stem of each tree)', enabled: canSplitTrees, run: () => startTreeSplit() },
     { id: 'split-trees-apply', keys: ['Enter'], label: 'Split into trees: apply', enabled: canApplyTreeSplit, run: () => void applyTreeSplit() },
     // While splitting, Backspace never unassigns the selection.
     { id: 'split-trees-remove', keys: ['Backspace'], help: { text: 'Split into trees: remove the last seed' }, enabled: () => !!treeSplit, run: () => removeSeed() },

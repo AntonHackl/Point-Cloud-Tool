@@ -182,6 +182,8 @@ kbd {
 #review-trees button > span:last-child, .review-name { white-space: nowrap; }
 /* Points to add, beside the stray points to take out. */
 .review-parts[data-kind="missing"]:not([data-minor]) { background: #1c3330; color: #8adfd0; }
+/* Two trees in one, or a top without its stem. */
+.review-parts[data-kind="stems"] { background: #2a2340; color: #cdb8ff; }
 .no-field { margin: 0; line-height: 1.45; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
