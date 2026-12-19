@@ -1171,6 +1171,7 @@ function renderUi() {
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
   focusButton.hidden = mode !== 'instances'
   editClassesButton.disabled = busy || !activeEdits
+  renderNoInstanceField()
   reviewControls()
   renderActionBar(actionBar, actionModel())
   renderHint()
@@ -1888,6 +1889,20 @@ function applyClassLists() {
   if (activeGroup) showInstance(activeEdits, activeGroup)
   renderUi()
   sessionChanged()
+}
+
+/** In Instances mode without an instance field, says what the mode needs instead of an empty review queue. */
+function renderNoInstanceField() {
+  const note = element('no-instance-field')
+  const missing = !!cloud && !opening && mode === 'instances' && instanceField.value === ''
+  note.hidden = !missing
+  element('review-queue').hidden = missing
+  if (!missing) return
+  const candidates = fieldsFor('instances').filter(field => /inst|tree|obj|seg|cluster|label|pred/i.test(field.name))
+  note.textContent = 'Instances mode edits a field that gives each point the ID of its object, such as instance_id or treeID. '
+    + (candidates.length
+      ? 'Choose it in the list at the top: this plot has ' + candidates.map(field => field.name).join(', ') + '.'
+      : 'This plot seems to have none, so there is nothing to edit here; Semantic mode edits its classes.')
 }
 
 function reviewControls() {

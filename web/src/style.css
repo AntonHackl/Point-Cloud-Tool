@@ -173,6 +173,7 @@ kbd {
 .tutorial-step button { justify-self: start; padding: .15rem .5rem; font-size: .78rem; }
 .review-card { display: grid; gap: 7px; padding: 8px; border: 1px solid #3a5a58; border-radius: 8px; background: #17282d; margin-bottom: 8px; }
 .review-current { font-weight: 650; }
+.no-field { margin: 0; line-height: 1.45; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
 /* Viewport */
