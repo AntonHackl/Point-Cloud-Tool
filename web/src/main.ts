@@ -2156,6 +2156,7 @@ function randomId() {
 /** Sets the area; undefined puts the whole cloud back in it. The server stores it. */
 function setScope(points: Uint32Array | undefined) {
   if (points === scope?.points) return
+  cancelMove()
   if (cloud && !opening) areaSaver.markDirty()
   segmenter?.finish()
   // Polygons drawn inside the old scope must not reach further in the new one.
@@ -2345,15 +2346,21 @@ async function confirmDroppedCheckpoints(targets: readonly Editing[]) {
  */
 async function commitTransaction(confirmed = false) {
   const dataset = cloud
-  const open = editing.transaction
+  const target = editing
+  const open = target.transaction
   if (!dataset || opening || !open || pending()) return false
   if (!confirmed) {
     const sure = await confirmDroppedCheckpoints([editing])
     if (!sure || cloud !== dataset || editing.transaction !== open || pending()) return false
   }
   try {
-    const result = await editing.commit(commitMessage.value)
+    const result = await target.commit(commitMessage.value)
     if (!result || cloud !== dataset) return false
+    if (editing !== target) {
+      commitDrafts.delete(target)
+      if (result.commit) notify('Committed: ' + result.commit.message)
+      return true
+    }
     commitMessage.value = ''
     pickRequest++
     clearLasso()
@@ -2477,6 +2484,7 @@ function editingFailed(dataset: Cloud, error: unknown, action: string) {
 function useEditing(next: Editing) {
   if (next === editing) return
   segmenter?.finish()
+  toasts.clear('edit')
   commitDrafts.set(editing, commitMessage.value)
   editing = next
   commitMessage.value = commitDrafts.get(next) ?? ''
@@ -3211,7 +3219,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     const [positions, colors, area] = await Promise.all([
       buffer(url + '/positions', dataset.pointCount * 12),
       colorUrl ? buffer(colorUrl, dataset.pointCount * 3) : undefined,
-      dataset.areaPoints ? buffer(url + '/area').catch(() => undefined) : undefined,
+      dataset.areaPoints ? buffer(url + '/area').catch(() => null) : undefined,
     ])
     colorRequest++
     groupRequest++
@@ -3221,6 +3229,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     if (dataset.camera) viewport.setCameraView(dataset.camera)
     // A distance from one plot rarely suits another.
     setFarLimit(undefined)
+    if (cloud?.id !== dataset.id) hiddenClasses.clear()
     cloud = dataset
     compactable = dataset.compactable
     // SNAP prepares the plot in the background, so the Segment tool's clicks are quick.
@@ -3323,12 +3332,15 @@ async function loadTutorial(dataset: Cloud) {
 }
 
 /** Isolates the area the server kept for the plot being opened, if it fits. */
-function restoreArea(ranges: ArrayBuffer | undefined) {
-  if (!ranges || !cloud) return
+function restoreArea(ranges: ArrayBuffer | null | undefined) {
+  if (ranges === undefined || !cloud) return
   try {
-    setScope(decodeRanges(ranges, cloud.pointCount))
+    if (!ranges) throw Error('The saved area could not be downloaded.')
+    const points = decodeRanges(ranges, cloud.pointCount)
+    if (!points.length) throw Error('The server returned an empty area.')
+    setScope(points)
   } catch {
-    // The view opens on the whole plot; the next change of the area replaces the stored one.
+    warn('Could not restore the area. You are viewing the whole plot.')
     return
   }
   void findAreaOrigin(cloud, scope!.points)

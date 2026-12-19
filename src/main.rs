@@ -552,7 +552,10 @@ fn index_in_background(library: &Arc<Library>) {
 /// Plot details with the class names from the library's manifest.
 fn details(app: &App, plot: &Plot, resumed: bool) -> PlotDetails {
     let mut details = plot.details(resumed);
-    details.class_names = app.library.class_names(&details.fingerprint);
+    // The library's names win over those a project brought along.
+    details
+        .class_names
+        .extend(app.library.class_names(&details.fingerprint));
     details.tutorial = app.library.tutorial(&details.fingerprint);
     details
 }
@@ -1183,9 +1186,10 @@ async fn download(app: Arc<App>, id: String, project: bool) -> Result<Response, 
             "_edited.laz"
         },
     );
+    let class_names = app.library.class_names(plot.fingerprint());
     let temp = blocking(move || {
         if project {
-            plot.export_project()
+            plot.export_project(class_names)
         } else {
             plot.export_laz()
         }

@@ -603,7 +603,11 @@ impl Plot {
             area_points: state.area.as_ref().map(|(_, points)| *points),
             camera: state.camera,
             areas: state.saved.clone(),
-            class_names: Default::default(),
+            class_names: state
+                .session
+                .as_ref()
+                .map(|session| session.class_names().clone())
+                .unwrap_or_default(),
             tutorial: None,
             compactable: state.edits.compactable().is_ok(),
         }
@@ -1026,10 +1030,13 @@ impl Plot {
         self.state().edits.commit_bytes(id)
     }
 
-    pub fn set_session(&self, session: ProjectManifest) -> Result<(), String> {
+    pub fn set_session(&self, mut session: ProjectManifest) -> Result<(), String> {
         session.validate_fields(self.cloud.field_count())?;
-        let bytes = serde_json::to_vec(&session).map_err(|error| error.to_string())?;
         let mut state = self.state();
+        if let Some(stored) = &state.session {
+            session.keep_class_names(stored);
+        }
+        let bytes = serde_json::to_vec(&session).map_err(|error| error.to_string())?;
         write_atomic(&self.directory.join(SESSION), &bytes)?;
         state.session = Some(session);
         Ok(())
@@ -1113,8 +1120,19 @@ impl Plot {
         self.cloud.export_laz(self.edits(), None)
     }
 
-    pub fn export_project(&self) -> Result<tempfile::NamedTempFile, String> {
-        let session = self.session().unwrap_or_default();
+    /// The plot's fingerprint, which the library matches its files by.
+    pub fn fingerprint(&self) -> &str {
+        &self.info.fingerprint
+    }
+
+    /// A project of the plot. `class_names` are the library's names of class values,
+    /// kept in the project so it shows them where that library isn't.
+    pub fn export_project(
+        &self,
+        class_names: std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>,
+    ) -> Result<tempfile::NamedTempFile, String> {
+        let mut session = self.session().unwrap_or_default();
+        session.add_class_names(class_names);
         self.cloud
             .save_project(self.edits(), &session, &self.saved_areas_with_points())
     }
@@ -1916,7 +1934,7 @@ mod tests {
         assert_eq!(plot.saved_area(2).unwrap(), ranges(&[1, 3]));
 
         // A project carries the saved areas into a new workspace.
-        let project = plot.export_project().unwrap();
+        let project = plot.export_project(Default::default()).unwrap();
         let other = Workspaces::new(directory.path().join("other")).unwrap();
         let (copy, _) = other
             .import(project.path(), "trees.pctproject".into(), Import::Project)
@@ -2111,5 +2129,41 @@ mod tests {
         assert_eq!(plot.import_labels(second), Ok(false));
         assert!(workspaces.has_labels(&id));
         assert_eq!(std::fs::read(plot.directory.join(labels::FILE)).unwrap(), first);
+    }
+
+    #[test]
+    fn a_project_keeps_the_library_class_names() {
+        let (directory, workspaces, id, _) = workspace(&[1, 2]);
+        let plot = workspaces.open(&id).unwrap();
+        assert!(plot.details(false).class_names.is_empty());
+        let names = std::collections::BTreeMap::from([(
+            "classification".to_owned(),
+            std::collections::BTreeMap::from([
+                ("2".to_owned(), "ground".to_owned()),
+                ("4".to_owned(), "tree".to_owned()),
+                // Too long for a project: left out.
+                ("5".to_owned(), "x".repeat(65)),
+            ]),
+        )]);
+        let project = plot.export_project(names).unwrap();
+        let other = Workspaces::new(directory.path().join("other")).unwrap();
+        let (copy, _) = other
+            .import(project.path(), "trees.pctproject".into(), Import::Project)
+            .unwrap();
+        let copy = other.open(&copy).unwrap();
+        let expected = std::collections::BTreeMap::from([(
+            "classification".to_owned(),
+            std::collections::BTreeMap::from([
+                ("2".to_owned(), "ground".to_owned()),
+                ("4".to_owned(), "tree".to_owned()),
+            ]),
+        )]);
+        assert_eq!(copy.details(false).class_names, expected);
+        // The viewer saves its session without the names; they stay.
+        copy.set_session(ProjectManifest::default()).unwrap();
+        assert_eq!(copy.details(false).class_names, expected);
+        let id = copy.id.clone();
+        drop(copy);
+        assert_eq!(other.open(&id).unwrap().details(false).class_names, expected);
     }
 }
