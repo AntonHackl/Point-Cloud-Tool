@@ -77,4 +77,12 @@ describe('neighbour order', () => {
     expect(neighbours[0].distance).toBeCloseTo(0.2)
     expect(neighbours[1].distance).toBeCloseTo(0.8)
   })
+
+  it('orders instances at the same shown distance by instance, so small changes keep the order', () => {
+    // 2 and 3 both touch instance 1 (under 5 cm); 3 is a little closer. 4 and 5 both show as 0.3 m.
+    const groups = new Uint32Array([1, 3, 2, 5, 4])
+    const positions = new Float32Array([0, 0, 0, 0.01, 0, 0, 0, 0.04, 0, 0, 0, 0.27, 0.32, 0, 0])
+    const { neighbours } = neighbourhood(groups, positions, 1, { min: [0, 0, 0], max: [0, 0, 0] }, 6)
+    expect(neighbours.map(entry => entry.group)).toEqual([2, 3, 4, 5])
+  })
 })

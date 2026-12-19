@@ -237,7 +237,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
       break
     case 'move':
       items.push(
-        count('Click the instance that gets the ' + counts.format(model.count) + ' points'), separator(),
+        count('Click the instance that gets the ' + counts.format(model.count) + ' points, or pick it in a list'), separator(),
         button('Cancel', 'cancel-move', 'Esc'),
       )
       break
