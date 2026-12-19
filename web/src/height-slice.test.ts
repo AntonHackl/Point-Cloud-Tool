@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import {
-  formatSlice, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, inLimits, sliceLimits, topHeight,
+  formatSlice, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, inLimits, shownSlice, sliceLimits, topHeight,
   withFrom, withTo,
 } from './height-slice'
 
@@ -83,6 +83,10 @@ describe('a slice', () => {
 
   it('shows as its two heights', () => {
     expect(formatSlice({ from: 2, to: 8.5 })).toBe('2.0 m – 8.5 m')
+    const range = { lowest: 0, highest: 34.40001 }
+    expect(topHeight(range)).toBe(34.5)
+    expect(formatSlice(shownSlice({ from: 2, to: topHeight(range) }, range))).toBe('2.0 m – 34.4 m')
+    expect(shownSlice({ from: 2, to: 8 }, range)).toEqual({ from: 2, to: 8 })
     expect(heightButtonText(undefined)).toBe('Height')
     expect(heightButtonText({ from: 2, to: 8 })).toBe('Height 2–8 m')
     expect(heightButtonText({ from: 0.5, to: 12.3 })).toBe('Height 0.5–12.3 m')

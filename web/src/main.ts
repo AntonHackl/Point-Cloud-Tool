@@ -17,7 +17,7 @@ import {
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import {
-  formatHeight, formatSlice, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, sliceLimits, topHeight,
+  formatHeight, formatSlice, heightAt, heightButtonText, heightPosition, heightRangeOf, heightSteps, shownSlice, sliceLimits, topHeight,
   withFrom, withTo, type HeightRange, type HeightSlice,
 } from './height-slice'
 import { EditQueue } from './edit-sync'
@@ -988,7 +988,7 @@ function settleHeightSlice() {
 /** Shows the height slice on the Height button and in its panel. */
 function renderHeight() {
   const slice = heightSlice
-  const text = heightButtonText(slice)
+  const text = heightButtonText(slice && heightRange ? shownSlice(slice, heightRange) : slice)
   if (heightButton.textContent !== text) heightButton.textContent = text
   heightButton.setAttribute('aria-pressed', String(!!slice))
   const range = heightRange
@@ -1002,10 +1002,11 @@ function renderHeight() {
     const position = heightPosition(height, range)
     if (Number(input.value) !== position) input.value = String(position)
   }
-  heightFromValue.value = formatHeight(from)
-  heightToValue.value = formatHeight(to)
+  const shown = shownSlice({ from, to }, range)
+  heightFromValue.value = formatHeight(shown.from)
+  heightToValue.value = formatHeight(shown.to)
   element('height-summary').textContent = slice
-    ? formatSlice(slice)
+    ? formatSlice(shown)
     : 'All heights, ' + formatHeight(range.highest - range.lowest)
 }
 

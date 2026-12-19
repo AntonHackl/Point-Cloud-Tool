@@ -85,6 +85,14 @@ export function inLimits(z: number, limits: { min: number; max: number }) {
   return z >= limits.min && z <= limits.max
 }
 
+/**
+ * The slice as shown: the top step can lie up to a step above the highest point, so an
+ * end there shows the plot's real height (34.4 m, not 34.5 m), as "All heights" does.
+ */
+export function shownSlice(slice: HeightSlice, range: HeightRange): HeightSlice {
+  return { from: slice.from, to: Math.min(slice.to, range.highest - range.lowest) }
+}
+
 /** A height for display, such as `2.0 m`. */
 export function formatHeight(height: number) {
   return height.toFixed(1) + ' m'
