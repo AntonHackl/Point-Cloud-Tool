@@ -74,6 +74,8 @@ const vertex = /* glsl */ `
     // 1 for points to highlight, such as the ones an edit changed.
     in float marked;
     uniform bool showMarked;
+    // Marked points are drawn even when hidden, such as points an edit moved into a hidden class.
+    uniform bool markHidden;
     uniform bool useColors;
     uniform bool useLabels;
     uniform sampler2D labelColors;
@@ -102,7 +104,7 @@ const vertex = /* glsl */ `
       bool marking = showMarked && marked > 0.5;
       // Context at strength 0 is not drawn, except points that are selected or highlighted.
       bool gone = visibility < 200.0 && contextStrength <= 0.0 && !marking && lassoSelected < 0.5;
-      if (visibility < 0.5 || gone) {
+      if ((visibility < 0.5 && !(marking && markHidden)) || gone) {
         gl_Position = vec4(2.0, 2.0, 2.0, 1.0);
         return;
       }
@@ -456,6 +458,7 @@ export class Viewport {
         flash: { value: 0 },
         contextStrength: { value: 0.32 },
         showMarked: { value: false },
+        markHidden: { value: false },
       },
     })
   }
@@ -703,8 +706,11 @@ export class Viewport {
     this.draw()
   }
 
-  /** Highlights these points and dims the rest, or ends the highlight. */
-  setMarked(points?: Uint32Array) {
+  /**
+   * Highlights these points and dims the rest, or ends the highlight. With `hidden`,
+   * highlighted points are drawn even where their class or the focus hides them.
+   */
+  setMarked(points?: Uint32Array, hidden = false) {
     if (!this.geometry) return
     const attribute = this.geometry.getAttribute('marked')
     const marks = attribute.array as Uint8Array
@@ -712,6 +718,7 @@ export class Viewport {
     if (points) for (const point of points) marks[point] = 1
     attribute.needsUpdate = true
     this.display.uniforms.showMarked.value = !!points
+    this.display.uniforms.markHidden.value = hidden
     this.draw()
   }
 

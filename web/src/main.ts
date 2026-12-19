@@ -783,6 +783,8 @@ function refreshMarks() {
   marksShown = key
   const request = ++marksRequest
   const target = hoveredChange
+  // Changes show even where they moved points into a hidden class; what's left keeps to what is shown.
+  const changes = !!cloud && !opening && (!!target || (showingChanges && !!editing.transaction))
   void (async () => {
     let points: Uint32Array | undefined
     try {
@@ -794,7 +796,7 @@ function refreshMarks() {
       points = undefined
     }
     if (request !== marksRequest) return
-    viewport.setMarked(points?.length ? points : undefined)
+    viewport.setMarked(points?.length ? points : undefined, changes)
   })()
 }
 
