@@ -1,6 +1,9 @@
 import type { StrayInput, StrayParts } from './stray-parts.worker'
 import { STRAY_GAP, type GroupParts } from './connected'
 import type { PartsInput } from './instance-parts.worker'
+import type { OrphanInput } from './orphans.worker'
+import { ORPHAN_GAP, type GroupOrphans } from './orphans'
+import type { InstanceOrphansInput } from './instance-orphans.worker'
 
 export { STRAY_GAP }
 
@@ -71,6 +74,107 @@ export async function findPartsPerInstance(positions: Float32Array, groups: Uint
       worker.onmessage = ({ data }: MessageEvent<GroupParts[]>) => resolve(data)
       worker.onerror = event => reject(Error(event.message || 'Could not find the parts of the instances.'))
       worker.postMessage(input, [input.positions.buffer, input.groups.buffer])
+    })
+  } finally {
+    signal.removeEventListener('abort', cancel!)
+    worker.terminate()
+  }
+}
+
+/** Points with no instance that touch an instance, in plot order, and the class groups among them. */
+export type OrphanResult = { points: Uint32Array; classes: number[] }
+
+/**
+ * The orphan points that touch instance `group` (see orphans.ts): points with no instance
+ * (`unassigned` flags their groups) whose class group `classFlags` marks, connected to the
+ * instance's points. Only orphans within a metre of the instance's box are looked at; the
+ * flood fill runs off the UI thread.
+ */
+export async function findOrphans(
+  positions: Float32Array, instanceGroups: Uint32Array, group: number, unassigned: Uint8Array,
+  classGroups: Uint32Array, classFlags: Uint8Array, signal: AbortSignal,
+): Promise<OrphanResult> {
+  const empty: OrphanResult = { points: new Uint32Array(0), classes: [] }
+  const orphan = (point: number) => !!classFlags[classGroups[point]] && !!(unassigned[instanceGroups[point]] ?? 1)
+  // The instance's box, and whether there is any orphan at all.
+  const min = [Infinity, Infinity, Infinity]
+  const max = [-Infinity, -Infinity, -Infinity]
+  let instanceCount = 0
+  let orphans = 0
+  for (let point = 0; point < instanceGroups.length; point++) {
+    if (instanceGroups[point] === group) {
+      instanceCount++
+      for (let axis = 0; axis < 3; axis++) {
+        const value = positions[point * 3 + axis]
+        if (value < min[axis]) min[axis] = value
+        if (value > max[axis]) max[axis] = value
+      }
+    } else if (orphan(point)) orphans++
+  }
+  if (!instanceCount || !orphans) return empty
+  await new Promise<void>(resolve => setTimeout(resolve, 0))
+  signal.throwIfAborted()
+  const near: number[] = []
+  for (let point = 0; point < instanceGroups.length; point++) {
+    if (!orphan(point)) continue
+    const x = positions[point * 3]
+    const y = positions[point * 3 + 1]
+    const z = positions[point * 3 + 2]
+    if (x >= min[0] - 1 && x <= max[0] + 1 && y >= min[1] - 1 && y <= max[1] + 1 && z >= min[2] - 1 && z <= max[2] + 1) near.push(point)
+  }
+  if (!near.length) return empty
+  const packed = new Float32Array((instanceCount + near.length) * 3)
+  let index = 0
+  for (let point = 0; point < instanceGroups.length; point++) {
+    if (instanceGroups[point] !== group) continue
+    packed.set(positions.subarray(point * 3, point * 3 + 3), index++ * 3)
+  }
+  for (const point of near) packed.set(positions.subarray(point * 3, point * 3 + 3), index++ * 3)
+
+  const worker = new Worker(new URL('./orphans.worker.ts', import.meta.url), { type: 'module' })
+  const input: OrphanInput = { positions: packed, instanceCount, gap: ORPHAN_GAP }
+  let cancel: () => void
+  let touching: Uint32Array
+  try {
+    touching = await new Promise<Uint32Array>((resolve, reject) => {
+      cancel = () => reject(signal.reason)
+      signal.addEventListener('abort', cancel, { once: true })
+      worker.onmessage = ({ data }: MessageEvent<Uint32Array>) => resolve(data)
+      worker.onerror = event => reject(Error(event.message || 'Could not find the points with no instance.'))
+      worker.postMessage(input, [packed.buffer])
+    })
+  } finally {
+    signal.removeEventListener('abort', cancel!)
+    worker.terminate()
+  }
+  const points = new Uint32Array(touching.length)
+  const classes = new Set<number>()
+  touching.forEach((at, index) => {
+    points[index] = near[at]
+    classes.add(classGroups[near[at]])
+  })
+  return { points, classes: [...classes] }
+}
+
+/**
+ * For the review list: the orphan points of the whole plot, each connected part given to the
+ * instance that touches it most (orphans.ts), found off the UI thread. `orphan` flags the
+ * orphan points, `unassigned` the groups that hold no instance.
+ */
+export async function findOrphansPerInstance(
+  positions: Float32Array, groups: Uint32Array, orphan: Uint8Array, unassigned: Uint8Array, signal: AbortSignal,
+) {
+  const worker = new Worker(new URL('./instance-orphans.worker.ts', import.meta.url), { type: 'module' })
+  // Copies, so later edits of the labels don't race the search.
+  const input: InstanceOrphansInput = { positions: positions.slice(), groups: groups.slice(), orphan, unassigned, gap: ORPHAN_GAP }
+  let cancel: () => void
+  try {
+    return await new Promise<GroupOrphans[]>((resolve, reject) => {
+      cancel = () => reject(signal.reason)
+      signal.addEventListener('abort', cancel, { once: true })
+      worker.onmessage = ({ data }: MessageEvent<GroupOrphans[]>) => resolve(data)
+      worker.onerror = event => reject(Error(event.message || 'Could not find the points with no instance.'))
+      worker.postMessage(input, [input.positions.buffer, input.groups.buffer, orphan.buffer])
     })
   } finally {
     signal.removeEventListener('abort', cancel!)

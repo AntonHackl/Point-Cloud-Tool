@@ -180,6 +180,8 @@ kbd {
 #review-trees button { white-space: normal; gap: .4rem; }
 #review-trees button > span:first-child { min-width: 0; display: flex; flex-wrap: wrap; align-items: center; row-gap: 2px; }
 #review-trees button > span:last-child, .review-name { white-space: nowrap; }
+/* Points to add, beside the stray points to take out. */
+.review-parts[data-kind="missing"]:not([data-minor]) { background: #1c3330; color: #8adfd0; }
 .no-field { margin: 0; line-height: 1.45; }
 .review-actions { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
 
