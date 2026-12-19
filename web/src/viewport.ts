@@ -300,7 +300,6 @@ export class Viewport {
   private pointSize = 3
   /** The depth limit of the Lasso and Brush tools in metres, if any. */
   private farLimit: number | undefined
-  private readonly cloudCenter = new Vector3()
   /** Called when the camera moves, for controls that depend on the view. */
   onViewChange: (() => void) | undefined
 
@@ -547,7 +546,6 @@ export class Viewport {
     this.scene.add(this.points)
     this.pickScene.add(this.pickPoints)
     this.radius = Math.max(Math.hypot(...bounds[1].map((max, axis) => max - bounds[0][axis])) / 2, 0.001)
-    this.cloudCenter.fromArray(bounds[0]).add(new Vector3().fromArray(bounds[1])).multiplyScalar(0.5)
     this.motionHistory.length = 0
     this.frameRateBars.replaceChildren()
     this.frameRateScale.textContent = '60'
@@ -889,7 +887,9 @@ export class Viewport {
 
   /** Distances a depth limit can usefully take from here: from close by to the far side of the cloud. */
   farRange(): FarRange {
-    const toCenter = this.camera.position.distanceTo(this.cloudCenter)
+    // Positions are relative to the centre of the file's bounds, so the cloud is centred on the origin.
+    // `bounds` are in the file's coordinates, often millions of metres away.
+    const toCenter = this.camera.position.length()
     const max = Math.max(toCenter + this.radius, this.camera.near * 10)
     return { min: Math.max(this.camera.near * 2, max / 1000), max }
   }
