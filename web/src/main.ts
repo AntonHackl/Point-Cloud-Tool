@@ -131,8 +131,8 @@ const heightButton = element<HTMLButtonElement>('height-button')
 const heightPanel = element('height-panel')
 const heightFrom = element<HTMLInputElement>('height-from')
 const heightTo = element<HTMLInputElement>('height-to')
-const heightFromValue = element<HTMLOutputElement>('height-from-value')
-const heightToValue = element<HTMLOutputElement>('height-to-value')
+const heightFromValue = element<HTMLInputElement>('height-from-value')
+const heightToValue = element<HTMLInputElement>('height-to-value')
 const heightBaseSelect = element<HTMLSelectElement>('height-base')
 const pointSizeSlider = element<HTMLInputElement>('point-size')
 const pointSizeValue = element<HTMLOutputElement>('point-size-value')
@@ -611,6 +611,23 @@ try {
     const range = sliceRange()
     if (range) setHeightSlice(withTo(heightSlice, heightAt(Number(heightTo.value), range), range), true)
   })
+  // Typed heights, for a band such as the stems' that is hard to hit with the sliders.
+  for (const [input, end] of [[heightFromValue, 'from'], [heightToValue, 'to']] as const) {
+    input.addEventListener('change', () => {
+      const range = sliceRange()
+      const typed = Number(input.value.replace(',', '.'))
+      if (!range || input.value.trim() === '' || !Number.isFinite(typed)) return renderHeight(true)
+      const height = heightAt(heightPosition(typed, range), range)
+      setHeightSlice(end === 'from' ? withFrom(heightSlice, height, range) : withTo(heightSlice, height, range))
+      renderHeight(true)
+    })
+    input.addEventListener('keydown', event => {
+      if (event.key === 'Escape') {
+        renderHeight(true)
+        input.blur()
+      }
+    })
+  }
   heightBaseSelect.value = heightBase
   heightBaseSelect.addEventListener('change', () => setHeightBase(heightBaseSelect.value === 'lowest' ? 'lowest' : 'ground'))
   for (const slider of [heightFrom, heightTo]) slider.addEventListener('change', settleHeightSlice)
@@ -1185,7 +1202,7 @@ function settleHeightSlice() {
 }
 
 /** Shows the height slice on the Height button and in its panel. */
-function renderHeight() {
+function renderHeight(typedOver = false) {
   const slice = heightSlice
   const range = sliceRange()
   const text = heightButtonText(slice && range ? shownSlice(slice, range) : slice)
@@ -1196,7 +1213,7 @@ function renderHeight() {
   element('height-note').textContent = (heightBase === 'ground'
     ? 'Metres above the ground under each point, the lowest points around it.'
     : "Metres above the plot's lowest point.") + " Points outside are not drawn and can't be selected."
-  heightFrom.disabled = heightTo.disabled = !range
+  heightFrom.disabled = heightTo.disabled = heightFromValue.disabled = heightToValue.disabled = !range
   if (!range) {
     element('height-summary').textContent = heightBase === 'ground' && cloud ? 'Finding the ground…' : ''
     return
@@ -1211,8 +1228,11 @@ function renderHeight() {
     if (Number(input.value) !== position) input.value = String(position)
   }
   const shown = shownSlice({ from, to }, range)
-  heightFromValue.value = formatHeight(shown.from)
-  heightToValue.value = formatHeight(shown.to)
+  // A field being typed in keeps what is typed.
+  for (const [input, height] of [[heightFromValue, shown.from], [heightToValue, shown.to]] as const) {
+    if (typedOver || document.activeElement !== input) input.value = height.toFixed(1)
+    input.max = topHeight(range).toFixed(1)
+  }
   element('height-summary').textContent = slice
     ? formatSlice(shown)
     : 'All heights, ' + formatHeight(range.highest - range.lowest) + (heightBase === 'ground' ? ' above the ground' : '')
