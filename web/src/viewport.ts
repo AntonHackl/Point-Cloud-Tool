@@ -856,6 +856,12 @@ export class Viewport {
     return this.lassoPolygons.length || this.selectionBase ? this.filterLasso() : this.lassoCount
   }
 
+  /** Whether the lasso, the brush and the Wand may take this point now. */
+  canSelect(point: number) {
+    const visibility = this.geometry?.getAttribute('visibility').array
+    return !!visibility && this.selectable(visibility[point])
+  }
+
   /** Whether the lasso and the brush may take a point with this visibility. */
   private selectable(visibility: number) {
     return visibility === VISIBLE || (this.contextSelectable && visibility === CONTEXT)

@@ -1,0 +1,111 @@
+/**
+ * The part of a label that hangs together, for the Wand's connected mode: from the clicked
+ * point, every point of the same group that can be reached in steps across gaps of about
+ * `gap` metres. The points are binned into cubes of that size, and cubes that touch, even
+ * at a corner, connect. So points closer than `gap` always stay together, and the part may
+ * bridge a gap up to the cubes' diagonal across two cubes (about 3.5 × `gap`) at worst.
+ * That is coarse, but it takes a fraction of a second for a million points, and a car
+ * parked next to another, or a chunk of a tree that hangs in its neighbour, comes apart at
+ * the gap a user picks by trying.
+ *
+ * Only points `allowed` accepts are taken and passed through, so the part stays within
+ * the area and leaves hidden points out. Returns the points in ascending order.
+ */
+export function connectedPart(
+  positions: ArrayLike<number>,
+  groups: ArrayLike<number>,
+  seed: number,
+  gap: number,
+  allowed: (point: number) => boolean = () => true,
+): Uint32Array {
+  const group = groups[seed]
+  if (group === undefined || !allowed(seed) || !(gap > 0)) return new Uint32Array(0)
+  // The points of the label, and the bounds of their cubes.
+  let candidates = new Uint32Array(1024)
+  let count = 0
+  const low = [Infinity, Infinity, Infinity]
+  const high = [-Infinity, -Infinity, -Infinity]
+  for (let point = 0; point < groups.length; point++) {
+    if (groups[point] !== group || !allowed(point)) continue
+    if (count === candidates.length) {
+      const grown = new Uint32Array(candidates.length * 2)
+      grown.set(candidates)
+      candidates = grown
+    }
+    candidates[count++] = point
+    for (let axis = 0; axis < 3; axis++) {
+      const cube = Math.floor(positions[point * 3 + axis] / gap)
+      if (cube < low[axis]) low[axis] = cube
+      if (cube > high[axis]) high[axis] = cube
+    }
+  }
+  const sizeX = high[0] - low[0] + 1
+  const sizeY = high[1] - low[1] + 1
+  const keyOf = (x: number, y: number, z: number) => x + sizeX * (y + sizeY * z)
+  // Each occupied cube gets an index; the points remember theirs.
+  const cubeOf = new Int32Array(count)
+  const cubes = new Map<number, number>()
+  const cubeX: number[] = []
+  const cubeY: number[] = []
+  const cubeZ: number[] = []
+  for (let index = 0; index < count; index++) {
+    const point = candidates[index]
+    const x = Math.floor(positions[point * 3] / gap) - low[0]
+    const y = Math.floor(positions[point * 3 + 1] / gap) - low[1]
+    const z = Math.floor(positions[point * 3 + 2] / gap) - low[2]
+    const key = keyOf(x, y, z)
+    let cube = cubes.get(key)
+    if (cube === undefined) {
+      cube = cubeX.length
+      cubes.set(key, cube)
+      cubeX.push(x)
+      cubeY.push(y)
+      cubeZ.push(z)
+    }
+    cubeOf[index] = cube
+  }
+  // Grow from the seed's cube through touching cubes.
+  const reached = new Uint8Array(cubeX.length)
+  const queue = new Int32Array(cubeX.length)
+  const seedIndex = binarySearch(candidates, count, seed)
+  let head = 0
+  let tail = 0
+  reached[cubeOf[seedIndex]] = 1
+  queue[tail++] = cubeOf[seedIndex]
+  while (head < tail) {
+    const cube = queue[head++]
+    const x = cubeX[cube]
+    const y = cubeY[cube]
+    const z = cubeZ[cube]
+    for (let dz = -1; dz <= 1; dz++) {
+      for (let dy = -1; dy <= 1; dy++) {
+        for (let dx = -1; dx <= 1; dx++) {
+          const nx = x + dx
+          const ny = y + dy
+          if (nx < 0 || ny < 0 || nx >= sizeX || ny >= sizeY) continue
+          const next = cubes.get(keyOf(nx, ny, z + dz))
+          if (next === undefined || reached[next]) continue
+          reached[next] = 1
+          queue[tail++] = next
+        }
+      }
+    }
+  }
+  let taken = 0
+  for (let index = 0; index < count; index++) if (reached[cubeOf[index]]) taken++
+  const part = new Uint32Array(taken)
+  taken = 0
+  for (let index = 0; index < count; index++) if (reached[cubeOf[index]]) part[taken++] = candidates[index]
+  return part
+}
+
+function binarySearch(values: Uint32Array, count: number, value: number) {
+  let low = 0
+  let high = count - 1
+  while (low < high) {
+    const middle = (low + high) >> 1
+    if (values[middle] < value) low = middle + 1
+    else high = middle
+  }
+  return low
+}

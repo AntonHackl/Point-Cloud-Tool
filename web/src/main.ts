@@ -41,12 +41,15 @@ import { Viewport } from './viewport'
 import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
+import { connectedPart } from './connected'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
 /** `?debug` in the URL shows the frame rate and, in the Segment tool, the prepared tiles and the click window. */
 const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
+/** What a Wand click takes: `all` for the whole label, else the gap in metres its connected part may bridge. */
+const WAND_REACH = 'point-cloud-tool:wand-reach'
 const NO_POINTS = new Uint32Array(0)
 const LASSO_NAMES: Record<SelectionOp, string> = { replace: 'Lasso', add: 'Lasso +', subtract: 'Lasso −' }
 const SEGMENT_NAMES: Record<SelectionOp, string> = { replace: 'Segment', add: 'Segment +', subtract: 'Segment −' }
@@ -68,6 +71,7 @@ const finishLassoButton = element<HTMLButtonElement>('finish-lasso')
 const brushButton = element<HTMLButtonElement>('brush')
 const segmentButton = element<HTMLButtonElement>('segment')
 const wandButton = element<HTMLButtonElement>('wand')
+const wandReach = element<HTMLSelectElement>('wand-reach-select')
 const segmentDomain = element<HTMLSelectElement>('segment-domain')
 const brushSize = element<HTMLLabelElement>('brush-size')
 const brushSizeSlider = element<HTMLInputElement>('brush-size-slider')
@@ -445,6 +449,8 @@ try {
   lassoButton.addEventListener('click', () => setTool(lassoTool() ? 'view' : 'lasso'))
   brushButton.addEventListener('click', () => setTool(brushTool() ? 'view' : 'brush'))
   wandButton.addEventListener('click', () => setTool(wandTool() ? 'view' : 'wand'))
+  wandReach.value = readWandReach()
+  wandReach.addEventListener('change', () => setWandReach(wandReach.value))
   brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   farLimitSlider.addEventListener('input', () => setFarLimit(farLimitAt(Number(farLimitSlider.value), viewport.farRange())))
@@ -1162,6 +1168,8 @@ function renderUi() {
     ? 'Click an object to select it, computed by SNAP; more clicks add missed parts (S)'
     : service === 'starting' ? 'Segment: SNAP is starting, ready in a few seconds (S)' : (segmentState?.serviceError ?? 'Segment is off') + ' (S)'
   segmentDomain.parentElement!.hidden = !segmentTool()
+  element('wand-reach').hidden = !wandTool()
+  wandReach.options[0].textContent = mode === 'semantic' ? 'the whole class' : 'the whole instance'
   if (segmentState && segmentDomain.value !== segmentState.domain) segmentDomain.value = segmentState.domain
   brushSize.hidden = !brushTool()
   farLimitControl.hidden = !lassoTool() && !brushTool()
@@ -1287,9 +1295,10 @@ function renderHint() {
     }
     parts.push(['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'], ['S', 'back to view'])
   } else if (wandTool()) {
-    title = 'Wand'
+    const gap = wandGap()
+    title = gap === undefined ? 'Wand' : 'Wand · connected, gap ' + gap + ' m'
     const what = mode === 'semantic' ? 'class' : 'instance'
-    parts.push(['Click', 'select its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (mode === 'semantic' ? 'a class' : 'an instance')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
+    parts.push(['Click', gap === undefined ? 'select its ' + what : 'select the connected part of its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (mode === 'semantic' ? 'a class' : 'an instance')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
       ['Scroll', 'zoom'], ['W', 'back to view'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
@@ -2934,19 +2943,75 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
     const group = edits.groups[point]
     const label = group ? edits.instances.get(group)?.label : undefined
     if (label === undefined) return void notify('This point has no ' + what + '.')
-    const points = new Uint32Array(edits.count(group))
-    let count = 0
-    for (let index = 0; index < edits.groups.length; index++) if (edits.groups[index] === group) points[count++] = index
+    const gap = wandGap()
+    let taken: Uint32Array
+    if (gap !== undefined && viewport.positions) {
+      taken = connectedPart(viewport.positions, edits.groups, point, gap, candidate => viewport.canSelect(candidate))
+      if (!taken.length) return void notify('This point can’t be selected.')
+    } else {
+      const points = new Uint32Array(edits.count(group))
+      let count = 0
+      for (let index = 0; index < edits.groups.length; index++) if (edits.groups[index] === group) points[count++] = index
+      taken = points.subarray(0, count)
+    }
     const previous = selectionNow()
-    const next = op === 'replace' ? points.subarray(0, count) : op === 'add' ? union(previous, points.subarray(0, count)) : without(previous, points.subarray(0, count))
+    const next = op === 'replace' ? taken : op === 'add' ? union(previous, taken) : without(previous, taken)
     showLassoCount(viewport.setSelection(next))
-    const name = mode === 'semantic' ? className(label) : 'instance ' + label
+    const name = (gap === undefined ? '' : 'part of ') + (mode === 'semantic' ? className(label) : 'instance ' + label)
     recordSelection(previous, (op === 'add' ? 'Added ' : op === 'subtract' ? 'Removed ' : 'Selected ') + name,
-      { kind: 'instance', field, label: String(label), mode: op, start, view: viewport.stepView(), context: selectionContext() })
+      { kind: 'instance', field, label: String(label), ...(gap === undefined ? {} : { gap, seed: point }), mode: op, start, view: viewport.stepView(), context: selectionContext() })
     renderUi()
   } catch (error) {
     if (serial === pickRequest) report(error)
   }
+}
+
+/** The gap the Wand's connected part may bridge, in metres, or undefined when the Wand takes the whole label. */
+function wandGap() {
+  const gap = Number(wandReach.value)
+  return wandReach.value !== 'all' && gap > 0 ? gap : undefined
+}
+
+function readWandReach() {
+  try {
+    const value = localStorage.getItem(WAND_REACH)
+    if (value && [...wandReach.options].some(option => option.value === value)) return value
+  } catch {
+    // The Wand then takes the whole label, as before the connected mode existed.
+  }
+  return 'all'
+}
+
+function setWandReach(value: string) {
+  wandReach.value = value
+  try {
+    localStorage.setItem(WAND_REACH, value)
+  } catch {
+    // Remembered for this page only.
+  }
+  renderUi()
+}
+
+/** Switches the Wand between the whole label and its connected part, with the gap used last. */
+function toggleWandReach() {
+  let connected = '0.3'
+  try {
+    connected = localStorage.getItem(WAND_REACH + '-gap') ?? connected
+  } catch {
+    // The default gap then.
+  }
+  if (wandGap() !== undefined) {
+    try {
+      localStorage.setItem(WAND_REACH + '-gap', wandReach.value)
+    } catch {
+      // Not remembered.
+    }
+    setWandReach('all')
+  } else {
+    setWandReach(connected)
+  }
+  notify(wandGap() === undefined ? 'The Wand takes the whole ' + (mode === 'semantic' ? 'class.' : 'instance.')
+    : 'The Wand takes the part connected to the point clicked, across gaps up to ' + wandGap() + ' m.')
 }
 
 /**
@@ -3855,6 +3920,7 @@ function registerCommands() {
     { id: 'brush', keys: ['b'], label: 'Brush tool on / off', enabled: () => !brushButton.disabled, run: () => setTool(brushTool() ? 'view' : 'brush') },
     { id: 'segment', keys: ['s'], label: 'Segment tool (SNAP) on / off', enabled: () => !segmentButton.disabled, run: () => void toggleSegment() },
     { id: 'wand', keys: ['w'], label: 'Wand on / off: a click selects a whole class or instance', enabled: () => !wandButton.disabled, run: () => setTool(wandTool() ? 'view' : 'wand') },
+    { id: 'wand-reach', keys: [], label: 'Wand: take the whole label / only the connected part', enabled: () => !!cloud, run: toggleWandReach },
     { id: 'brush-smaller', keys: ['[', '-'], label: 'Brush: smaller', repeat: true, enabled: brushTool, run: () => brush.resize(-1) },
     { id: 'brush-larger', keys: [']', '+', '='], label: 'Brush: larger', repeat: true, enabled: brushTool, run: () => brush.resize(1) },
     { id: 'focus', keys: ['i'], label: 'Focus: neighbours → isolated → all', enabled: () => !focusButton.disabled && !drafting(), run: cycleFocus },
