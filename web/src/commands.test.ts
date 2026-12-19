@@ -30,6 +30,22 @@ describe('chord', () => {
 })
 
 describe('Commands', () => {
+  it('matches a held-back key whatever its command can do now, and replays it once prevented', () => {
+    const commands = new Commands()
+    let selected = false
+    const run = vi.fn()
+    commands.register({ id: 'assign', keys: ['1'], enabled: () => selected, run })
+    const event = key('1')
+    // A click's pick is still running: the key belongs to a command, though it can't run yet.
+    expect(commands.matches(event)).toBe(true)
+    expect(commands.matches(key('q'))).toBe(false)
+    Object.assign(event, { defaultPrevented: true })
+    selected = true
+    expect(commands.handle(event)).toBe(false)
+    expect(commands.handle(event, true)).toBe(true)
+    expect(run).toHaveBeenCalledTimes(1)
+  })
+
   it('runs the first enabled command for a chord', () => {
     const commands = new Commands()
     const disabled = vi.fn()

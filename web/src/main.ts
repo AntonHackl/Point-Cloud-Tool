@@ -322,6 +322,17 @@ let moveSelection: Uint32Array | undefined
 let colorRequest = 0
 let groupRequest = 0
 let pickRequest = 0
+/** The pick of a click that will change the selection (Wand, or a click on a class or instance), while it runs. */
+let selectionPick: Promise<unknown> | undefined
+
+/** Tracks a pick that will change the selection, so keys pressed meanwhile wait for it. */
+function trackPick<T>(pick: Promise<T>): Promise<T> {
+  const tracked = pick.finally(() => {
+    if (selectionPick === tracked) selectionPick = undefined
+  })
+  selectionPick = tracked
+  return tracked
+}
 /** The class field paired with the edited instance field, for hiding classes in Instances mode. */
 let pair: { id: number; groups: Uint32Array; labels: LabelEntry[] } | undefined
 let focusMode: FocusMode = 'normal'
@@ -610,7 +621,17 @@ try {
     if ((event.target as Element).closest('button')) closeMenu()
   })
   registerCommands()
-  window.addEventListener('keydown', event => { commands.handle(event) })
+  window.addEventListener('keydown', event => {
+    const pick = selectionPick
+    if (pick && commands.matches(event)) {
+      // A click is still finding its point: the key is meant for the selection that click makes,
+      // not for the one before it, so it waits for the pick.
+      event.preventDefault()
+      void pick.catch(() => undefined).then(() => setTimeout(() => commands.handle(event, true)))
+      return
+    }
+    commands.handle(event)
+  })
   const overlays = new ResizeObserver(placeOverlays)
   for (const observed of [viewportContainer, element('view-tools'), document.querySelector<HTMLElement>('.tools')!]) {
     overlays.observe(observed)
@@ -3245,7 +3266,7 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
   const start = Date.now()
   try {
     // Picked like a click in the view, so a click between the points of a tree still takes the tree.
-    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    const point = await trackPick(viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0))
     if (serial !== pickRequest || !wandTool() || edits !== activeEdits) return
     const what = mode === 'semantic' ? 'class' : 'instance'
     if (point === undefined) return void notify('Click on a point.')
@@ -3917,7 +3938,7 @@ async function selectPoint(x: number, y: number) {
   const start = performance.now()
   try {
     // Picked like the orbit pivot, so a click between the points of a tree still takes the tree.
-    const point = await viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0)
+    const point = await trackPick(viewport.pickNear(x, y, CLICK_RADIUS, candidate => edits.groups[candidate] !== 0))
     if (serial !== pickRequest) return
     const group = point === undefined ? 0 : edits.groups[point]
     if (point === undefined || !group) {
