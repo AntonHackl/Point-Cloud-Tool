@@ -853,6 +853,11 @@ try {
   reset.addEventListener('click', () => {
     lasso.cancelDraft()
     viewport.reset()
+    // The whole plot, as when it opened: a focus on one instance ends too.
+    if (focusMode !== 'normal') {
+      setFocus('normal')
+      renderUi()
+    }
   })
   input.addEventListener('change', () => {
     const files = [...input.files ?? []]
