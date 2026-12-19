@@ -1317,7 +1317,8 @@ function makeupModel(): Makeup | undefined {
   // In Instances mode, points of other instances than the one in focus are worth a warning:
   // a lasso through the depth of the view easily takes some of the trees behind it.
   const focus = mode === 'instances' && activeGroup ? entries.find(entry => entry.group === activeGroup) : undefined
-  return { entries, noun: mode === 'semantic' ? 'classes' : 'instances', focus, open: makeupOpen, all: makeupAll }
+  const missing = mode === 'instances' && activeGroup && !focus && activeEdits?.instances.has(activeGroup) ? labelName(activeGroup) : undefined
+  return { entries, noun: mode === 'semantic' ? 'classes' : 'instances', focus, open: makeupOpen, all: makeupAll, missing }
 }
 
 /** The selected points per class or instance, most first. */
@@ -1330,7 +1331,7 @@ function selectionMakeup(): MakeupEntry[] {
     const label = edits.instances.get(group)?.label
     const semantic = mode === 'semantic'
     return {
-      group, count, name: labelName(group),
+      group, count, name: labelName(group), unassigned: label === undefined,
       color: (label === undefined ? GREY : semantic ? activeClasses.get(label)?.color ?? GREY : edits.instances.get(group)?.color ?? GREY) as [number, number, number],
     }
   }).sort((a, b) => b.count - a.count || a.name.localeCompare(b.name, undefined, { numeric: true }))

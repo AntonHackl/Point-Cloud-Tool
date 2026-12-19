@@ -3,12 +3,16 @@ import { hexColor, type Rgb } from './class-schema'
 export type ActionClass = { group: number; name: string; color: Rgb; key?: string }
 export type ActionNeighbour = { group: number; label: string; color: Rgb; key?: string }
 /** The selected points of one class or instance. */
-export type MakeupEntry = { group: number; name: string; color: Rgb; count: number }
+export type MakeupEntry = { group: number; name: string; color: Rgb; count: number; unassigned?: boolean }
 /**
  * What the selection is made of: one entry per class or instance, most first. `focus` is the
  * instance in focus, if the selection takes points of others too; `open` shows the list.
  */
-export type Makeup = { entries: MakeupEntry[]; noun: 'classes' | 'instances'; focus?: MakeupEntry; open: boolean; all?: boolean }
+export type Makeup = {
+  entries: MakeupEntry[]; noun: 'classes' | 'instances'; focus?: MakeupEntry; open: boolean; all?: boolean
+  /** The instance in focus, when the selection holds none of its points. */
+  missing?: string
+}
 
 /** What the bar offers, derived from the current selection. */
 export type ActionBarModel =
@@ -94,6 +98,13 @@ function selectionCount(total: number, makeup: Makeup | undefined) {
     all.append('all ', swatch(only.color), only.name)
     items.push(all)
   }
+  if (makeup?.missing) {
+    const none = document.createElement('span')
+    none.className = 'makeup-all'
+    none.title = 'The selection holds no points of ' + makeup.missing + ', the instance in focus'
+    none.textContent = 'none of ' + makeup.missing
+    items.push(none)
+  }
   if (!makeup || makeup.entries.length < 2) return items
   const { entries, noun, focus, open, all } = makeup
   const toggle = button('', 'makeup', undefined, {
@@ -104,8 +115,11 @@ function selectionCount(total: number, makeup: Makeup | undefined) {
   if (focus) {
     const others = total - focus.count
     toggle.dataset.warning = 'true'
-    const kinds = entries.length - 1
-    toggle.append('⚠ ' + counts.format(others) + ' from ' + kinds + ' other ' + (kinds === 1 ? (noun === 'classes' ? 'class' : 'instance') : noun) + ' ▾')
+    // Unassigned points are not another instance; they are named as such.
+    const unassigned = entries.some(entry => entry.unassigned && entry !== focus)
+    const kinds = entries.filter(entry => !entry.unassigned && entry !== focus).length
+    const from = kinds ? 'from ' + kinds + ' other ' + (kinds === 1 ? (noun === 'classes' ? 'class' : 'instance') : noun) : ''
+    toggle.append('⚠ ' + counts.format(others) + ' ' + (from && unassigned ? from + ' and unassigned' : from || 'unassigned') + ' ▾')
     const only = button('Only ' + focus.name, 'keep-only', undefined, { title: 'Keep only the points of ' + focus.name + ' in the selection' })
     only.dataset.group = String(focus.group)
     items.push(toggle, only)
