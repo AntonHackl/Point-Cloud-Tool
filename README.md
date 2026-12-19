@@ -103,7 +103,7 @@ In Instances mode, the left panel lists the **Neighbours** of the selected insta
 
 When the selected instance has disconnected parts, **Neighbours** shows how many parts and points lie outside the largest part, using the Wand’s connectivity with 0.5 m cubes. Use **Select stray parts** (also in **Ctrl+K**) to take those selectable points, then use the neighbour keys to move them.
 
-After **Move to…** (**M**), rest the pointer on a tree to see which instance a click there would take; the instance in focus stays in focus after the move. In Instances mode, click an instance without a lasso and choose **Merge into…** (**M**) to move all its points to the instance you click next. After a merge, the focus goes to the instance that took the points. New instance and Unassign need an integer LAS Extra Bytes field.
+After **Move to…** (**M**), the rest of the cloud keeps its colors, so the destination is easy to tell apart, and resting the pointer on a tree shows which instance a click there would take; the instance in focus stays in focus after the move. In Instances mode, click an instance without a lasso and choose **Merge into…** (**M**) to move all its points to the instance you click next. After a merge, the focus goes to the instance that took the points. New instance and Unassign need an integer LAS Extra Bytes field.
 
 ### Edits and commits
 

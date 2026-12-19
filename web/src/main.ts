@@ -1223,6 +1223,8 @@ function renderUi() {
   element('focus-label').textContent = { normal: 'Focus', neighbours: 'Neighbours', isolated: 'Isolated' }[focusMode]
   focusButton.hidden = mode !== 'instances'
   renderStrayParts()
+  // While a move waits for its destination, the other instances keep their colors, so the target can be told apart.
+  viewport.setDimOthers(!moveSelection)
   editClassesButton.disabled = busy || !activeEdits
   renderNoInstanceField()
   reviewControls()

@@ -82,6 +82,8 @@ const vertex = /* glsl */ `
     uniform uint selectedGroup;
     // A lasso, brush or Segment selection exists and is shown: it is tinted, the rest dimmed.
     uniform bool selectionShown;
+    // Whether the points outside the selection are dimmed; not while a move waits for its destination.
+    uniform bool dimOthers;
     uniform float flash;
     uniform float contextStrength;
     out vec3 pointColor;
@@ -121,7 +123,7 @@ const vertex = /* glsl */ `
       if (visibility > 200.0 && !showMarked) {
         if (selectionShown) {
           // The selection stands out by brightness, so its points can keep their colors.
-          if (!inSelection) pointColor *= 0.45;
+          if (!inSelection && dimOthers) pointColor *= 0.45;
         } else if (selectedGroup != 0u) {
           // Label colors already tell instances apart, so the selected one keeps its color.
           vec3 selected = useLabels ? pointColor : vec3(1.0, 0.83, 0.37);
@@ -455,6 +457,7 @@ export class Viewport {
         labelColors: { value: null as DataTexture | null },
         selectedGroup: { value: 0 },
         selectionShown: { value: false },
+        dimOthers: { value: true },
         flash: { value: 0 },
         contextStrength: { value: 0.32 },
         showMarked: { value: false },
@@ -1007,6 +1010,13 @@ export class Viewport {
   setPeek(peek: boolean) {
     if (this.peeking === peek) return
     this.peeking = peek
+    this.draw()
+  }
+
+  /** Whether the points outside the selection are dimmed. Off while the destination of a move is picked, so its colors show. */
+  setDimOthers(dim: boolean) {
+    if (this.display.uniforms.dimOthers.value === dim) return
+    this.display.uniforms.dimOthers.value = dim
     this.draw()
   }
 
