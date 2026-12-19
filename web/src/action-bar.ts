@@ -189,11 +189,6 @@ function moveButton(entry: ActionNeighbour, focused: boolean) {
 }
 
 /**
- * A Move to button for an instance the selection touches, with how much it touches. It shows
- * no key: the neighbour keys keep naming the neighbours, and the title says when one of them
- * moves there too.
- */
-/**
  * The row above the bar: the instances the selection touches, most first, or while they are
  * being found, a line that says so, so the row takes its place at once.
  */
@@ -207,25 +202,37 @@ function renderTouching(row: HTMLElement, model: ActionBarModel) {
     label.textContent = 'Finding the instances the selection touches…'
     return row.replaceChildren(label)
   }
-  label.textContent = 'Touches'
+  // The row says how many points a click moves: each button's count is only how many touch it.
+  label.textContent = touching.length ? 'Move all ' + counts.format(touching[0].of) + ' to' : 'Touches'
   const focus = model.kind === 'instances' ? model.focus?.group : undefined
   row.replaceChildren(label, ...touching.map(entry => touchButton(entry, entry.group === focus)))
 }
 
+/** Below this share of the selection touching an instance, its suggestion is a guess: it looks faint. */
+export const WEAK_TOUCH = 0.05
+
+/**
+ * A Move to button for an instance the selection touches, with how many selected points touch it.
+ * It shows no key: the neighbour keys keep naming the neighbours, and the title says when one of
+ * them moves there too.
+ */
 function touchButton(entry: ActionTouch, focused: boolean) {
   const amount = (entry.about ? 'about ' : '') + counts.format(entry.touching)
+  const weak = entry.touching < entry.of * WEAK_TOUCH
   const element = button('', 'neighbour', undefined, {
     title: 'Instance ' + entry.label + (focused ? ', the one in focus,' : '') + ' touches the selection: ' + amount + ' of the '
-      + counts.format(entry.of) + ' selected points lie within ' + entry.reach + ' m of its points. Click to move all '
+      + counts.format(entry.of) + ' selected points lie within ' + entry.reach + ' m of its points.'
+      + (weak ? ' That is few of them, so look before you move them.' : '') + ' Click to move all '
       + counts.format(entry.of) + ' selected points to it' + (entry.key ? ' (or press ' + entry.key + ')' : '') + '; Shift+click also commits.',
   })
   element.dataset.group = String(entry.group)
   element.dataset.touch = 'true'
   element.className = 'action-class'
   if (focused) element.dataset.focus = 'true'
+  if (weak) element.dataset.weak = 'true'
   const detail = document.createElement('span')
   detail.className = 'touch-count'
-  detail.textContent = '· touches ' + amount + ' of ' + counts.format(entry.of)
+  detail.textContent = '· ' + amount + (entry.touching === 1 && !entry.about ? ' touches it' : ' touch it')
   element.replaceChildren(swatch(entry.color), entry.label, detail)
   return element
 }

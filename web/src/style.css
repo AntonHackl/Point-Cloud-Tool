@@ -360,6 +360,8 @@ kbd {
 .action-class[data-focus="true"] { border-color: var(--selection); }
 .action-class[data-touch="true"] { white-space: nowrap; }
 .touch-count { color: var(--muted); font-size: .85em; font-variant-numeric: tabular-nums; }
+/* A suggestion that few selected points touch (WEAK_TOUCH) is a guess: faint, with a dashed border. */
+.action-class[data-weak="true"] { opacity: .6; border-style: dashed; }
 .makeup-toggle { padding: .2rem .5rem; color: var(--muted); font-size: .85rem; white-space: nowrap; }
 .makeup-toggle[data-warning="true"] { color: #ffd08a; border-color: #7a5a2a; background: #33291c; }
 .makeup-list { order: -1; flex-basis: 100%; display: grid; grid-template-columns: minmax(0, 24rem); justify-content: center; gap: 3px; max-height: 40vh; overflow: auto; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
