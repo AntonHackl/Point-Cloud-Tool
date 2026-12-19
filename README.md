@@ -32,7 +32,7 @@ The viewer opens the plot you used last in this browser. Set `POINT_CLOUD_DEFAUL
 
 The tutorial is a small scene of a street and a wood with mistakes to fix (see [tutorial/README.md](tutorial/README.md) for how it is built). Open it with **Start the tutorial** on the start screen, in the **?** overlay, or with *Help: start the tutorial* in **Ctrl+K**.
 
-The checklist at the top of the left panel shows the current step and its keys. When a step asks for a commit, press **Ctrl+Enter** to finish it. If Undo or Discard removes a fix, its step reopens. Actions such as framing the plot stay checked. The review step requires the hidden fix and a review of every current instance.
+The checklist at the top of the left panel shows the current step and its keys. It flags edits that also changed nearby objects or the ground. When a step asks for a commit, press **Ctrl+Enter** to finish it. If Undo or Discard removes a fix, its step reopens. Actions such as framing the plot stay checked. The review step requires the hidden fix and a review of every current instance.
 
 **Skip this step** moves on, **Hide** folds the list, and **Restart** discards all edits to the plot and starts the checklist again. The browser remembers which actions you completed and which steps you skipped. The last step asks a few questions about the tool. Please send your answers to whoever gave it to you.
 

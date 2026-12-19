@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkPasses, currentStep, missingEvents, parseTutorial, refreshCheckProgress, STEPS, stepOutcome, type TutorialLabels } from './tutorial'
+import { checkPasses, currentStep, missingEvents, parseTutorial, refreshCheckProgress, STEPS, stemInstanceHint, stepOutcome, type TutorialLabels } from './tutorial'
 
 // Points 0–3 are a tree, 4–7 its neighbour, 8–9 a car.
 const raw = {
@@ -94,6 +94,50 @@ describe('tutorial', () => {
     expect(stepOutcome(step, tutorial, { ...fixed, instancesToReview: () => 0 }).done).toBe(true)
     const wrong = labels([], [1, 1, 1, 1, 1, 1, 1, 1, 0, 0])
     expect(stepOutcome(step, tutorial, { ...wrong, instancesToReview: () => 0 }).done).toBe(false)
+  })
+
+  it('counts spillover across protected parts and explains it only after the car is fixed', () => {
+    const step = STEPS.find(step => step.id === 'segment-car')!
+    const tutorial = parseTutorial({ ...raw, checks: { 'segment-car': [
+      ...raw.checks['segment-car'], { confine: { class: 4 }, to: ['car'], atMost: 1 },
+    ] } }, 10)!
+    const outcome = (classes: number[]) => stepOutcome(step, tutorial, { ...labels(classes, []), className: () => 'car' })
+    expect(outcome([4, 3, 3, 3, 4, 3, 3, 3, 4, 2])).toEqual({ done: false })
+    expect(outcome([4, 3, 3, 3, 3, 3, 3, 3, 4, 4])).toEqual({ done: true })
+    expect(outcome([4, 3, 3, 3, 4, 3, 3, 3, 4, 4])).toEqual({
+      done: false, feedback: '2 points outside the target are now labelled car across tree A (1) and tree B (1).'
+        + ' Press **Ctrl+Z**, then use *Side* view and *Only* in the selection’s class make-up to keep the street out.',
+    })
+  })
+
+  it('allows a new instance ID and finds unrelated points that were swept into it', () => {
+    const step = STEPS.find(step => step.id === 'review')!
+    const tutorial = parseTutorial({ ...raw, checks: { review: [
+      { part: 'tree B', oneInstance: 1 }, { confine: { instanceOf: 'tree B' }, to: ['tree B'], atMost: 0 },
+    ] } }, 10)!
+    const outcome = (groups: number[]) => stepOutcome(step, tutorial, { ...labels([], groups), instancesToReview: () => 0 })
+    expect(outcome([1, 1, 1, 1, 17, 17, 17, 17, 2, 2])).toEqual({ done: true })
+    expect(outcome([1, 1, 1, 1, 17, 17, 17, 17, 17, 2])).toEqual({
+      done: false, feedback: 'Car now has 1 point in the same instance as tree B.'
+        + ' Press **Ctrl+Z** and select fewer points.',
+    })
+  })
+
+  it('rejects invalid confinement rules and loads the original rules', () => {
+    for (const guard of [
+      { confine: { class: 3 }, to: ['unknown'], atMost: 1 },
+      { confine: { class: 3 }, to: ['car'], atMost: 1.5 },
+      { confine: { instanceOf: 'tree A' }, to: ['car'], atMost: 1 },
+    ]) {
+      expect(parseTutorial({ ...raw, checks: { x: [guard] } }, 10)).toBeUndefined()
+    }
+    expect(parseTutorial(raw, 10)).toEqual(data)
+  })
+
+  it('shows which corrected stem points still need an instance', () => {
+    const tutorial = parseTutorial({ ...raw, parts: { ...raw.parts, 'tree C stem': [0, 4] } }, 10)!
+    expect(stemInstanceHint(tutorial, labels([1, 3, 3, 3], [0, 0, 0, 5]))).toContain('2 tree points on the stem have no instance')
+    expect(stemInstanceHint(tutorial, labels([1, 3, 3, 3], [0, 5, 5, 5]))).toBeUndefined()
   })
 
   it('goes to the first step neither done nor skipped', () => {

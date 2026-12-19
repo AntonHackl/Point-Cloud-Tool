@@ -4523,6 +4523,7 @@ async function loadTutorial(dataset: Cloud) {
     tutorial.setLabels({
       classOf: point => classes.edits.instances.get(classes.edits.groups[point])?.label,
       instanceOf: point => instances.edits.groups[point],
+      className: label => dataset.classNames[classField.name]?.[label],
       hasDraftClassChanges: ([start, end]) => {
         if (!classHistory.changesLabels) return false
         const points = classHistory.knownChangedPoints()

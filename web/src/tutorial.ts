@@ -6,7 +6,7 @@
  * checks tick off on the matching actions, such as undo and redo.
  */
 
-/** A rule on the current labels of one or two parts of the scene. */
+/** A rule on the current labels of the scene. */
 export type TutorialCheck =
   /** At least `atLeast` of the part's points have the class. */
   | { part: string; class: number; atLeast: number }
@@ -16,6 +16,14 @@ export type TutorialCheck =
   | { sameInstance: [string, string]; atLeast: number }
   /** Most of each part belongs to an instance, and not the same one. */
   | { differentInstances: [string, string] }
+  /** At most this many points outside the allowed parts may have the destination label. */
+  | TutorialGuard
+
+type TutorialGuard = {
+  confine: { class: number } | { instanceOf: string }
+  to: string[]
+  atMost: number
+}
 
 export type TutorialData = {
   parts: Record<string, [number, number]>
@@ -28,6 +36,7 @@ export type TutorialData = {
 export type TutorialLabels = {
   classOf: (point: number) => string | undefined
   instanceOf: (point: number) => number
+  className?: (label: string) => string | undefined
   hasDraftClassChanges?: (range: [number, number]) => boolean
   instancesToReview?: () => number
 }
@@ -78,14 +87,14 @@ export const STEPS: TutorialStep[] = [
     events: ['view-moved', 'framed'],
   },
   {
-    id: 'segment-car', title: 'Fix the car with Segment',
+    id: 'segment-car', title: 'Fix the left car',
     text: 'In *Semantic* mode, half of the left car on the street is low vegetation. Press **S** and click the car: Segment selects all of it. Then press **4** for car.',
-    withoutSegment: 'In *Semantic* mode, half of the left car on the street is low vegetation. Segment doesn\'t work on this computer, so press **X** and lasso the car: click its corners and double-click to finish. Then press **4** for car.',
+    withoutSegment: 'In *Semantic* mode, half of the left car is labelled low vegetation. Use *Side* view and press **X** to lasso the car above the street. Double-click to finish. If the selection includes several classes, open *from … classes* and click *Only* next to *low vegetation*. Then press **4** for car.',
     check: 'segment-car',
   },
   {
     id: 'stem', title: 'Fix the stem',
-    text: 'The stem of the front tree on the right is labelled ground. Press **X**, lasso the stem, and press **3** for tree. Then commit the edit with **Ctrl+Enter**.',
+    text: 'The stem of the front tree on the right is labelled ground. Use *Side* view, zoom in, and press **X** to lasso the stem above the forest floor. Press **3** for tree, then commit with **Ctrl+Enter**.',
     check: 'stem', commitClass: true,
   },
   {
@@ -147,7 +156,8 @@ export function parseTutorial(value: unknown, pointCount: number): TutorialData 
     if (!Array.isArray(list)) return
     for (const check of list) {
       if (!isObject(check)) return
-      const valid = 'class' in check ? known(check.part) && Number.isInteger(check.class) && share(check.atLeast)
+      const valid = 'confine' in check ? validGuard(check, known)
+        : 'class' in check ? known(check.part) && Number.isInteger(check.class) && share(check.atLeast)
         : 'oneInstance' in check ? known(check.part) && share(check.oneInstance)
           : 'sameInstance' in check ? isPair(check.sameInstance, known) && share(check.atLeast)
             : 'differentInstances' in check && isPair(check.differentInstances, known)
@@ -174,6 +184,15 @@ function isPair(value: unknown, known: (name: unknown) => boolean) {
   return Array.isArray(value) && value.length === 2 && value.every(known)
 }
 
+function validGuard(check: Record<string, unknown>, known: (name: unknown) => boolean) {
+  const { confine, to, atMost } = check
+  if (!Array.isArray(to) || !to.length || !to.every(known) || typeof atMost !== 'number'
+    || !Number.isSafeInteger(atMost) || atMost < 0 || !isObject(confine)) return false
+  return 'class' in confine
+    ? Number.isInteger(confine.class) && !('instanceOf' in confine)
+    : known(confine.instanceOf) && to.includes(confine.instanceOf)
+}
+
 /** The instance most of a range's points belong to (0 if most are unassigned), and its share. */
 function mainInstance([start, end]: [number, number], labels: TutorialLabels) {
   const counts = new Map<number, number>()
@@ -192,7 +211,54 @@ function mainInstance([start, end]: [number, number], labels: TutorialLabels) {
   return { group: main, share: most / (end - start) }
 }
 
+type Spill = { label: string; count: number; parts: { name: string; count: number }[] }
+
+function spillOutside(check: TutorialGuard, data: TutorialData, labels: TutorialLabels): Spill | undefined {
+  const { confine, to } = check
+  let destination: (point: number) => boolean
+  let label: string
+  if ('class' in confine) {
+    const value = String(confine.class)
+    destination = point => labels.classOf(point) === value
+    label = 'labelled ' + (labels.className?.(value) ?? 'class ' + value)
+  } else {
+    const group = mainInstance(data.parts[confine.instanceOf], labels).group
+    if (!group) return
+    destination = point => labels.instanceOf(point) === group
+    label = 'in the same instance as ' + confine.instanceOf
+  }
+  const parts: Spill['parts'] = []
+  let count = 0
+  for (const [name, [start, end]] of Object.entries(data.parts)) {
+    if (to.includes(name)) continue
+    let matches = 0
+    for (let point = start; point < end; point++) if (destination(point)) matches++
+    if (matches) parts.push({ name, count: matches })
+    count += matches
+  }
+  if (count > check.atMost) return { label, count, parts }
+}
+
+const counts = new Intl.NumberFormat()
+const list = new Intl.ListFormat('en', { type: 'conjunction' })
+
+function spillFeedback(spill: Spill, step: TutorialStep) {
+  const parts = spill.parts.sort((a, b) => b.count - a.count)
+  const locations = parts.slice(0, 3).map(({ name, count }) => name + ' (' + counts.format(count) + ')')
+  if (parts.length > 3) locations.push(counts.format(parts.length - 3) + ' more parts')
+  const points = counts.format(spill.count) + (spill.count === 1 ? ' point' : ' points')
+  const part = parts[0].name
+  const detail = parts.length === 1
+    ? part.charAt(0).toUpperCase() + part.slice(1) + ' now has ' + points + ' ' + spill.label
+    : points + ' outside the target are now ' + spill.label + ' across ' + list.format(locations)
+  const fix = step.id === 'segment-car'
+    ? ' Press **Ctrl+Z**, then use *Side* view and *Only* in the selection’s class make-up to keep the street out.'
+    : ' Press **Ctrl+Z** and select fewer points.'
+  return detail + '.' + fix
+}
+
 export function checkPasses(check: TutorialCheck, data: TutorialData, labels: TutorialLabels) {
+  if ('confine' in check) return !spillOutside(check, data, labels)
   if ('class' in check) {
     const [start, end] = data.parts[check.part]
     const label = String(check.class)
@@ -219,8 +285,15 @@ export function checkPasses(check: TutorialCheck, data: TutorialData, labels: Tu
 
 export function stepOutcome(step: TutorialStep, data: TutorialData, labels: TutorialLabels): { done: boolean; feedback?: string } {
   const checks = step.check ? data.checks[step.check] : undefined
-  if (!checks?.length || !checks.every(check => checkPasses(check, data, labels))) return { done: false }
-  if (step.commitClass && checks.some(check => 'class' in check && labels.hasDraftClassChanges?.(data.parts[check.part]))) {
+  if (!checks) return { done: false }
+  const fixes = checks.filter(check => !('confine' in check))
+  if (!fixes.length || !fixes.every(check => checkPasses(check, data, labels))) return { done: false }
+  for (const check of checks) {
+    if (!('confine' in check)) continue
+    const spill = spillOutside(check, data, labels)
+    if (spill) return { done: false, feedback: spillFeedback(spill, step) }
+  }
+  if (step.commitClass && fixes.some(check => 'class' in check && labels.hasDraftClassChanges?.(data.parts[check.part]))) {
     return { done: false, feedback: 'Commit the edit with **Ctrl+Enter** to finish this step.' }
   }
   if (step.reviewAll) {
@@ -231,6 +304,20 @@ export function stepOutcome(step: TutorialStep, data: TutorialData, labels: Tuto
     }
   }
   return { done: true }
+}
+
+export function stemInstanceHint(data: TutorialData, labels: TutorialLabels) {
+  const range = data.parts['tree C stem']
+  if (!range) return
+  const [start, end] = range
+  let count = 0
+  for (let point = start; point < end; point++) {
+    if (labels.classOf(point) === '3' && labels.instanceOf(point) === 0) count++
+  }
+  if (count) {
+    return counts.format(count) + (count === 1 ? ' tree point on the stem has' : ' tree points on the stem have')
+      + ' no instance. In *Instances*, select ' + (count === 1 ? 'it' : 'them') + ', press **M**, and click the rest of the tree.'
+  }
 }
 
 /** Action progress is remembered per plot. Label completion is derived from the open plot. */
@@ -437,6 +524,15 @@ export class TutorialPanel {
       title.className = 'tutorial-title'
       title.textContent = (state === 'done' ? '✓ ' : (index + 1) + '. ') + step.title + (state === 'skipped' ? ' (skipped)' : '')
       item.append(title)
+      if (state === 'done' && step.id === 'stem' && this.labels) {
+        const hint = stemInstanceHint(this.data, this.labels)
+        if (hint) {
+          const note = document.createElement('p')
+          note.className = 'tutorial-missing'
+          appendText(note, hint)
+          item.append(note)
+        }
+      }
       if (state === 'current') {
         const text = document.createElement('p')
         appendText(text, step.withoutSegment && this.segmentWorked === false ? step.withoutSegment : step.text)
