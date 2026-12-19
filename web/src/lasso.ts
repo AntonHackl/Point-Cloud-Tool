@@ -33,9 +33,14 @@ export function rasterizeLasso(
   return { left, top, width: maskWidth, height: maskHeight, alpha: alphaOf(pixels, maskWidth * maskHeight) }
 }
 
+/** What a press in the tool draws: polygon corners, one per click, or a rectangle, by dragging. */
+export type LassoShape = 'polygon' | 'rectangle'
+
 export type LassoState = {
-  /** The Lasso tool is on. Polygons can also be started with Shift or Ctrl while it is off. */
+  /** The Lasso or Rectangle tool is on. Polygons can also be started with Shift or Ctrl while neither is. */
   tool: boolean
+  /** Which of the two is on. */
+  shape: LassoShape
   /** Corners of the polygon in progress, 0 when none. */
   corners: number
   /** The operation of the polygon in progress, or of the next one at the cursor. */
@@ -62,14 +67,16 @@ const colors: Record<SelectionOp, { line: string; fill: string }> = {
   subtract: { line: '#ffb07a', fill: 'rgba(255, 176, 122, 0.14)' },
 }
 
-/** How far, in CSS pixels, the pointer moves with the button held before a press becomes a rectangle. */
+/** How far, in CSS pixels, the pointer moves with the button held while a polygon is open before the press counts as a drag. */
 const DRAG_THRESHOLD = 10
+/** How far, in CSS pixels, a press in the Rectangle tool moves before it draws a rectangle; a click without moving selects nothing. */
+const RECTANGLE_THRESHOLD = 3
 
 /**
  * Polygon selection on top of the view. Left clicks place corners; a double click,
  * a click on the first corner, or `finish` closes the polygon, and a right click
- * drops it, keeping the selection as it was. Dragging from the first corner instead
- * draws a rectangle, which selects on release. While a polygon is in progress the
+ * drops it, keeping the selection as it was. In the rectangle shape a press is
+ * dragged into a rectangle instead, which selects on release. While a polygon is in progress the
  * view doesn't move, because the corners are fixed on screen; otherwise right-drag
  * pans, middle-drag orbits, and scroll zooms.
  */
@@ -81,10 +88,11 @@ export class Lasso {
   private started = 0
   private cursor?: LassoPoint
   private tool = false
+  private shape: LassoShape = 'polygon'
   private op: SelectionOp = 'replace'
   private hoverOp: SelectionOp = 'replace'
   private rightDown?: { x: number; y: number; id: number }
-  /** The press that placed the first corner, while its button is held; `rect` once it moved enough. */
+  /** In the Rectangle tool, the press that placed the first corner, while its button is held; `rect` once it moved enough. */
   private press?: { id: number; rect: boolean }
   /** A press while a polygon is open: where, and whether it placed a corner. */
   private draftPress?: { id: number; x: number; y: number; corner: boolean }
@@ -118,13 +126,14 @@ export class Lasso {
   }
 
   get state(): LassoState {
-    return { tool: this.tool, corners: this.points.length, op: this.drafting ? this.op : this.hoverOp, rectangle: !!this.press?.rect }
+    return { tool: this.tool, shape: this.shape, corners: this.points.length, op: this.drafting ? this.op : this.hoverOp, rectangle: !!this.press?.rect }
   }
 
-  setTool(active: boolean) {
-    if (active === this.tool) return
+  setTool(active: boolean, shape: LassoShape = 'polygon') {
+    if (active === this.tool && shape === this.shape) return
     this.tool = active
-    if (!active) this.cancelDraft()
+    this.shape = shape
+    this.cancelDraft()
     this.update()
   }
 
@@ -203,6 +212,8 @@ export class Lasso {
     this.claim(event)
     this.op = op
     this.addCorner(this.position(event))
+    // Only the Rectangle tool drags rectangles; in the Lasso a long press stays a corner.
+    if (!this.tool || this.shape !== 'rectangle') return
     this.press = { id: event.pointerId, rect: false }
     try {
       // Keeps the rectangle growing when the pointer leaves the view while dragging.
@@ -217,7 +228,10 @@ export class Lasso {
     const press = this.press
     if (press && event.button === 0 && press.id === event.pointerId) {
       if (!press.rect) {
+        // A click in the Rectangle tool selects nothing.
+        this.claim(event)
         this.press = undefined
+        this.cancelDraft()
         return
       }
       this.claim(event)
@@ -255,7 +269,7 @@ export class Lasso {
     if (press && press.id === event.pointerId && (event.buttons & 1)) {
       const point = this.position(event)
       const corner = this.points[0]
-      if (!press.rect && corner && Math.hypot(point.x - corner.x, point.y - corner.y) > DRAG_THRESHOLD) {
+      if (!press.rect && corner && Math.hypot(point.x - corner.x, point.y - corner.y) > RECTANGLE_THRESHOLD) {
         press.rect = true
         this.handlers.change(this.state)
       }
