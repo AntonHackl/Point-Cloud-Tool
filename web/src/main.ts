@@ -4014,17 +4014,38 @@ function cancelTreeSplit() {
   renderUi()
 }
 
-/** Ends the split when what it was started on changes: the instance, its labels, the field or the area. */
+/**
+ * Ends the split when what it was started on changes: the instance, its labels, the field,
+ * or which of its points are in the area. Isolating the instance, or ending an isolation
+ * around all of it, keeps the split going.
+ */
 function renderTreeSplit() {
   const state = treeSplit
   splitTreesButton.disabled = !state && !canSplitTrees()
   splitTreesButton.setAttribute('aria-pressed', String(!!state))
   if (!state) return
   if (state.edits !== activeEdits || state.group !== activeGroup || state.field !== activeField || mode !== 'instances' || opening
-    || state.revision !== editRevision || state.area !== scope?.points) {
+    || state.revision !== editRevision) {
     cancelTreeSplit()
     notify('Split into trees ended: the instance or its labels changed.')
+  } else if (state.area !== scope?.points) {
+    if (sameSplitPoints(state)) {
+      state.area = scope?.points
+      return
+    }
+    cancelTreeSplit()
+    notify('Split into trees ended: the area now holds other points of the instance.')
   }
+}
+
+/** Whether the area holds the same points of the instance as when the split started. */
+function sameSplitPoints(state: TreeSplitState) {
+  const inScope = scope?.mask
+  let count = 0
+  for (let point = 0; point < state.edits.groups.length; point++) {
+    if (state.edits.groups[point] === state.group && (!inScope || inScope[point])) count++
+  }
+  return count === state.points.length && (!inScope || state.points.every(point => inScope[point] === 1))
 }
 
 /** A click while splitting: on a seed removes it, on a point of the instance adds a seed there. */
