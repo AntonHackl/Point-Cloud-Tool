@@ -114,6 +114,7 @@ const previousTreeButton = element<HTMLButtonElement>('review-previous')
 const nextTreeButton = element<HTMLButtonElement>('review-next')
 const markReviewedButton = element<HTMLButtonElement>('review-done')
 const protectReviewedButton = element<HTMLButtonElement>('protect-reviewed')
+const strayFirstButton = element<HTMLButtonElement>('review-stray-first')
 const reviewList = element('review-trees')
 const pivotCrosshair = element('pivot-crosshair')
 const editClassesButton = element<HTMLButtonElement>('edit-classes')
@@ -378,6 +379,8 @@ let strayCache: StraySearch | undefined
 /** The instances of the edited field that fall apart, for the review list; searched a moment after the labels change. */
 /** Stray parts with fewer points than this are marked quietly in the review list. */
 const STRAY_MARKED = 50
+/** Fewer stray points get no mark and don't count for Stray first: a few lone points are noise. */
+const STRAY_SHOWN = 10
 let instanceParts: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupParts> } | undefined
 const NEIGHBOUR_KEYS = 5
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
@@ -616,6 +619,7 @@ try {
   nextTreeButton.addEventListener('click', () => stepReview(1))
   markReviewedButton.addEventListener('click', markReviewed)
   protectReviewedButton.addEventListener('click', toggleProtectReviewed)
+  strayFirstButton.addEventListener('click', toggleStrayFirst)
   reviewList.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
     if (!row || row.disabled) return
@@ -2295,6 +2299,11 @@ function reviewControls() {
   protectReviewedButton.setAttribute('aria-pressed', String(display.get().protectReviewed))
 }
 
+function toggleStrayFirst() {
+  display.set({ strayFirst: !display.get().strayFirst })
+  renderReview()
+}
+
 function canToggleProtectReviewed() {
   return mode === 'instances' && !!reviewProgress && !opening && !pending() && !moveSelection && !drafting() && !brush?.active
 }
@@ -2377,13 +2386,22 @@ function renderReview() {
   let selected: HTMLButtonElement | undefined
   let reviewed = 0
   const parts = updateInstanceParts()
+  const strayFirst = display.get().strayFirst
+  strayFirstButton.setAttribute('aria-pressed', String(strayFirst))
+  // Sorted in place, so Space, Back and Skip follow the order shown.
+  const stray = (tree: ReviewTree) => {
+    const count = parts?.get(tree.group)?.stray ?? 0
+    return count >= STRAY_SHOWN ? count : 0
+  }
+  reviewRows.sort(strayFirst ? (a, b) => stray(b) - stray(a) || compareTreeIds(a, b) : compareTreeIds)
   for (const tree of reviewRows) {
     const item = document.createElement('li')
     const button = document.createElement('button')
     const label = document.createElement('span')
     const detail = document.createElement('span')
     const done = progress.reviewed.has(tree.label)
-    const split = parts?.get(tree.group)
+    const found = parts?.get(tree.group)
+    const split = found && found.stray >= STRAY_SHOWN ? found : undefined
     if (done) reviewed++
     button.type = 'button'
     button.dataset.group = String(tree.group)
@@ -4535,6 +4553,7 @@ function registerCommands() {
     { id: 'remove-corner', keys: ['Backspace'], help: { text: 'Lasso: remove the last corner' }, enabled: drafting, run: () => lasso.removeLastCorner() },
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
     { id: 'protect-reviewed', keys: [], label: 'Protect reviewed instances on / off', enabled: canToggleProtectReviewed, run: toggleProtectReviewed },
+    { id: 'stray-first', keys: [], label: 'Review: list instances with stray parts first, on / off', enabled: () => mode === 'instances' && !!reviewProgress, run: toggleStrayFirst },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
     { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled && !brush.active, run: () => void changeHistory('undo') },

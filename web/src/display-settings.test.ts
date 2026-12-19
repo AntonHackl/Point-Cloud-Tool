@@ -73,4 +73,13 @@ describe('stored settings', () => {
     expect(createDisplaySettings(storage).get().protectReviewed).toBe(true)
     expect(parseDisplaySettings('{"protectReviewed":"true"}').protectReviewed).toBe(false)
   })
+
+  it('lists the review by ID until stray first is chosen, and remembers it', () => {
+    const storage = memoryStorage()
+    const settings = createDisplaySettings(storage)
+    expect(settings.get().strayFirst).toBe(false)
+    settings.set({ strayFirst: true })
+    expect(createDisplaySettings(storage).get().strayFirst).toBe(true)
+    expect(parseDisplaySettings('{"strayFirst":1}').strayFirst).toBe(false)
+  })
 })
