@@ -2581,12 +2581,21 @@ function updateInstanceParts() {
 }
 
 function focusReviewTree(group: number) {
-  if (!activeEdits || opening || pending() || moveSelection) return
+  const edits = activeEdits
+  if (!edits || opening || pending() || moveSelection) return
   pickRequest++
   setTool('view')
   clearLasso()
+  // An instance outside the isolated area would be reviewed unseen: end the isolation
+  // instead, as A or Ctrl+Z bring it back.
+  const area = scope
+  if (area && !edits.groups.some((value, point) => value === group && area.mask[point] === 1)) {
+    const label = edits.instances.get(group)?.label ?? group
+    changeArea(undefined, 'Ended the isolation: instance ' + label + ' is outside it', NO_POINTS, NO_POINTS)
+    notify('Ended the isolation to show instance ' + label + ', which is outside it. A or Ctrl+Z brings it back.')
+  }
   frameInstance(group)
-  showInstance(activeEdits, group)
+  showInstance(edits, group)
   if (!instanceBoxes) computeInstanceBoxes()
   setFocus(focusMode === 'isolated' ? 'isolated' : 'neighbours', group)
 }
