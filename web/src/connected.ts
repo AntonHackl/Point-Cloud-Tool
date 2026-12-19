@@ -141,3 +141,43 @@ function binarySearch(values: Uint32Array, count: number, value: number) {
   }
   return low
 }
+
+/** How an instance falls apart: its number of connected parts, and its points outside the largest one. */
+export type GroupParts = { group: number; parts: number; stray: number }
+
+/**
+ * The connected parts of every group at once (group 0, no label, is skipped), with the
+ * cube connectivity of `connectedParts`. Each point is binned once, so a whole plot takes
+ * about as long as one large instance per million points. Only groups that fall apart
+ * are returned.
+ */
+export function partsPerGroup(positions: ArrayLike<number>, groups: ArrayLike<number>, gap: number): GroupParts[] {
+  let highest = 0
+  for (let point = 0; point < groups.length; point++) if (groups[point] > highest) highest = groups[point]
+  const starts = new Uint32Array(highest + 2)
+  for (let point = 0; point < groups.length; point++) starts[groups[point] + 1]++
+  for (let group = 1; group < starts.length; group++) starts[group] += starts[group - 1]
+  // The points ordered by group, so each group's coordinates can be packed in one pass.
+  const order = new Uint32Array(groups.length)
+  const next = starts.slice(0, highest + 1)
+  for (let point = 0; point < groups.length; point++) order[next[groups[point]]++] = point
+  let largest = 0
+  for (let group = 1; group <= highest; group++) largest = Math.max(largest, starts[group + 1] - starts[group])
+  const packed = new Float32Array(largest * 3)
+  const result: GroupParts[] = []
+  for (let group = 1; group <= highest; group++) {
+    const from = starts[group]
+    const count = starts[group + 1] - from
+    if (count < 2) continue
+    for (let index = 0; index < count; index++) {
+      const point = order[from + index]
+      packed[index * 3] = positions[point * 3]
+      packed[index * 3 + 1] = positions[point * 3 + 1]
+      packed[index * 3 + 2] = positions[point * 3 + 2]
+    }
+    const { sizes } = connectedParts(packed.subarray(0, count * 3), gap)
+    if (sizes.length < 2) continue
+    result.push({ group, parts: sizes.length, stray: count - Math.max(...sizes) })
+  }
+  return result
+}

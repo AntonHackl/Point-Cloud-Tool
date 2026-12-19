@@ -42,7 +42,8 @@ import type { CompactResult } from './api-types/CompactResult'
 import type { SelectionContext } from './api-types/SelectionContext'
 import type { StepView } from './api-types/StepView'
 import { connectedPart } from './connected'
-import { findStrayParts, STRAY_GAP } from './stray-parts'
+import { findPartsPerInstance, findStrayParts, STRAY_GAP } from './stray-parts'
+import type { GroupParts } from './connected'
 import type { StrayParts } from './stray-parts.worker'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
@@ -346,6 +347,10 @@ type StraySearch = {
   result?: StrayParts
 }
 let strayCache: StraySearch | undefined
+/** The instances of the edited field that fall apart, for the review list; searched a moment after the labels change. */
+/** Stray parts with fewer points than this are marked quietly in the review list. */
+const STRAY_MARKED = 50
+let instanceParts: { field: string; key: string; controller: AbortController; timer: number; result?: Map<number, GroupParts> } | undefined
 const NEIGHBOUR_KEYS = 5
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
 let baseColors = 'grey'
@@ -2206,22 +2211,36 @@ function renderReview() {
   const items = document.createDocumentFragment()
   let selected: HTMLButtonElement | undefined
   let reviewed = 0
+  const parts = updateInstanceParts()
   for (const tree of reviewRows) {
     const item = document.createElement('li')
     const button = document.createElement('button')
     const label = document.createElement('span')
     const detail = document.createElement('span')
     const done = progress.reviewed.has(tree.label)
+    const split = parts?.get(tree.group)
     if (done) reviewed++
     button.type = 'button'
     button.dataset.group = String(tree.group)
     button.dataset.label = tree.label
     button.setAttribute('aria-current', String(tree.group === activeGroup))
-    button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, ' + (done ? 'reviewed' : 'not reviewed'))
+    button.setAttribute('aria-label', 'Instance ' + tree.label + ', ' + counts.format(tree.pointCount) + ' points, '
+      + (split ? counts.format(split.stray) + (split.stray === 1 ? ' stray point, ' : ' stray points, ') : '') + (done ? 'reviewed' : 'not reviewed'))
     if (tree.group === activeGroup) selected = button
     label.textContent = (done ? '✓ ' : '') + 'Instance ' + tree.label
     detail.className = 'muted'
     detail.textContent = counts.format(tree.pointCount)
+    if (split) {
+      const marker = document.createElement('span')
+      marker.className = 'review-parts'
+      // A few lone points are common; a chunk of another tree is what needs fixing.
+      if (split.stray < STRAY_MARKED) marker.dataset.minor = 'true'
+      marker.textContent = counts.format(split.stray) + ' stray'
+      marker.title = (split.parts - 1) + (split.parts === 2 ? ' stray part' : ' stray parts') + ', '
+        + counts.format(split.stray) + (split.stray === 1 ? ' point' : ' points') + ' outside the largest connected part ('
+        + STRAY_GAP + ' m cubes). Select the instance, then Select stray parts.'
+      label.append(marker)
+    }
     button.append(label, detail)
     item.append(button)
     items.append(item)
@@ -2247,6 +2266,35 @@ function renderReview() {
   element('review-progress-text').textContent = counts.format(reviewed) + ' / ' + counts.format(total) + ' reviewed'
   element('review-progress-bar').style.width = (total ? reviewed / total * 100 : 0) + '%'
   renderUi()
+}
+
+/**
+ * The parts of every instance that falls apart, once the search for the current labels is done.
+ * Starts the search a moment after the labels last changed, so a run of edits searches once.
+ */
+function updateInstanceParts() {
+  const edits = activeEdits
+  const positions = viewport.positions
+  if (mode !== 'instances' || !edits || !positions || activeField === undefined || !cloud) return
+  const field = cloud.id + ':' + activeField
+  const key = field + ':' + editRevision
+  if (instanceParts?.key === key) return instanceParts.result
+  const previous = instanceParts
+  previous?.controller.abort()
+  window.clearTimeout(previous?.timer)
+  const controller = new AbortController()
+  const timer = window.setTimeout(() => {
+    void findPartsPerInstance(positions, edits.groups, controller.signal).then(result => {
+      if (controller.signal.aborted || instanceParts?.controller !== controller) return
+      instanceParts.result = new Map(result.map(entry => [entry.group, entry]))
+      renderReview()
+    }).catch(error => {
+      if (!controller.signal.aborted) report(error)
+    })
+  }, 800)
+  // Until the new search is done, the last result stays, so the markers don't flicker after each edit.
+  instanceParts = { field, key, controller, timer, result: previous?.field === field ? previous.result : undefined }
+  return instanceParts.result
 }
 
 function focusReviewTree(group: number) {

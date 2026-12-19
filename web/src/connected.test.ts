@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { connectedPart, connectedParts } from './connected'
+import { connectedPart, connectedParts, partsPerGroup } from './connected'
 
 /** Points along x at the given positions, all in group 1 unless `groups` says otherwise. */
 function line(xs: number[], groups = xs.map(() => 1)) {
@@ -100,5 +100,35 @@ describe('connectedParts', () => {
     expect(sizes.length).toBe(502)
     expect(sizes.slice(-2)).toEqual([99_500, 100_000])
     expect(elapsed).toBeLessThan(750)
+  })
+})
+
+describe('partsPerGroup', () => {
+  it('reports only the groups that fall apart, with their stray points', () => {
+    // Group 1: two parts of 3 and 1 points. Group 2: one part. Group 0 is never reported.
+    const { positions, groups } = line([0, 0.1, 0.2, 5, 10, 10.1, 20, 30], [1, 1, 1, 1, 2, 2, 0, 0])
+    expect(partsPerGroup(positions, groups, 0.2)).toEqual([{ group: 1, parts: 2, stray: 1 }])
+  })
+
+  it('handles a plot of 1,000,000 points across 100 groups in well under two seconds', () => {
+    const count = 1_000_000
+    const positions = new Float32Array(count * 3)
+    const groups = new Uint32Array(count)
+    for (let point = 0; point < count; point++) {
+      const group = point % 100
+      groups[point] = group + 1
+      // Each group is a lattice of points 0.2 m apart, 20 m from the next group; its first point
+      // lies far above it, a stray part of one point.
+      const index = Math.floor(point / 100)
+      const stray = index === 0
+      positions[point * 3] = (group % 10) * 20 + (index % 25) * 0.2
+      positions[point * 3 + 1] = Math.floor(group / 10) * 20 + (Math.floor(index / 25) % 20) * 0.2
+      positions[point * 3 + 2] = stray ? 40 : Math.floor(index / 500) * 0.2
+    }
+    const start = performance.now()
+    const parts = partsPerGroup(positions, groups, 0.5)
+    expect(performance.now() - start).toBeLessThan(2000)
+    expect(parts).toHaveLength(100)
+    expect(parts.every(entry => entry.stray === 1)).toBe(true)
   })
 })

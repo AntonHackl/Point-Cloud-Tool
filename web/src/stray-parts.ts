@@ -1,4 +1,6 @@
 import type { StrayInput, StrayParts } from './stray-parts.worker'
+import type { GroupParts } from './connected'
+import type { PartsInput } from './instance-parts.worker'
 
 export const STRAY_GAP = 0.5
 
@@ -49,6 +51,26 @@ export async function findStrayParts(
       worker.onmessage = ({ data }: MessageEvent<StrayParts>) => resolve(data)
       worker.onerror = event => reject(Error(event.message || 'Could not find stray parts.'))
       worker.postMessage(input, [indices.buffer, xyz.buffer])
+    })
+  } finally {
+    signal.removeEventListener('abort', cancel!)
+    worker.terminate()
+  }
+}
+
+/** The instances of a field that fall apart into several parts, found off the UI thread for the review list. */
+export async function findPartsPerInstance(positions: Float32Array, groups: Uint32Array, signal: AbortSignal) {
+  const worker = new Worker(new URL('./instance-parts.worker.ts', import.meta.url), { type: 'module' })
+  // Copies, so later edits of the labels don't race the search.
+  const input: PartsInput = { positions: positions.slice(), groups: groups.slice(), gap: STRAY_GAP }
+  let cancel: () => void
+  try {
+    return await new Promise<GroupParts[]>((resolve, reject) => {
+      cancel = () => reject(signal.reason)
+      signal.addEventListener('abort', cancel, { once: true })
+      worker.onmessage = ({ data }: MessageEvent<GroupParts[]>) => resolve(data)
+      worker.onerror = event => reject(Error(event.message || 'Could not find the parts of the instances.'))
+      worker.postMessage(input, [input.positions.buffer, input.groups.buffer])
     })
   } finally {
     signal.removeEventListener('abort', cancel!)
