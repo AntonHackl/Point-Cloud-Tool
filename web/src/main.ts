@@ -3782,8 +3782,13 @@ function renderTransaction() {
   const net = editing.changesLabels ? editing.netPoints() : 0
   // After a reload, the changes of earlier steps come from the server first.
   if (net === undefined) editing.loadSummary()
-  const parts = [open.cursor === steps ? steps + (steps === 1 ? ' step' : ' steps') : open.cursor + ' of ' + steps + ' steps']
-  if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : 'no label changes')
+  // Until an edit changes labels, the steps are only selections; say so, so they don't read as edits.
+  const selecting = !open.steps.some(step => step.kind === 'edit')
+  const noun = selecting ? (steps === 1 ? ' selection step' : ' selection steps') : (steps === 1 ? ' step' : ' steps')
+  const parts = [open.cursor === steps ? steps + noun : open.cursor + ' of ' + steps + noun]
+  if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : selecting ? 'no labels changed yet' : 'no label changes')
+  // The highlight's colors need a word: changed points keep their new class color, the rest turns grey.
+  if (showingChanges && net) parts.push('shown in their new colors')
   element('transaction-summary').textContent = parts.join(' · ')
   element('show-changes').setAttribute('aria-pressed', String(showingChanges))
   commitMessage.placeholder = editing.changesLabels ? editing.autoMessage() : 'Commit message'
