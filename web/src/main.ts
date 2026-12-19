@@ -2458,12 +2458,15 @@ async function commitTransaction(confirmed = false) {
     const sure = await confirmDroppedCheckpoints([editing])
     if (!sure || cloud !== dataset || editing.transaction !== open || pending()) return false
   }
+  // A commit with label changes drops the commits that could be redone; say so afterwards.
+  const undone = target.changesLabels ? target.history.commits.length - target.history.head : 0
+  const dropped = undone ? ' · the ' + (undone === 1 ? 'commit' : counts.format(undone) + ' commits') + ' you undid can’t be redone now' : ''
   try {
     const result = await target.commit(commitMessage.value)
     if (!result || cloud !== dataset) return false
     if (editing !== target) {
       commitDrafts.delete(target)
-      if (result.commit) notify('Committed: ' + result.commit.message)
+      if (result.commit) notify('Committed: ' + result.commit.message + dropped)
       return true
     }
     commitMessage.value = ''
@@ -2472,7 +2475,7 @@ async function commitTransaction(confirmed = false) {
     // The edit is done, so the tool goes too: the next click looks at the result.
     setTool('view')
     toasts.clear('edit')
-    if (result.commit) confirmEdit('Committed: ' + result.commit.message)
+    if (result.commit) confirmEdit('Committed: ' + result.commit.message + dropped)
     renderUi()
     return true
   } catch (error) {
