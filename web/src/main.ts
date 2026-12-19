@@ -3219,6 +3219,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     if (dataset.camera) viewport.setCameraView(dataset.camera)
     // A distance from one plot rarely suits another.
     setFarLimit(undefined)
+    if (cloud?.id !== dataset.id) hiddenClasses.clear()
     cloud = dataset
     compactable = dataset.compactable
     // SNAP prepares the plot in the background, so the Segment tool's clicks are quick.
