@@ -50,6 +50,8 @@ const debug = new URLSearchParams(location.search).has('debug')
 const HISTORY_OPEN = 'point-cloud-tool:history-open'
 /** What a Wand click takes: `all` for the whole label, else the gap in metres its connected part may bridge. */
 const WAND_REACH = 'point-cloud-tool:wand-reach'
+/** How often the viewer explained that a class key without a selection only shows the class; 3 or more: never again. */
+const ASSIGN_HINTS = 'point-cloud-tool:assign-hints'
 const NO_POINTS = new Uint32Array(0)
 const LASSO_NAMES: Record<SelectionOp, string> = { replace: 'Lasso', add: 'Lasso +', subtract: 'Lasso −' }
 const SEGMENT_NAMES: Record<SelectionOp, string> = { replace: 'Segment', add: 'Segment +', subtract: 'Segment −' }
@@ -509,7 +511,7 @@ try {
   redoButton.addEventListener('click', () => changeHistory('redo'))
   transactionBar.addEventListener('submit', event => {
     event.preventDefault()
-    void commitTransaction()
+    commitByUser()
   })
   element('discard-transaction').addEventListener('click', () => { void discardTransaction() })
   commitMessage.addEventListener('keydown', event => {
@@ -577,7 +579,7 @@ try {
   classList.addEventListener('click', event => {
     if (classVisibilityClick(event)) return
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
-    if (row) chooseClass(Number(row.dataset.group))
+    if (row) chooseClass(Number(row.dataset.group), event.shiftKey)
   })
   editClassesButton.addEventListener('click', editClasses)
   actionBar.addEventListener('click', event => {
@@ -650,6 +652,7 @@ try {
     for (const saver of [autosaver, areaSaver, cameraSaver]) if (saver.unsaved) void saver.flush()
   })
   plotButton.addEventListener('click', showPlotBrowser)
+  element('empty-choose').addEventListener('click', showPlotBrowser)
   element('open-plot').addEventListener('click', showPlotBrowser)
   element('start-tutorial-button').addEventListener('click', () => { void startTutorial() })
   element('library-folders').addEventListener('click', () => void editLibraryFolders())
@@ -828,6 +831,8 @@ function refreshMarks() {
   marksShown = key
   const request = ++marksRequest
   const target = hoveredChange
+  // Changes show even where they moved points into a hidden class; what's left keeps to what is shown.
+  const changes = !!cloud && !opening && (!!target || (showingChanges && !!editing.transaction))
   void (async () => {
     let points: Uint32Array | undefined
     try {
@@ -839,7 +844,7 @@ function refreshMarks() {
       points = undefined
     }
     if (request !== marksRequest) return
-    viewport.setMarked(points?.length ? points : undefined)
+    viewport.setMarked(points?.length ? points : undefined, changes)
   })()
 }
 
@@ -996,7 +1001,12 @@ async function markDoneAndNext() {
     return
   }
   await refreshCoverage()
-  const share = coverage?.field === field.id ? ' · ' + percent(coverage.value.points, coverage.value.total) + ' of the points' : ''
+  const covered = coverage?.field === field.id ? coverage.value : undefined
+  if (covered && covered.points >= covered.total) {
+    notify('Every point is in an area done for ' + field.name + '. The field is finished.')
+    return
+  }
+  const share = covered ? ' · ' + percent(covered.points, covered.total) + ' of the points' : ''
   notify('Every saved area is done for ' + field.name + share + '. Isolate what’s left (Areas) to cut the next one.')
 }
 
@@ -1013,6 +1023,12 @@ async function isolateLeft() {
       return
     }
     enterArea(points, viewport.cameraView(), 'Isolated what’s left for ' + field.name + ' · ' + counts.format(points.length) + ' points')
+    // What's left can be anywhere in the plot, often far from the chunk just done.
+    const box = scopeBox()
+    if (box) {
+      viewport.frameBox(box.min, box.max)
+      cameraSaver.markDirty()
+    }
   } catch (error) {
     if (cloud === dataset) report(error)
   }
@@ -1238,6 +1254,7 @@ function renderUi() {
   // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
   if (!selectedCount()) makeupOpen = makeupAll = false
   editClassesButton.disabled = busy || !activeEdits
+  renderNoInstanceField()
   reviewControls()
   renderActionBar(actionBar, actionModel())
   renderHint()
@@ -1948,7 +1965,38 @@ function renderClasses(edits: InstanceEdits) {
 function chooseClass(group: number, quick = false) {
   if (!activeEdits || opening || brush.active || !classCatalog.some(entry => entry.group === group)) return
   if (selectedCount() > 0) assignClass(group, quick)
-  else showInstance(activeEdits, group)
+  else {
+    showInstance(activeEdits, group)
+    explainAssigning(group)
+  }
+}
+
+/**
+ * Newcomers expect a class key to give the class they clicked in the view a new class, but
+ * without a selection the key only shows its class. The first few times, this says so.
+ */
+function explainAssigning(group: number) {
+  const label = activeEdits?.instances.get(group)?.label
+  if (label === undefined || assignHints() >= 3) return
+  storeAssignHints(assignHints() + 1)
+  toasts.show('Nothing is selected, so this only shows ' + className(label) + '. To give points this class, select them first '
+    + 'with the Lasso (X), Brush (B) or Wand (W), then press its key.', { kind: 'assign-hint', duration: 9000 })
+}
+
+function assignHints() {
+  try {
+    return Number(localStorage.getItem(ASSIGN_HINTS)) || 0
+  } catch {
+    return 3
+  }
+}
+
+function storeAssignHints(count: number) {
+  try {
+    localStorage.setItem(ASSIGN_HINTS, String(count))
+  } catch {
+    // Without storage the hint shows again in the next session, which is harmless.
+  }
 }
 
 /** How long the pointer rests on a point before its class or instance shows next to it, in ms. */
@@ -2057,6 +2105,20 @@ function applyClassLists() {
   if (activeGroup) showInstance(activeEdits, activeGroup)
   renderUi()
   sessionChanged()
+}
+
+/** In Instances mode without an instance field, says what the mode needs instead of an empty review queue. */
+function renderNoInstanceField() {
+  const note = element('no-instance-field')
+  const missing = !!cloud && !opening && mode === 'instances' && instanceField.value === ''
+  note.hidden = !missing
+  element('review-queue').hidden = missing
+  if (!missing) return
+  const candidates = fieldsFor('instances').filter(field => /inst|tree|obj|seg|cluster|label|pred/i.test(field.name))
+  note.textContent = 'Instances mode edits a field that gives each point the ID of its object, such as instance_id or treeID. '
+    + (candidates.length
+      ? 'Choose it in the list at the top: this plot has ' + candidates.map(field => field.name).join(', ') + '.'
+      : 'This plot seems to have none, so there is nothing to edit here; Semantic mode edits its classes.')
 }
 
 function reviewControls() {
@@ -2522,12 +2584,15 @@ async function commitTransaction(confirmed = false) {
     const sure = await confirmDroppedCheckpoints([editing])
     if (!sure || cloud !== dataset || editing.transaction !== open || pending()) return false
   }
+  // A commit with label changes drops the commits that could be redone; say so afterwards.
+  const undone = target.changesLabels ? target.history.commits.length - target.history.head : 0
+  const dropped = undone ? ' · the ' + (undone === 1 ? 'commit' : counts.format(undone) + ' commits') + ' you undid can’t be redone now' : ''
   try {
     const result = await target.commit(commitMessage.value)
     if (!result || cloud !== dataset) return false
     if (editing !== target) {
       commitDrafts.delete(target)
-      if (result.commit) notify('Committed: ' + result.commit.message)
+      if (result.commit) notify('Committed: ' + result.commit.message + dropped)
       return true
     }
     commitMessage.value = ''
@@ -2536,7 +2601,7 @@ async function commitTransaction(confirmed = false) {
     // The edit is done, so the tool goes too: the next click looks at the result.
     setTool('view')
     toasts.clear('edit')
-    if (result.commit) confirmEdit('Committed: ' + result.commit.message)
+    if (result.commit) confirmEdit('Committed: ' + result.commit.message + dropped)
     renderUi()
     return true
   } catch (error) {
@@ -2705,6 +2770,18 @@ function assignClass(group: number, quick = false) {
     return
   }
   recordEdit(edit, selection, counts.format(changed) + ' points → ' + name, 'class', quick)
+  // Points given a hidden class vanish from the view, which looks as if they were deleted.
+  const label = edits.instances.get(group)!.label
+  if (hiddenSet()?.has(label)) {
+    toasts.show('The points disappeared because ' + name + ' is hidden.', {
+      kind: 'hidden-class', duration: 9000, action: { label: 'Show ' + name, run: () => { if (hiddenSet()?.has(label)) toggleClass(label, false) } },
+    })
+  }
+  // Whoever assigned a class knows how; the hint about class keys without a selection isn't needed.
+  if (assignHints() < 3) {
+    storeAssignHints(3)
+    toasts.clear('assign-hint')
+  }
 }
 
 async function applyTreeEdit(operation: 'split' | 'unassign', quick = false) {
@@ -3870,18 +3947,46 @@ function renderTransaction() {
   const open = editing.transaction
   transactionBar.hidden = !open || !cloud || opening
   if (!open || transactionBar.hidden) return
-  const steps = open.steps.length
   const net = editing.changesLabels ? editing.netPoints() : 0
   // After a reload, the changes of earlier steps come from the server first.
   if (net === undefined) editing.loadSummary()
-  const parts = [open.cursor === steps ? steps + (steps === 1 ? ' step' : ' steps') : open.cursor + ' of ' + steps + ' steps']
-  if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : 'no label changes')
-  element('transaction-summary').textContent = parts.join(' · ')
+  // Only the steps that change labels are counted: selections are steps too, which Undo takes
+  // back, but counted they read as edits ("3 steps" for one fix).
+  const edits = open.steps.filter(step => step.kind === 'edit').length
+  const applied = open.steps.slice(0, open.cursor).filter(step => step.kind === 'edit').length
+  const noun = edits === 1 ? ' change' : ' changes'
+  const parts = edits ? [applied === edits ? edits + noun : applied + ' of ' + edits + noun] : []
+  if (net !== undefined) parts.push(net ? counts.format(net) + (net === 1 ? ' point changed' : ' points changed') : edits ? 'no label changes' : 'no labels changed yet')
+  // The highlight's colors need a word: changed points keep their new class color, the rest turns grey.
+  if (showingChanges && net) parts.push('shown in their new colors')
+  const summary = element('transaction-summary')
+  summary.textContent = parts.join(' · ')
+  summary.title = 'Selections are steps of the edit too: Ctrl+Z takes them back, but only changes to labels are counted here.'
   element('show-changes').setAttribute('aria-pressed', String(showingChanges))
   commitMessage.placeholder = editing.changesLabels ? editing.autoMessage() : 'Commit message'
   const busy = pending()
-  element<HTMLButtonElement>('commit').disabled = busy
+  const commit = element<HTMLButtonElement>('commit')
+  commit.disabled = busy
+  // Until a step changes labels there is nothing to commit, and a commit would only drop the selection.
+  const empty = !editing.changesLabels
+  commit.setAttribute('aria-disabled', String(empty))
+  commit.title = empty ? NOTHING_TO_COMMIT : COMMIT_TITLE
   element<HTMLButtonElement>('discard-transaction').disabled = busy
+}
+
+const COMMIT_TITLE = 'Commit the steps as one change (Ctrl+Enter). Shift with an edit\u2019s key commits at once.'
+const NOTHING_TO_COMMIT = 'Nothing to commit yet: no labels changed. Give the selection a label first, with a class key or Move to\u2026; Esc closes the edit.'
+
+/**
+ * Commit from the button, Enter in the message or Ctrl+Enter. An edit whose steps changed no labels
+ * holds only selections: it stays open with its selection, and the bar says what to do instead.
+ */
+function commitByUser() {
+  if (editing.transaction && !editing.changesLabels && !pending()) {
+    notify(NOTHING_TO_COMMIT)
+    return
+  }
+  void commitTransaction()
 }
 
 function readHistoryOpen() {
@@ -4112,7 +4217,7 @@ function registerCommands() {
       label: 'Commit the edit',
       whileTyping: true,
       enabled: () => !!editing.transaction && !!cloud && !opening && !pending() && !brush.active,
-      run: () => void commitTransaction(),
+      run: commitByUser,
     },
     { id: 'discard-transaction', keys: [], label: 'Discard the open edit…', enabled: () => !!editing.transaction && !pending(), run: () => void discardTransaction() },
     { id: 'history', keys: [], label: 'History: show / hide', enabled: () => !!cloud, run: () => toggleHistory() },
