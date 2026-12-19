@@ -22,7 +22,8 @@ const status = (state: SegmentServiceState, error: string | null = null): Segmen
  * SNAP at the start, `unknown` before the server said; `statuses` are the server's next answers
  * about it, then ready.
  */
-function setup(maps: (SegmentMap | Error)[] = [], statuses: SegmentStatus[] = [], service: SegmentServiceState | 'unknown' = 'ready') {
+function setup(maps: (SegmentMap | Error)[] = [], statuses: SegmentStatus[] = [], service: SegmentServiceState | 'unknown' = 'ready',
+  onDone?: (segmenter: Segmenter) => void) {
   const requests: { clicks: number[]; resolve(result: SegmentResult): void; reject(error: Error): void }[] = []
   const prepared: string[] = []
   const applied: { points: number[]; op: SelectionOp; replace: boolean }[] = []
@@ -42,7 +43,10 @@ function setup(maps: (SegmentMap | Error)[] = [], statuses: SegmentStatus[] = []
     },
     apply: (points, op, replace) => applied.push({ points: [...points], op, replace }),
     remove: () => log.push('remove'),
-    done: op => log.push('done ' + op),
+    done: op => {
+      log.push('done ' + op)
+      onDone?.(segmenter)
+    },
     error: message => log.push('error: ' + message),
   })
   segmenter.state.set({ service: service === 'unknown' ? undefined : service })
@@ -96,6 +100,17 @@ describe('Segmenter', () => {
     await answer(1, [7])
     expect(requests[1].clicks).toEqual([7])
     expect(applied[1]).toEqual({ points: [7], op: 'add', replace: false })
+  })
+
+  it('finishes the object once when recording its result changes the area', async () => {
+    const { segmenter, log, answer } = setup([], [], 'ready', segmenter => {
+      if (log.length === 1) segmenter.finish()
+    })
+    void segmenter.click(1, 'replace')
+    await answer(0, [1])
+    segmenter.finish()
+    expect(log).toEqual(['done replace'])
+    expect(segmenter.active).toBe(false)
   })
 
   it('takes the object back on cancel, and after undoing its only click', async () => {
