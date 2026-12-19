@@ -44,6 +44,27 @@ describe('orphansPerGroup', () => {
     expect(found).toEqual([{ group: 1, points: 9, parts: 1 }])
   })
 
+  it('gives a stem section to the instance that continues it, not to a stem that touches it more', () => {
+    const xyz: number[] = []
+    const groups: number[] = []
+    const orphan: number[] = []
+    const add = (x: number, y: number, z: number, group: number, isOrphan = false) => {
+      xyz.push(x, y, z)
+      groups.push(group)
+      orphan.push(isOrphan ? 1 : 0)
+    }
+    // Stem 1 at x = 0, its section from 1 to 3 m with no instance. Stem 2, 0.4 m away and
+    // denser, touches the section more.
+    for (let z = 0; z <= 5; z += 0.05) {
+      const section = z > 0.95 && z < 3.05
+      add(0, 0, z, section ? 0 : 1, section)
+      for (let ring = 0; ring < 4; ring++) add(0.4 + ring * 0.03, 0, z, 2)
+    }
+    const unassigned = Uint8Array.of(1, 0, 0)
+    const found = orphansPerGroup(new Float32Array(xyz), groups, Uint8Array.from(orphan), unassigned, 0.5)
+    expect(found).toEqual([{ group: 1, points: 43, parts: 1 }])
+  })
+
   it('finds nothing without orphans', () => {
     expect(orphansPerGroup(new Float32Array([0, 0, 0]), [1], Uint8Array.of(0), Uint8Array.of(1, 0), 0.5)).toEqual([])
   })
