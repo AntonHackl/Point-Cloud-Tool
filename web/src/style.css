@@ -262,6 +262,9 @@ kbd {
 .context-options[hidden] { display: none; }
 .context-options input { width: 5.5rem; }
 
+/* While a polygon is drawn, the notices fade and let clicks through to the points under them. */
+#viewport[data-drafting] .notices > * { opacity: .25; pointer-events: none; }
+.notices > * { transition: opacity .15s; }
 .status[data-error="true"], .gpu-warning { background: var(--error-bg); color: var(--error); }
 .transaction-bar {
   display: grid;

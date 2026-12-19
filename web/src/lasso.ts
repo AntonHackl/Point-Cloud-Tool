@@ -287,6 +287,8 @@ export class Lasso {
   private update() {
     const state = this.state
     this.container.dataset.lasso = state.tool || state.corners || state.op !== 'replace' ? state.op : ''
+    // Lets the overlays at the top of the view step aside, so corners can be placed under them.
+    this.container.toggleAttribute('data-drafting', this.drafting)
     this.draw()
     this.handlers.change(state)
   }
