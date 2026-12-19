@@ -30,7 +30,11 @@ The viewer opens the plot you used last in this browser. Set `POINT_CLOUD_DEFAUL
 
 ### Tutorial
 
-The tutorial is a small scene of a street and a wood that a model labelled, with mistakes to fix (see [tutorial/README.md](tutorial/README.md) for how it is built). **Start the tutorial** on the start screen, in the **?** overlay, or *Help: start the tutorial* in **Ctrl+K** opens it. A checklist at the top of the left panel shows one step at a time, with its keys; it ticks a step off by itself once the labels are right or once you did what it asks, such as rotating the view. **Skip this step** moves on, **Hide** folds the list, and **Restart** discards all edits to the plot and starts again. The browser keeps the progress, so a reload resumes where you were. The last step asks a few questions about the tool; please send your answers to whoever gave it to you.
+The tutorial is a small scene of a street and a wood with mistakes to fix (see [tutorial/README.md](tutorial/README.md) for how it is built). Open it with **Start the tutorial** on the start screen, in the **?** overlay, or with *Help: start the tutorial* in **Ctrl+K**.
+
+The checklist at the top of the left panel shows the current step and its keys. It flags edits that also changed nearby objects or the ground. When a step asks for a commit, press **Ctrl+Enter** to finish it. If Undo or Discard removes a fix, its step reopens. Actions such as framing the plot stay checked. The review step requires the hidden fix and a review of every current instance.
+
+**Skip this step** moves on, **Hide** folds the list, and **Restart** discards all edits to the plot and starts the checklist again. The browser remembers which actions you completed and which steps you skipped. The last step asks a few questions about the tool. Please send your answers to whoever gave it to you.
 
 **?** shows every key and what the mouse does, and says in a line each what the words the keys use mean: area, context, focus, review, peek and commit. The list comes from the same registry as the keys themselves, so it always matches.
 

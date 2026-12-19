@@ -389,6 +389,34 @@ def report(parts: list[Part]) -> None:
             print(f"  {a}-{b}: {d:.2f}")
 
 
+def tutorial_checks(parts: list[Part]) -> dict:
+    # A small absolute budget allows imprecise edges without hiding damage in a large ground range.
+    def confine_class(label):
+        return {"confine": {"class": label},
+                "to": [p.name for p in parts if label in (p.cls, p.shown_cls)], "atMost": 20}
+
+    def confine_instance(anchor, *allowed):
+        return {"confine": {"instanceOf": anchor}, "to": [anchor, *allowed], "atMost": 20}
+
+    return {
+        "segment-car": [{"part": "car A half", "class": CAR, "atLeast": 0.9}, confine_class(CAR)],
+        # A careful lasso can miss the base of the stem where it meets the forest floor.
+        "stem": [{"part": "tree C stem", "class": TREE, "atLeast": 0.7}, confine_class(TREE)],
+        "split-trees": [
+            {"part": "tree A", "oneInstance": 0.85}, {"part": "tree B", "oneInstance": 0.85},
+            {"differentInstances": ["tree A", "tree B"]},
+            confine_instance("tree A", "tree B"), confine_instance("tree B", "tree A"),
+        ],
+        "crown-part": [{"sameInstance": ["tree D crown part", "tree D"], "atLeast": 0.9},
+                       confine_instance("tree D", "tree D crown part")],
+        "merge": [{"sameInstance": ["car B back", "car B front"], "atLeast": 0.9},
+                  confine_instance("car B front", "car B back")],
+        "noise": [{"part": "noise", "class": NOISE, "atLeast": 0.9}, confine_class(NOISE)],
+        "review": [{"part": "bush 2", "oneInstance": 0.9}, {"differentInstances": ["bush 2", "tree E"]},
+                   confine_instance("bush 2")],
+    }
+
+
 def write(parts: list[Part], out: Path, rng: np.random.Generator) -> None:
     keys = []
     for p in parts:
@@ -422,19 +450,8 @@ def write(parts: list[Part], out: Path, rng: np.random.Generator) -> None:
     for p in parts:
         ranges[p.name] = [start, start + len(p.xyz)]
         start += len(p.xyz)
-    checks = {
-        "segment-car": [{"part": "car A half", "class": CAR, "atLeast": 0.9}],
-        "stem": [{"part": "tree C stem", "class": TREE, "atLeast": 0.9},
-                 {"part": "wood ground", "class": GROUND, "atLeast": 0.97}],
-        "split-trees": [{"part": "tree A", "oneInstance": 0.85}, {"part": "tree B", "oneInstance": 0.85},
-                        {"differentInstances": ["tree A", "tree B"]}],
-        "crown-part": [{"sameInstance": ["tree D crown part", "tree D"], "atLeast": 0.9}],
-        "merge": [{"sameInstance": ["car B back", "car B front"], "atLeast": 0.9}],
-        "noise": [{"part": "noise", "class": NOISE, "atLeast": 0.9}],
-        "review": [{"part": "bush 2", "oneInstance": 0.9}, {"differentInstances": ["bush 2", "tree E"]}],
-    }
     tutorial = {"version": 1, "points": int(len(xyz)), "fields": {"class": "classification", "instance": "instance_id"},
-                "parts": ranges, "checks": checks}
+                "parts": ranges, "checks": tutorial_checks(parts)}
     text = re.sub(r"\[\s+(\d+),\s+(\d+)\s+\]", r"[\1, \2]", json.dumps(tutorial, indent=2))
     (folder / "tutorial.tutorial.json").write_text(text + "\n")
     manifest = {"tutorial": {
