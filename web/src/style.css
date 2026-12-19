@@ -328,6 +328,12 @@ kbd {
 .action-label { padding-left: .2rem; color: var(--muted); font-size: .85rem; }
 .action-separator { width: 1px; align-self: stretch; background: var(--line); }
 .action-class { padding: .3rem .55rem; }
+.makeup-toggle { padding: .2rem .5rem; color: var(--muted); font-size: .85rem; white-space: nowrap; }
+.makeup-toggle[data-warning="true"] { color: #ffd08a; border-color: #7a5a2a; background: #33291c; }
+.makeup-list { order: -1; flex-basis: 100%; display: grid; grid-template-columns: minmax(0, 24rem); justify-content: center; gap: 3px; padding-bottom: 4px; border-bottom: 1px solid var(--line); }
+.makeup-row { display: grid; grid-template-columns: 1fr auto auto auto; align-items: center; gap: 6px; }
+.makeup-row button { padding: .1rem .45rem; font-size: .78rem; }
+.makeup-name { display: flex; align-items: center; gap: .45rem; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .toasts { display: grid; justify-items: center; gap: 6px; }
 .toast {
   display: flex;

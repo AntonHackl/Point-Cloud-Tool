@@ -2,20 +2,28 @@ import { hexColor, type Rgb } from './class-schema'
 
 export type ActionClass = { group: number; name: string; color: Rgb; key?: string }
 export type ActionNeighbour = { group: number; label: string; color: Rgb; key?: string }
+/** The selected points of one class or instance. */
+export type MakeupEntry = { group: number; name: string; color: Rgb; count: number }
+/**
+ * What the selection is made of, when it spans more than one class or instance. `focus` is the
+ * instance in focus, if the selection takes points of others too; `open` shows the list.
+ */
+export type Makeup = { entries: MakeupEntry[]; noun: 'classes' | 'instances'; focus?: MakeupEntry; open: boolean }
 
 /** What the bar offers, derived from the current selection. */
 export type ActionBarModel =
   | { kind: 'hidden' }
   /** Points are lassoed in Semantic mode. `area` is true while part of the cloud is isolated. */
-  | { kind: 'classes'; count: number; classes: ActionClass[]; area?: boolean }
+  | { kind: 'classes'; count: number; classes: ActionClass[]; area?: boolean; makeup?: Makeup }
   /** Points are lassoed in Instances mode. `labels` is false for fields that can't create or clear labels. */
-  | { kind: 'instances'; count: number; labels: boolean; neighbours: ActionNeighbour[]; area?: boolean }
+  | { kind: 'instances'; count: number; labels: boolean; neighbours: ActionNeighbour[]; area?: boolean; makeup?: Makeup }
   /** An instance is selected in the view, without a lasso. */
   | { kind: 'instance'; label: string; count: number }
   /** A move waits for its destination. */
   | { kind: 'move'; count: number }
 
 export type Action = 'assign' | 'neighbour' | 'move' | 'split' | 'unassign' | 'clear' | 'cancel-move' | 'merge' | 'hide' | 'hide-others' | 'isolate' | 'cut'
+  | 'makeup' | 'keep-only' | 'drop'
 
 const counts = new Intl.NumberFormat()
 
@@ -54,6 +62,66 @@ function count(text: string) {
   return element
 }
 
+function swatch(color: Rgb) {
+  const element = document.createElement('span')
+  element.className = 'class-swatch'
+  element.style.backgroundColor = hexColor(color)
+  return element
+}
+
+/** How many points the selection holds, and, when it spans several labels, what of. */
+function selectionCount(total: number, makeup: Makeup | undefined) {
+  const items: Node[] = [count(counts.format(total) + ' selected')]
+  if (!makeup || makeup.entries.length < 2) return items
+  const { entries, noun, focus, open } = makeup
+  const toggle = button('', 'makeup', undefined, {
+    title: entries.map(entry => entry.name + ': ' + counts.format(entry.count)).join('\n'),
+  })
+  toggle.className = 'makeup-toggle'
+  toggle.setAttribute('aria-expanded', String(open))
+  if (focus) {
+    const others = total - focus.count
+    toggle.dataset.warning = 'true'
+    const kinds = entries.length - 1
+    toggle.append('⚠ ' + counts.format(others) + ' from ' + kinds + ' other ' + (kinds === 1 ? (noun === 'classes' ? 'class' : 'instance') : noun) + ' ▾')
+    const only = button('Only ' + focus.name, 'keep-only', undefined, { title: 'Keep only the points of ' + focus.name + ' in the selection' })
+    only.dataset.group = String(focus.group)
+    items.push(toggle, only)
+  } else {
+    toggle.append('from ' + entries.length + ' ' + noun + ' ▾')
+    items.push(toggle)
+  }
+  if (open) {
+    const list = document.createElement('div')
+    list.className = 'makeup-list'
+    for (const entry of entries.slice(0, MAKEUP_ROWS)) {
+      const row = document.createElement('div')
+      row.className = 'makeup-row'
+      const name = document.createElement('span')
+      name.className = 'makeup-name'
+      name.append(swatch(entry.color), entry.name)
+      const amount = document.createElement('span')
+      amount.className = 'muted'
+      amount.textContent = counts.format(entry.count)
+      const only = button('Only', 'keep-only', undefined, { title: 'Keep only the points of ' + entry.name })
+      const drop = button('Remove', 'drop', undefined, { title: 'Take the points of ' + entry.name + ' out of the selection' })
+      only.dataset.group = drop.dataset.group = String(entry.group)
+      row.append(name, amount, only, drop)
+      list.append(row)
+    }
+    if (entries.length > MAKEUP_ROWS) {
+      const more = document.createElement('div')
+      more.className = 'muted'
+      more.textContent = 'and ' + (entries.length - MAKEUP_ROWS) + ' more'
+      list.append(more)
+    }
+    items.push(list)
+  }
+  return items
+}
+
+const MAKEUP_ROWS = 8
+
 /**
  * Renders the floating bar with the fixes that apply to the selection. Buttons
  * carry `data-action` (and `data-group` for classes); the caller handles clicks.
@@ -66,7 +134,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
     case 'hidden':
       break
     case 'classes': {
-      items.push(count(counts.format(model.count) + ' selected'), separator())
+      items.push(...selectionCount(model.count, model.makeup), separator())
       const label = document.createElement('span')
       label.className = 'action-label'
       label.textContent = 'Assign'
@@ -86,7 +154,7 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
       break
     }
     case 'instances':
-      items.push(count(counts.format(model.count) + ' selected'), separator())
+      items.push(...selectionCount(model.count, model.makeup), separator())
       if (model.neighbours.length) {
         const label = document.createElement('span')
         label.className = 'action-label'

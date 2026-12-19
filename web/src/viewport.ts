@@ -262,6 +262,8 @@ export class Viewport {
   /** Counts visibility changes, for the stroke cache. */
   private visibilityRevision = 0
   private lassoCount = 0
+  /** Counts every change of the selection, so what is derived from it can be cached. */
+  selectionRevision = 0
   /** A brush stroke in progress painted points, which count only once the stroke ends. */
   private strokePainted = false
   /** While true, the selection is drawn like the other points, to see the colors under it. */
@@ -1117,7 +1119,21 @@ export class Viewport {
       this.draw()
     }
     this.lassoCount = count
+    this.selectionRevision++
     return count
+  }
+
+  /** How many selected points each group has, such as each class or instance of a field. */
+  countSelected(groups: Uint32Array) {
+    const totals = new Map<number, number>()
+    const mask = this.geometry?.getAttribute('lassoSelected').array
+    if (!mask || !this.lassoCount) return totals
+    for (let point = 0; point < mask.length; point++) {
+      if (mask[point] !== 1) continue
+      const group = groups[point]
+      totals.set(group, (totals.get(group) ?? 0) + 1)
+    }
+    return totals
   }
 
   lassoSelection() {
