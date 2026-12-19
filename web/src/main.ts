@@ -1226,8 +1226,16 @@ function actionModel(): ActionBarModel {
       })
       return { kind: 'classes', count: selectedCount(), classes, area: !!scope, makeup: makeupModel() }
     }
+    const makeup = makeupModel()
+    // The instance in focus is not its own neighbour, so the bar offers it separately: lassoing a
+    // branch that a neighbour took and moving it back is the commonest fix.
+    const focusInstance = activeGroup ? edits.instances.get(activeGroup) : undefined
+    const allFocus = makeup?.entries.length === 1 && makeup.entries[0].group === activeGroup
     return {
-      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope, makeup: makeupModel(),
+      kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope, makeup,
+      focus: focusInstance && !allFocus
+        ? { group: activeGroup, label: focusInstance.label, color: focusInstance.color as [number, number, number] }
+        : undefined,
       neighbours: neighbours.slice(0, NEIGHBOUR_KEYS).map(({ group }, index) => ({
         group,
         label: edits.instances.get(group)?.label ?? '?',
@@ -1243,10 +1251,10 @@ function actionModel(): ActionBarModel {
   return { kind: 'hidden' }
 }
 
-/** What the selection is made of, for the action bar; undefined while it holds one class or instance. */
+/** What the selection is made of, for the action bar. */
 function makeupModel(): Makeup | undefined {
   const entries = selectionMakeup()
-  if (entries.length < 2) return undefined
+  if (!entries.length) return undefined
   // In Instances mode, points of other instances than the one in focus are worth a warning:
   // a lasso through the depth of the view easily takes some of the trees behind it.
   const focus = mode === 'instances' && activeGroup ? entries.find(entry => entry.group === activeGroup) : undefined

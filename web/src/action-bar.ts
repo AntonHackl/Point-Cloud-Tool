@@ -5,7 +5,7 @@ export type ActionNeighbour = { group: number; label: string; color: Rgb; key?: 
 /** The selected points of one class or instance. */
 export type MakeupEntry = { group: number; name: string; color: Rgb; count: number }
 /**
- * What the selection is made of, when it spans more than one class or instance. `focus` is the
+ * What the selection is made of: one entry per class or instance, most first. `focus` is the
  * instance in focus, if the selection takes points of others too; `open` shows the list.
  */
 export type Makeup = { entries: MakeupEntry[]; noun: 'classes' | 'instances'; focus?: MakeupEntry; open: boolean }
@@ -16,7 +16,11 @@ export type ActionBarModel =
   /** Points are lassoed in Semantic mode. `area` is true while part of the cloud is isolated. */
   | { kind: 'classes'; count: number; classes: ActionClass[]; area?: boolean; makeup?: Makeup }
   /** Points are lassoed in Instances mode. `labels` is false for fields that can't create or clear labels. */
-  | { kind: 'instances'; count: number; labels: boolean; neighbours: ActionNeighbour[]; area?: boolean; makeup?: Makeup }
+  | {
+    kind: 'instances'; count: number; labels: boolean; neighbours: ActionNeighbour[]; area?: boolean; makeup?: Makeup
+    /** The instance in focus, offered first under Move to while the selection holds points of others. */
+    focus?: ActionNeighbour
+  }
   /** An instance is selected in the view, without a lasso. */
   | { kind: 'instance'; label: string; count: number }
   /** A move waits for its destination. */
@@ -72,6 +76,15 @@ function swatch(color: Rgb) {
 /** How many points the selection holds, and, when it spans several labels, what of. */
 function selectionCount(total: number, makeup: Makeup | undefined) {
   const items: Node[] = [count(counts.format(total) + ' selected')]
+  if (makeup?.entries.length === 1) {
+    // One label: say which, so a clean selection is confirmed without opening anything.
+    const [only] = makeup.entries
+    const all = document.createElement('span')
+    all.className = 'makeup-all'
+    all.title = 'Every selected point is ' + (makeup.noun === 'classes' ? 'in ' : 'of ') + only.name
+    all.append('all ', swatch(only.color), only.name)
+    items.push(all)
+  }
   if (!makeup || makeup.entries.length < 2) return items
   const { entries, noun, focus, open } = makeup
   const toggle = button('', 'makeup', undefined, {
@@ -155,21 +168,32 @@ export function renderActionBar(bar: HTMLElement, model: ActionBarModel) {
     }
     case 'instances':
       items.push(...selectionCount(model.count, model.makeup), separator())
-      if (model.neighbours.length) {
+      if (model.neighbours.length || model.focus) {
         const label = document.createElement('span')
         label.className = 'action-label'
         label.textContent = 'Move to'
         items.push(label)
-        for (const entry of model.neighbours) {
-          const element = button('', 'neighbour', undefined, { title: 'Instance ' + entry.label + (entry.key ? ' (' + entry.key + ')' : '') })
+        const targets = [...(model.focus ? [model.focus] : []), ...model.neighbours]
+        for (const entry of targets) {
+          const focused = entry === model.focus
+          const element = button('', 'neighbour', undefined, {
+            title: 'Instance ' + entry.label + (focused ? ', the one in focus' : '') + (entry.key ? ' (' + entry.key + ')' : ''),
+          })
           element.dataset.group = String(entry.group)
           element.className = 'action-class'
+          if (focused) element.dataset.focus = 'true'
           const swatch = document.createElement('span')
           swatch.className = 'class-swatch'
           swatch.style.backgroundColor = hexColor(entry.color)
           element.replaceChildren(...(entry.key ? [key(entry.key)] : []), swatch, entry.label)
           if (entry.key) element.setAttribute('aria-keyshortcuts', entry.key)
           items.push(element)
+          if (focused && model.neighbours.length) {
+            const divider = document.createElement('span')
+            divider.className = 'action-label'
+            divider.textContent = 'or'
+            items.push(divider)
+          }
         }
         items.push(separator())
       }
