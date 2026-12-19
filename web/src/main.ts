@@ -151,6 +151,9 @@ const tutorial = new TutorialPanel({
   segmentWorks: () => segmenter?.state.get().service !== 'off',
   restart: discardEdits,
   notify,
+  completed: step => {
+    if (step.id === 'history' && !drafting() && !brush.active && !segmenting()) setTool('view')
+  },
 })
 const transactionBar = element<HTMLFormElement>('transaction-bar')
 const commitMessage = element<HTMLInputElement>('commit-message')
@@ -2786,6 +2789,7 @@ function markReviewed() {
     renderReview()
     notify('All instances are reviewed.')
   }
+  tutorial.update()
 }
 
 /**
@@ -3138,6 +3142,7 @@ async function commitTransaction(confirmed = false) {
     if (editing !== target) {
       commitDrafts.delete(target)
       if (result.commit) notify('Committed: ' + result.commit.message + dropped)
+      tutorial.update()
       return true
     }
     commitMessage.value = ''
@@ -3147,6 +3152,7 @@ async function commitTransaction(confirmed = false) {
     setTool('view')
     toasts.clear('edit')
     if (result.commit) confirmEdit('Committed: ' + result.commit.message + dropped)
+    tutorial.update()
     renderUi()
     return true
   } catch (error) {
@@ -3292,6 +3298,7 @@ async function settleTransaction(what: string) {
       try {
         if (!await other.commit(commitDrafts.get(other))) return false
         commitDrafts.delete(other)
+        tutorial.update()
       } catch (error) {
         editingFailed(cloud!, error, 'commit')
         return false
@@ -3978,7 +3985,6 @@ function showInstance(edits: InstanceEdits, group: number) {
   if (mode === 'instances' && instanceFocus() && group !== focusTarget) setFocus(focusMode, group)
   if (mode === 'instances') {
     updateNeighbours()
-    tutorial.event('instance-selected')
   }
   if (reviewProgress) {
     if (reviewProgress.current !== instance.label) sessionChanged()
@@ -4513,10 +4519,31 @@ async function loadTutorial(dataset: Cloud) {
   try {
     const [classes, instances] = await Promise.all([loadField(dataset, classField.id), loadField(dataset, instanceFieldInfo.id)])
     if (cloud !== dataset) return
+    const classHistory = editingFor(classField.id)
     tutorial.setLabels({
       classOf: point => classes.edits.instances.get(classes.edits.groups[point])?.label,
       instanceOf: point => instances.edits.groups[point],
+      hasDraftClassChanges: ([start, end]) => {
+        if (!classHistory.changesLabels) return false
+        const points = classHistory.knownChangedPoints()
+        return !points || points.some(point => point >= start && point < end)
+      },
+      instancesToReview: () => {
+        const reviewed = reviewByField.get(instanceFieldInfo.id)?.reviewed
+        const groups = new Set(instances.edits.groups)
+        groups.delete(0)
+        let remaining = 0
+        for (const group of groups) {
+          const label = instances.edits.instances.get(group)?.label
+          if (label === undefined || !reviewed?.has(label)) remaining++
+        }
+        return remaining
+      },
     })
+    if (classHistory.changesLabels && !classHistory.knownChangedPoints()) {
+      await classHistory.changedPoints()
+      if (cloud === dataset) tutorial.update(false)
+    }
   } catch (error) {
     if (cloud === dataset) warn('Could not load the labels for the tutorial: ' + (error instanceof Error ? error.message : error))
   }
@@ -4743,6 +4770,7 @@ async function selectPoint(x: number, y: number) {
     if (moveSelection) return finishMove(group)
     if (activeGroup !== group) clearSelectionStep()
     showInstance(edits, group)
+    if (mode === 'instances') tutorial.event('instance-selected')
     requestAnimationFrame(() => performance.measure('cloud-click-to-highlight', { start, end: performance.now() }))
   } catch (error) {
     if (serial === pickRequest) report(error)

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { checkPasses, currentStep, missingEvents, parseTutorial, STEPS, stepChecksPass, type TutorialData, type TutorialLabels } from './tutorial'
+import { checkPasses, currentStep, missingEvents, parseTutorial, refreshCheckProgress, STEPS, stepOutcome, type TutorialLabels } from './tutorial'
 
 // Points 0–3 are a tree, 4–7 its neighbour, 8–9 a car.
 const raw = {
@@ -45,10 +45,10 @@ describe('tutorial', () => {
   it('needs two different instances for trees that shared one', () => {
     const step = STEPS.find(step => step.id === 'split-trees')!
     const classes = Array(10).fill(3)
-    expect(stepChecksPass(step, data, labels(classes, [1, 1, 1, 1, 1, 1, 1, 1, 0, 0]))).toBe(false)
-    expect(stepChecksPass(step, data, labels(classes, [1, 1, 1, 1, 2, 2, 2, 1, 0, 0]))).toBe(true)
+    expect(stepOutcome(step, data, labels(classes, [1, 1, 1, 1, 1, 1, 1, 1, 0, 0])).done).toBe(false)
+    expect(stepOutcome(step, data, labels(classes, [1, 1, 1, 1, 2, 2, 2, 1, 0, 0])).done).toBe(true)
     // Mostly unassigned isn't an instance of its own.
-    expect(stepChecksPass(step, data, labels(classes, [1, 1, 1, 1, 0, 0, 0, 0, 0, 0]))).toBe(false)
+    expect(stepOutcome(step, data, labels(classes, [1, 1, 1, 1, 0, 0, 0, 0, 0, 0])).done).toBe(false)
   })
 
   it('compares a part with the instance most of another part has', () => {
@@ -59,7 +59,41 @@ describe('tutorial', () => {
 
   it('fails steps whose checks the data lacks, so they can only be skipped', () => {
     const step = STEPS.find(step => step.id === 'noise')!
-    expect(stepChecksPass(step, data as TutorialData, labels([], []))).toBe(false)
+    expect(stepOutcome(step, data, labels([], [])).done).toBe(false)
+  })
+
+  it('updates outcome ticks from labels while preserving action ticks', () => {
+    const progress = { done: new Set(['look', 'segment-car']), skipped: new Set<string>(), events: new Set<never>(), hidden: false }
+    refreshCheckProgress(progress, data, labels([3, 3, 3, 3, 3, 3, 3, 3, 4, 2], []))
+    expect(progress.done).toEqual(new Set(['look']))
+    refreshCheckProgress(progress, data, labels([3, 3, 3, 3, 3, 3, 3, 3, 4, 4], []))
+    expect(progress.done).toEqual(new Set(['look', 'segment-car']))
+  })
+
+  it('waits for the requested commit before advancing from noise', () => {
+    const step = STEPS.find(step => step.id === 'noise')!
+    const tutorial = parseTutorial({ ...raw, checks: { noise: [{ part: 'car', class: 6, atLeast: 1 }] } }, 10)!
+    const fixed = labels([3, 3, 3, 3, 3, 3, 3, 3, 6, 6], [])
+    const draft = { ...fixed, hasDraftClassChanges: (range: [number, number]) => range[0] === 8 }
+    expect(stepOutcome(step, tutorial, draft)).toEqual({
+      done: false, feedback: 'Commit the edit with **Ctrl+Enter** to finish this step.',
+    })
+    expect(stepOutcome(step, tutorial, fixed).done).toBe(true)
+    expect(stepOutcome(step, tutorial, labels([3, 3, 3, 3, 3, 3, 3, 3, 6, 3], [])).done).toBe(false)
+  })
+
+  it('requires both the hidden fix and every live instance to be reviewed', () => {
+    const step = STEPS.find(step => step.id === 'review')!
+    const tutorial = parseTutorial({ ...raw, checks: {
+      review: [{ part: 'tree B', oneInstance: 1 }, { differentInstances: ['tree A', 'tree B'] }],
+    } }, 10)!
+    const fixed = labels([], [1, 1, 1, 1, 2, 2, 2, 2, 0, 0])
+    expect(stepOutcome(step, tutorial, { ...fixed, instancesToReview: () => 8 })).toEqual({
+      done: false, feedback: '8 instances still need review.',
+    })
+    expect(stepOutcome(step, tutorial, { ...fixed, instancesToReview: () => 0 }).done).toBe(true)
+    const wrong = labels([], [1, 1, 1, 1, 1, 1, 1, 1, 0, 0])
+    expect(stepOutcome(step, tutorial, { ...wrong, instancesToReview: () => 0 }).done).toBe(false)
   })
 
   it('goes to the first step neither done nor skipped', () => {

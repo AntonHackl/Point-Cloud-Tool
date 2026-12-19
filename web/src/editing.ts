@@ -241,8 +241,16 @@ export class Editing {
     if (this.changedCache?.version === version) return this.changedCache.points
     const edits = this.appliedEdits(open)
     if (!await this.ensure(edits) || this.version !== version) return undefined
+    return this.knownChangedPoints()
+  }
+
+  /** The net changes of the open edit, if its steps and fields are already loaded. */
+  knownChangedPoints(): Uint32Array | undefined {
+    if (this.changedCache?.version === this.version) return this.changedCache.points
+    const edits = this.appliedEdits()
+    if (edits.some(step => !step.changes || step.changes.some(change => !this.host.labels(change.field)))) return undefined
     const points = pointsOf(squash(edits.map(step => step.changes!), field => this.host.labels(field)))
-    this.changedCache = { version, points }
+    this.changedCache = { version: this.version, points }
     return points
   }
 

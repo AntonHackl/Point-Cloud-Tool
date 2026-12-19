@@ -28,6 +28,8 @@ export type TutorialData = {
 export type TutorialLabels = {
   classOf: (point: number) => string | undefined
   instanceOf: (point: number) => number
+  hasDraftClassChanges?: (range: [number, number]) => boolean
+  instancesToReview?: () => number
 }
 
 /** What the user did, for the steps that tick off on actions. */
@@ -42,6 +44,8 @@ export type TutorialStep = {
   withoutSegment?: string
   /** Done when every check of this name in the tutorial's data passes. */
   check?: string
+  commitClass?: boolean
+  reviewAll?: boolean
   /** Done once all of these happened. */
   events?: TutorialEvent[]
 }
@@ -82,7 +86,7 @@ export const STEPS: TutorialStep[] = [
   {
     id: 'stem', title: 'Fix the stem',
     text: 'The stem of the front tree on the right is labelled ground. Press **X**, lasso the stem, and press **3** for tree. Then commit the edit with **Ctrl+Enter**.',
-    check: 'stem',
+    check: 'stem', commitClass: true,
   },
   {
     id: 'history', title: 'Undo and redo',
@@ -92,11 +96,11 @@ export const STEPS: TutorialStep[] = [
   {
     id: 'noise', title: 'Label the noise',
     text: 'Points float above the street. Press **B** and paint over them with the brush, then press **6** for noise and commit with **Ctrl+Enter**.',
-    check: 'noise',
+    check: 'noise', commitClass: true,
   },
   {
     id: 'select', title: 'Select a tree',
-    text: 'Now the instances, one per tree or object: switch to *Instances* at the top and click a tree. The panel shows its instance and its Neighbours: the instances within 1 m of it.',
+    text: 'Switch to *Instances* at the top and click a tree. If a selection tool is active, leave it with **Esc**. The panel shows the tree’s instance and its neighbours within 1 m.',
     events: ['instance-selected'],
   },
   {
@@ -116,8 +120,8 @@ export const STEPS: TutorialStep[] = [
   },
   {
     id: 'review', title: 'Review every instance',
-    text: 'Press **Space** to go through all instances one by one. One of them has a mistake no step mentions: find it and fix it.',
-    check: 'review',
+    text: 'Press **Space** to start reviewing, then press it on each instance to mark it reviewed and move to the next. Find and fix the hidden mistake, then review the changed instances again.',
+    check: 'review', reviewAll: true,
   },
   {
     id: 'finish', title: 'Export and give feedback',
@@ -136,7 +140,7 @@ export function parseTutorial(value: unknown, pointCount: number): TutorialData 
     if (!Number.isInteger(start) || !Number.isInteger(end) || start < 0 || end <= start || end > pointCount) return
     parts[name] = [start, end]
   }
-  const known = (name: unknown) => typeof name === 'string' && name in parts
+  const known = (name: unknown) => typeof name === 'string' && Object.hasOwn(parts, name)
   const share = (value: unknown) => typeof value === 'number' && value >= 0 && value <= 1
   const checks: TutorialData['checks'] = {}
   for (const [name, list] of Object.entries(value.checks)) {
@@ -213,14 +217,36 @@ export function checkPasses(check: TutorialCheck, data: TutorialData, labels: Tu
   return a !== 0 && b !== 0 && a !== b
 }
 
-/** True when the step's checks exist and all pass. */
-export function stepChecksPass(step: TutorialStep, data: TutorialData, labels: TutorialLabels) {
+export function stepOutcome(step: TutorialStep, data: TutorialData, labels: TutorialLabels): { done: boolean; feedback?: string } {
   const checks = step.check ? data.checks[step.check] : undefined
-  return !!checks?.length && checks.every(check => checkPasses(check, data, labels))
+  if (!checks?.length || !checks.every(check => checkPasses(check, data, labels))) return { done: false }
+  if (step.commitClass && checks.some(check => 'class' in check && labels.hasDraftClassChanges?.(data.parts[check.part]))) {
+    return { done: false, feedback: 'Commit the edit with **Ctrl+Enter** to finish this step.' }
+  }
+  if (step.reviewAll) {
+    const remaining = labels.instancesToReview?.()
+    if (remaining === undefined) return { done: false }
+    if (remaining) {
+      return { done: false, feedback: remaining === 1 ? '1 instance still needs review.' : remaining + ' instances still need review.' }
+    }
+  }
+  return { done: true }
 }
 
-/** Progress through the steps, kept in the browser per plot. Done steps stay done. */
+/** Action progress is remembered per plot. Label completion is derived from the open plot. */
 export type TutorialProgress = { done: Set<string>; skipped: Set<string>; events: Set<TutorialEvent>; hidden: boolean }
+
+export function refreshCheckProgress(progress: TutorialProgress, data: TutorialData, labels: TutorialLabels) {
+  const feedback = new Map<string, string>()
+  for (const step of STEPS) {
+    if (!step.check) continue
+    const outcome = stepOutcome(step, data, labels)
+    if (outcome.done) progress.done.add(step.id)
+    else progress.done.delete(step.id)
+    if (outcome.feedback) feedback.set(step.id, outcome.feedback)
+  }
+  return feedback
+}
 
 const STORAGE = 'point-cloud-tutorial:v1:'
 
@@ -230,9 +256,11 @@ export function loadProgress(fingerprint: string): TutorialProgress {
     const saved = JSON.parse(localStorage.getItem(STORAGE + fingerprint) ?? 'null')
     if (!isObject(saved)) return progress
     const strings = (value: unknown) => Array.isArray(value) ? value.filter(item => typeof item === 'string') : []
-    progress.done = new Set(strings(saved.done))
     progress.skipped = new Set(strings(saved.skipped))
     progress.events = new Set(strings(saved.events) as TutorialEvent[])
+    for (const step of STEPS) {
+      if (step.events?.every(event => progress.events.has(event))) progress.done.add(step.id)
+    }
     progress.hidden = saved.hidden === true
   } catch {
     // Storage can be blocked or hold something else; the tutorial starts from the top.
@@ -243,7 +271,7 @@ export function loadProgress(fingerprint: string): TutorialProgress {
 function saveProgress(fingerprint: string, progress: TutorialProgress) {
   try {
     localStorage.setItem(STORAGE + fingerprint, JSON.stringify({
-      done: [...progress.done], skipped: [...progress.skipped], events: [...progress.events], hidden: progress.hidden,
+      skipped: [...progress.skipped], events: [...progress.events], hidden: progress.hidden,
     }))
   } catch {
     // Storage can be blocked; progress then lasts until the page reloads.
@@ -278,6 +306,7 @@ export type TutorialPanelOptions = {
   restart: () => Promise<boolean>
   /** Shown when a step ticks off. */
   notify: (message: string) => void
+  completed: (step: TutorialStep) => void
 }
 
 /** The checklist at the top of the left panel, for the open tutorial plot. */
@@ -286,6 +315,7 @@ export class TutorialPanel {
   private fingerprint = ''
   private progress: TutorialProgress = loadProgress('')
   private labels: TutorialLabels | undefined
+  private feedback = new Map<string, string>()
   private segmentWorked: boolean | undefined
   private readonly list: HTMLOListElement
   private readonly count: HTMLElement
@@ -309,6 +339,7 @@ export class TutorialPanel {
     this.data = data
     this.fingerprint = fingerprint
     this.labels = undefined
+    this.feedback.clear()
     this.progress = loadProgress(fingerprint)
     this.render()
   }
@@ -320,30 +351,30 @@ export class TutorialPanel {
   /** Gives the checks the labels to read, and checks the steps again. */
   setLabels(labels: TutorialLabels) {
     this.labels = labels
-    this.update()
+    this.update(false)
   }
 
-  /** Checks the steps again after labels changed. */
-  update() {
+  /** Checks the steps again after labels, commits, or review progress changed. */
+  update(announce = true) {
     const data = this.data
     const labels = this.labels
     if (!data || !labels) return
-    const passed = STEPS.filter(step => !this.progress.done.has(step.id) && stepChecksPass(step, data, labels))
-    this.finish(passed)
+    const wasCurrent = currentStep(this.progress)
+    this.feedback = refreshCheckProgress(this.progress, data, labels)
+    this.render()
+    if (announce) this.announceCompletion(wasCurrent)
   }
 
   event(event: TutorialEvent) {
     if (!this.data || this.progress.events.has(event)) return
+    const wasCurrent = currentStep(this.progress)
     this.progress.events.add(event)
-    const passed = STEPS.filter(step => step.events && !this.progress.done.has(step.id)
-      && step.events.every(needed => this.progress.events.has(needed)))
-    if (passed.length) {
-      this.finish(passed)
-    } else {
-      saveProgress(this.fingerprint, this.progress)
-      // The current step may now say what it still waits for.
-      this.render()
+    for (const step of STEPS) {
+      if (step.events?.every(needed => this.progress.events.has(needed))) this.progress.done.add(step.id)
     }
+    saveProgress(this.fingerprint, this.progress)
+    this.render()
+    this.announceCompletion(wasCurrent)
   }
 
   /** Re-renders when Segment starts or stops working, so the step says what to use. */
@@ -357,14 +388,10 @@ export class TutorialPanel {
     this.setHidden(false)
   }
 
-  private finish(steps: TutorialStep[]) {
-    if (!steps.length) return
-    const wasCurrent = currentStep(this.progress)
-    for (const step of steps) this.progress.done.add(step.id)
-    saveProgress(this.fingerprint, this.progress)
-    this.render()
-    if (wasCurrent && steps.includes(wasCurrent)) {
+  private announceCompletion(wasCurrent: TutorialStep | undefined) {
+    if (wasCurrent && this.progress.done.has(wasCurrent.id)) {
       const next = currentStep(this.progress)
+      this.options.completed(wasCurrent)
       this.options.notify('✓ ' + wasCurrent.title + (next ? '. Next: ' + next.title + '.' : '. That was the last step, thank you!'))
     }
   }
@@ -385,7 +412,8 @@ export class TutorialPanel {
     if (!await this.options.restart()) return
     this.progress = { done: new Set(), skipped: new Set(), events: new Set(), hidden: false }
     saveProgress(this.fingerprint, this.progress)
-    this.render()
+    if (this.labels) this.update(false)
+    else this.render()
   }
 
   private render() {
@@ -418,10 +446,11 @@ export class TutorialPanel {
         skip.textContent = 'Skip this step'
         item.append(text)
         const missing = missingEvents(step, progress.events)
-        if (missing) {
+        const feedback = this.feedback.get(step.id) ?? (missing ? 'Still to do: ' + missing + '.' : undefined)
+        if (feedback) {
           const still = document.createElement('p')
           still.className = 'tutorial-missing'
-          appendText(still, 'Still to do: ' + missing + '.')
+          appendText(still, feedback)
           item.append(still)
         }
         item.append(skip)
