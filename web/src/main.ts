@@ -3368,7 +3368,7 @@ function renderReview() {
       marker.dataset.kind = 'missing'
       if (missing.points < STRAY_MARKED) marker.dataset.minor = 'true'
       marker.textContent = '+' + counts.format(missing.points)
-      marker.title = counts.format(missing.points) + (missing.points === 1 ? ' point' : ' points') + ' of stem, branches or another class of instance points have no instance and touch this one most ('
+      marker.title = counts.format(missing.points) + (missing.points === 1 ? ' point' : ' points') + ' of stem, branches or another class of instance points have no instance and likely belong to this one: they continue it, or touch it most ('
         + (missing.parts === 1 ? '1 part' : missing.parts + ' parts') + ').' + (missing.points < STRAY_MARKED ? ' Grey: fewer than ' + STRAY_MARKED + ' points.' : '')
         + ' Select the instance, then Select under No instance in Neighbours.'
       label.append(marker)
