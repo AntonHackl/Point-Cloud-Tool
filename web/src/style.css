@@ -201,6 +201,9 @@ kbd {
 .empty { position: absolute; z-index: 1; inset: 0; display: grid; place-content: center; justify-items: center; gap: 1.5rem; padding: 1rem; color: var(--muted); pointer-events: none; text-align: center; }
 .start-tutorial { display: grid; justify-items: center; gap: 0.75rem; max-width: 26rem; pointer-events: auto; }
 .start-tutorial[hidden] { display: none; }
+/* The welcome line's "Choose a plot" opens the plot browser, like the button at the top left. */
+.empty-choose { pointer-events: auto; padding: 0.1rem 0.4rem; color: var(--accent); background: none; border-color: transparent; font: inherit; text-decoration: underline; text-underline-offset: 3px; }
+.empty-choose:hover { border-color: var(--accent); }
 .start-tutorial h2 { margin: 0; color: var(--text); font-size: 1.25rem; }
 .start-tutorial p { margin: 0; }
 .start-tutorial button { padding: 0.5rem 1.25rem; font-size: 1rem; }

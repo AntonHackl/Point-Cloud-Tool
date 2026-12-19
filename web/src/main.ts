@@ -796,6 +796,7 @@ try {
     for (const saver of [autosaver, areaSaver, cameraSaver]) if (saver.unsaved) void saver.flush()
   })
   plotButton.addEventListener('click', showPlotBrowser)
+  element('empty-choose').addEventListener('click', showPlotBrowser)
   element('open-plot').addEventListener('click', showPlotBrowser)
   element('start-tutorial-button').addEventListener('click', () => { void startTutorial() })
   element('library-folders').addEventListener('click', () => void editLibraryFolders())
