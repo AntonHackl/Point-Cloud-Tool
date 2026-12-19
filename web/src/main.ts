@@ -371,6 +371,8 @@ type StraySearch = {
   edits: InstanceEdits
   controller: AbortController
   result?: StrayParts
+  /** How many stray points can be selected now, for the selectability revision it was counted at. */
+  inView?: { revision: number; points: Uint32Array }
 }
 let strayCache: StraySearch | undefined
 /** The instances of the edited field that fall apart, for the review list; searched a moment after the labels change. */
@@ -1853,7 +1855,11 @@ function canSelectStrayParts() {
     && !moveSelection && !extending && !cutting
 }
 
-/** Search only for the focused instance, and restart when its labels or selectability change. */
+/**
+ * Search only for the focused instance, and restart when its labels change. The parts are
+ * those of the whole instance, as in the review list, whatever is hidden or outside the
+ * height slice; the row says how many of their points are in view when not all are.
+ */
 function renderStrayParts() {
   const edits = activeEdits
   const group = activeGroup
@@ -1864,13 +1870,13 @@ function renderStrayParts() {
     strayPartsRow.hidden = true
     return
   }
-  const key = group + ':' + editRevision + ':' + viewport.selectabilityRevision
+  const key = group + ':' + editRevision
   if (strayCache?.key !== key || strayCache.edits !== edits) {
     strayCache?.controller.abort()
     const cache: StraySearch = { key, edits, controller: new AbortController() }
     strayCache = cache
     const { signal } = cache.controller
-    void findStrayParts(positions, edits.groups, group, point => viewport.canSelect(point), signal).then(result => {
+    void findStrayParts(positions, edits.groups, group, () => true, signal).then(result => {
       if (signal.aborted) return
       cache.result = result
       renderStrayParts()
@@ -1882,9 +1888,23 @@ function renderStrayParts() {
   strayPartsRow.hidden = !result?.count
   selectStrayPartsButton.disabled = !canSelectStrayParts()
   if (result?.count) {
+    const inView = strayPointsInView().length
     strayPartsCount.textContent = counts.format(result.count) + (result.count === 1 ? ' stray part' : ' stray parts')
       + ' · ' + counts.format(result.points.length) + (result.points.length === 1 ? ' point' : ' points')
+      + (inView < result.points.length ? ' · ' + counts.format(inView) + ' in view' : '')
   }
+}
+
+/** The stray points of the focused instance that can be selected now: not hidden, in the slice and the area. */
+function strayPointsInView() {
+  const cache = strayCache
+  if (!cache?.result) return new Uint32Array(0)
+  const revision = viewport.selectabilityRevision
+  if (cache.inView?.revision !== revision) {
+    const points = cache.result.points.filter(point => viewport.canSelect(point))
+    cache.inView = { revision, points }
+  }
+  return cache.inView.points
 }
 
 function selectStrayParts() {
@@ -1894,12 +1914,21 @@ function selectStrayParts() {
   pickRequest++
   segmenter?.finish()
   const previous = selectionNow()
+  const points = strayPointsInView()
+  const hidden = result.points.length - points.length
+  if (!points.length) {
+    notify('None of the ' + counts.format(result.points.length) + ' stray points is in view: they are hidden, '
+      + 'outside the height slice or outside the area.')
+    return
+  }
   const draft: StepDraft = {
     kind: 'other', reason: 'stray parts of instance ' + label + ' (' + STRAY_GAP + ' m gap)',
     mode: 'replace', start: Date.now(),
   }
-  showLassoCount(viewport.setSelection(result.points))
+  showLassoCount(viewport.setSelection(points))
   recordSelection(previous, 'Selected stray parts', draft)
+  if (hidden) notify('Selected the ' + counts.format(points.length) + ' stray points in view; ' + counts.format(hidden)
+    + ' more are hidden, outside the height slice or outside the area.')
 }
 
 /** Moves the selected points to an instance, as with Move to… and a click on it. */
