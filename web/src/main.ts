@@ -3391,7 +3391,20 @@ function focusReviewTree(group: number) {
 function stepReview(direction: -1 | 1) {
   const index = reviewRows.findIndex(row => row.group === activeGroup)
   const tree = reviewRows[index + direction]
-  if (tree) focusReviewTree(tree.group)
+  if (tree) reviewStep(tree.group)
+}
+
+/**
+ * Goes to the next instance of the review and, if the panel was scrolled past Neighbours (down to
+ * Classes, say), brings it back into view, so the new instance's marks and buttons show. A click
+ * on a review row doesn't scroll, so the list stays under the pointer.
+ */
+function reviewStep(group: number) {
+  focusReviewTree(group)
+  requestAnimationFrame(() => {
+    const section = element('neighbour-section')
+    if (!section.hidden && activeGroup === group) section.scrollIntoView({ block: 'nearest' })
+  })
 }
 
 function markReviewed() {
@@ -3400,14 +3413,14 @@ function markReviewed() {
   if (!progress || markReviewedButton.disabled) return
   if (index < 0) {
     const next = nextToReview()
-    if (next) focusReviewTree(next.group)
+    if (next) reviewStep(next.group)
     return
   }
   progress.reviewed.add(reviewRows[index].label)
   sessionChanged()
   const unfinished = (tree: ReviewTree) => !progress.reviewed.has(tree.label)
   const next = reviewRows.find((tree, i) => i > index && unfinished(tree)) ?? reviewRows.find(unfinished)
-  if (next) focusReviewTree(next.group)
+  if (next) reviewStep(next.group)
   else {
     progress.current = undefined
     renderReview()
