@@ -2628,6 +2628,13 @@ function assignClass(group: number, quick = false) {
     return
   }
   recordEdit(edit, selection, counts.format(changed) + ' points → ' + name, 'class', quick)
+  // Points given a hidden class vanish from the view, which looks as if they were deleted.
+  const label = edits.instances.get(group)!.label
+  if (hiddenSet()?.has(label)) {
+    toasts.show('The points disappeared because ' + name + ' is hidden.', {
+      kind: 'hidden-class', duration: 9000, action: { label: 'Show ' + name, run: () => { if (hiddenSet()?.has(label)) toggleClass(label, false) } },
+    })
+  }
   // Whoever assigned a class knows how; the hint about class keys without a selection isn't needed.
   if (assignHints() < 3) {
     storeAssignHints(3)

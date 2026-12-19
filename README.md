@@ -76,7 +76,7 @@ The crosshair marks where the view looks for the orbit pivot. When both mouse bu
 
 ### Seeing what you edit
 
-The eye in front of each class hides or shows it. **Only**, which appears when you point at a class, shows just that class; click it again to show all. **Show all** and **Hide all** sit above the list. In Instances mode, the same controls appear under **Classes** in the left panel, for the class field last used in Semantic mode. Hidden points can't be clicked or selected, and the lasso drops them from the selection.
+The eye in front of each class hides or shows it. **Only**, which appears when you point at a class, shows just that class; click it again to show all. **Show all** and **Hide all** sit above the list. In Instances mode, the same controls appear under **Classes** in the left panel, for the class field last used in Semantic mode. Hidden points can't be clicked or selected, and the lasso drops them from the selection. Points you give a hidden class disappear with it; a message says so and offers to show the class.
 
 **H** hides the selected points, for example a crown that covers a stem. Press **H** again once nothing is selected to bring them back, selected again. While points are hidden this way, a chip at the top of the view shows how many, with **Show all** to bring them back; **Esc** does the same once nothing is selected. To hide everything except the selection, search for *Hide everything except the selection* with **Ctrl+K**.
 
