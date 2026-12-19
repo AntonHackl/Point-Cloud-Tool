@@ -8,9 +8,4 @@ next: string | null,
 /**
  * The value written for points that belong to no instance.
  */
-unassigned: string | null, 
-/**
- * When several were asked for: that many unused labels, `next` first, or fewer when
- * the field runs out.
- */
-several?: Array<string>, };
+unassigned: string | null, };

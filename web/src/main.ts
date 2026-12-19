@@ -53,11 +53,7 @@ import { CROWN_CUBE, type GroupCrown } from './crowns'
 import { instanceClasses, ORPHAN_GAP, type GroupOrphans } from './orphans'
 import type { GroupParts } from './connected'
 import type { StrayParts } from './stray-parts.worker'
-import { MAX_SEEDS, NO_PART, SPLIT_VOXEL } from './tree-split'
-import type { SplitAnswer } from './tree-split.worker'
-import { TreeSplitter } from './tree-splitter'
 import { findTouching, TOUCH_REACH, type TouchingResult } from './touching'
-import type { TreeSplit as TreeSplitSource } from './api-types/TreeSplit'
 import { editSource, sameSelection, single, SelectionTracker, union, without, type SelectionSteps, type SourceBase, type StepDraft } from './selection-source'
 
 const LAST_PLOT = 'point-cloud-tool:last-plot'
@@ -114,8 +110,6 @@ const stemOtherButton = element<HTMLButtonElement>('stem-check-other')
 const crownRow = element('crown-check')
 const crownText = element('crown-check-text')
 const crownButton = element<HTMLButtonElement>('crown-check-action')
-const splitTreesButton = element<HTMLButtonElement>('split-trees')
-const treeSeedLabels = element('tree-seeds')
 const classToggles = element('class-toggles')
 const undoButton = element<HTMLButtonElement>('undo-move')
 const redoButton = element<HTMLButtonElement>('redo-move')
@@ -451,26 +445,6 @@ let groundHeights: { positions: Float32Array; heights: Float32Array } | undefine
 let groundSearch: { positions: Float32Array; controller: AbortController } | undefined
 /** The heights above the ground as the height slice uses them. */
 let groundSlice: { heights: Float32Array; centimetres: Uint16Array; range: HeightRange } | undefined
-/**
- * Split into trees, while it runs: the instance being split, with its points in the area
- * (sorted), the seeds clicked (indices into those points), and the preview of the latest
- * seeds once the worker has it. What it was started on ends it when it changes.
- */
-type TreeSplitState = {
-  edits: InstanceEdits
-  field: number
-  group: number
-  label: string
-  revision: number
-  area: Uint32Array | undefined
-  points: Uint32Array
-  seeds: number[]
-  splitter: TreeSplitter
-  preview?: SplitAnswer
-  /** The seeds of the preview being computed, if any. */
-  computing?: number[]
-}
-let treeSplit: TreeSplitState | undefined
 const NEIGHBOUR_KEYS = 5
 /** The coloring C switches to from labels: a field ID, 'rgb', or 'grey'. */
 let baseColors = 'grey'
@@ -504,8 +478,7 @@ try {
     viewportContainer.removeAttribute('data-pointer-focus')
   })
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y, event) => {
-    if (treeSplit) void treeSplitClick(x, y)
-    else if (segmentTool()) void segmentClick(x, y, event)
+    if (segmentTool()) void segmentClick(x, y, event)
     else if (wandTool()) void wandClick(x, y, event)
     else void selectPoint(x, y)
   })
@@ -521,7 +494,7 @@ try {
   ssaoStrengthSlider.addEventListener('input', () => display.set({ ssaoStrength: clampSsaoStrength(Number(ssaoStrengthSlider.value)) }))
   ssaoRadiusSlider.addEventListener('input', () => display.set({ ssaoRadius: clampSsaoRadius(Number(ssaoRadiusSlider.value)) }))
   lasso = new Lasso(viewportContainer, {
-    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !treeSplit && !brushTool() && !segmentTool() && !wandTool(),
+    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !brushTool() && !segmentTool() && !wandTool(),
     finish: (path, op, started) => {
       const previous = selectionNow()
       const corners = path.map(({ x, y }): [number, number] => [tenth(x), tenth(y)])
@@ -535,7 +508,7 @@ try {
     rectangleTooThin: () => toasts.show('The rectangle had no width, so the selection stays as it was.', { kind: 'lasso-drag' }),
   })
   brush = new Brush(viewportContainer, {
-    canStart: () => !!cloud && !opening && !pending() && !moveSelection && !treeSplit,
+    canStart: () => !!cloud && !opening && !pending() && !moveSelection,
     begin: () => {
       strokeStart = selectionNow()
       strokeView = { view: viewport.stepView(), context: selectionContext() }
@@ -639,7 +612,6 @@ try {
   window.addEventListener('keydown', hideHover)
   viewport.onViewChange = () => {
     hideHover()
-    placeSeedLabels()
     renderFarLimit()
     if (cloud && !opening) cameraSaver.markDirty()
   }
@@ -656,7 +628,6 @@ try {
   stemButton.addEventListener('click', () => fixStems(0))
   stemOtherButton.addEventListener('click', () => fixStems(1))
   crownButton.addEventListener('click', selectCrown)
-  splitTreesButton.addEventListener('click', () => treeSplit ? cancelTreeSplit() : startTreeSplit())
   element('neighbour-list').addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-neighbour]')
     if (!row || !activeEdits) return
@@ -1619,7 +1590,6 @@ function renderUi() {
   renderStemCheck()
   renderCrownCheck()
   renderSuggestionKey()
-  renderTreeSplit()
   // While a move waits for its destination, the other instances keep their colors, so the target can be told apart.
   viewport.setDimOthers(!moveSelection)
   // The make-up list opens for one selection at a time, so it doesn't cover the view for the next one.
@@ -1634,7 +1604,6 @@ function renderUi() {
 function actionModel(): ActionBarModel {
   const edits = activeEdits
   if (!edits || opening || pending()) return { kind: 'hidden' }
-  if (treeSplit) return treeSplitModel(treeSplit)
   if (moveSelection) return { kind: 'move', count: moveSelection.length }
   if (selectedCount() > 0) {
     if (mode === 'semantic') {
@@ -1675,7 +1644,7 @@ function actionModel(): ActionBarModel {
   }
   if (mode === 'instances' && activeGroup) {
     const label = edits.instances.get(activeGroup)?.label
-    if (label !== undefined) return { kind: 'instance', label, count: groupCount(edits, activeGroup), splitTrees: canSplitTrees() }
+    if (label !== undefined) return { kind: 'instance', label, count: groupCount(edits, activeGroup) }
   }
   return { kind: 'hidden' }
 }
@@ -1805,12 +1774,7 @@ function renderHint() {
     hint.replaceChildren()
     return
   }
-  if (treeSplit) {
-    title = 'Split into trees · instance ' + treeSplit.label
-    parts.push(['Click', treeSplit.seeds.length ? 'the next stem' : 'a stem of each tree'], ['Click a seed / Backspace', 'remove it'])
-    if (treeSplit.seeds.length >= 2) parts.push(['Enter', 'apply'])
-    parts.push(['Esc', 'cancel'], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'], ['Scroll', 'zoom'])
-  } else if (moveSelection) {
+  if (moveSelection) {
     title = moveMerges ? 'Merge' : 'Move'
     parts.push(['Click', 'the destination instance'], ['1 – ' + NEIGHBOUR_KEYS + ' / list', 'a neighbour or listed instance'], ['Esc', 'cancel'])
   } else if (selection.get().rectangle) {
@@ -1867,7 +1831,7 @@ function renderHint() {
   const heading = document.createElement('b')
   heading.textContent = title
   requestAnimationFrame(placeOverlays)
-  hint.dataset.mode = moveSelection || treeSplit ? 'move' : lassoTool() || brushTool() || segmentTool() || wandTool() || drafting() ? 'lasso' : 'view'
+  hint.dataset.mode = moveSelection ? 'move' : lassoTool() || brushTool() || segmentTool() || wandTool() || drafting() ? 'lasso' : 'view'
   hint.replaceChildren(heading, ...parts.map(([keys, meaning]) => {
     const item = document.createElement('span')
     const key = document.createElement('kbd')
@@ -1891,9 +1855,6 @@ function runAction(action: Action, group: number, quick = false) {
     case 'isolate': return toggleIsolation()
     case 'cut': return cutCommand()
     case 'cancel-move': return cancelMove()
-    case 'split-trees': return startTreeSplit()
-    case 'apply-trees': return void applyTreeSplit()
-    case 'cancel-trees': return cancelTreeSplit()
     case 'neighbour': return moveSelectionTo(group, quick)
     case 'makeup':
       makeupOpen = !makeupOpen
@@ -2327,7 +2288,7 @@ function selectNextStrayPart() {
 
 /**
  * T takes the fix the checks suggest, a step at a time, so a flagged instance is fixed with a key
- * or two and Space: a stem check's Split at the stems or Merge into; otherwise it selects the crown
+ * or two and Space: a stem check's Merge into; otherwise it selects the crown
  * piece, the points with no instance, or the next stray part (with 50 points or more), and the
  * next T moves the selection to the instance named for it: the crown check's, the instance in
  * focus for points with no instance, or the instance the selection touches most. It leaves the
@@ -2353,7 +2314,6 @@ function selectionTarget() {
 function suggestion(): Suggestion | undefined {
   const edits = activeEdits
   if (mode !== 'instances' || !edits || opening) return
-  if (treeSplit) return { reason: 'Enter applies the split, Esc cancels it.' }
   if (pending() || drafting() || moveSelection || brush.active) return
   const count = selectedCount()
   if (count) {
@@ -2371,7 +2331,6 @@ function suggestion(): Suggestion | undefined {
   const checking = instanceStems?.found !== instanceStems?.key
   const stems = focusedStems()
   if (stems && checking) return { reason: 'The checks run again after the edit; T works once they are done.' }
-  if (stems && stems.stems >= 2 && canSplitTrees()) return { run: () => fixStems(0), button: stemButton }
   if (stems && !stems.stems && !stems.grounded) {
     if (stems.below !== undefined && edits.instances.get(stems.below) && canMergeBelow()) return { run: () => fixStems(0), button: stemButton }
     const maybe = stems.maybe?.map(group => edits.instances.get(group)?.label)
@@ -2385,6 +2344,9 @@ function suggestion(): Suggestion | undefined {
   const stray = strayCache?.result
   if (stray && stray.points.length >= STRAY_MARKED && canSelectStrayParts()) {
     return { run: selectNextStrayPart, button: stray.count >= 2 ? nextStrayPartButton : selectStrayPartsButton }
+  }
+  if (stems && stems.stems >= 2) {
+    return { reason: 'Instance ' + label + ' may hold ' + stems.stems + ' trees: select the points of one, then press N to make them a new instance.' }
   }
   return { reason: 'Nothing to fix is suggested for instance ' + label
     + (stray?.points.length ? ': its ' + counts.format(stray.points.length) + ' stray points are few, often its own' : '')
@@ -2613,7 +2575,7 @@ function crownPointsInView(found: GroupCrown) {
 }
 
 function canSelectCrown() {
-  return !!focusedCrown() && !pending() && !drafting() && !brush.active && !moveSelection && !extending && !cutting && !treeSplit
+  return !!focusedCrown() && !pending() && !drafting() && !brush.active && !moveSelection && !extending && !cutting
 }
 
 /**
@@ -2714,13 +2676,13 @@ function focusedStems() {
 }
 
 function canMergeBelow() {
-  return mode === 'instances' && !!activeEdits && !!activeGroup && !opening && !pending() && !brush.active && !treeSplit
+  return mode === 'instances' && !!activeEdits && !!activeGroup && !opening && !pending() && !brush.active
     && !moveSelection && !drafting()
 }
 
 /**
- * Neighbours names an instance with two stems near the ground, and offers Split into trees with
- * a seed on each; or one with no stem, and the instance whose stem stands below it, to merge into.
+ * Neighbours names an instance with two stems near the ground, which may be two trees; or one
+ * with no stem, and the instance whose stem stands below it, to merge into.
  */
 function renderStemCheck() {
   renderStemRow()
@@ -2736,10 +2698,8 @@ function renderStemRow() {
   if (found.stems >= 2) {
     stemText.textContent = found.stems + ' stems near the ground: this may be ' + found.stems + ' trees'
     stemRow.title = 'Columns of points rise from 0.5 to 3 m above the ground in ' + found.stems + ' places apart. '
-      + 'Split at the stems starts Split into trees with a seed on each.'
-    stemButton.textContent = 'Split at the stems…'
-    stemButton.hidden = false
-    stemButton.disabled = !canSplitTrees()
+      + 'To split them, select the points of one tree and press N (New instance).'
+    stemButton.hidden = true
     return
   }
   const below = found.below === undefined ? undefined : edits.instances.get(found.below)?.label
@@ -2778,20 +2738,10 @@ function mergeTitle(label: string) {
   return 'Move all points of this instance to instance ' + label + ', if this is the top of that tree (Undo takes it back)'
 }
 
-/**
- * The buttons of the stem check: Split into trees seeded on the stems, or the merge into the
- * instance below (`choice` picks one of the two it may be the top of).
- */
+/** The buttons of the stem check: the merge into the instance below (`choice` picks one of the two it may be the top of). */
 function fixStems(choice: 0 | 1) {
   const found = focusedStems()
-  if (!found) return
-  if (found.stems >= 2) {
-    // The instance alone, from the side where its two stems stand apart.
-    if (focusMode !== 'isolated') setFocus('isolated', activeGroup)
-    startTreeSplit(found.points)
-    lookAcrossStems(activeGroup, found.points)
-    return
-  }
+  if (!found || found.stems >= 2) return
   const target = found.below ?? found.maybe?.[choice]
   if (target === undefined || !activeEdits?.instances.get(target) || !canMergeBelow()) return
   startMerge()
@@ -2799,22 +2749,6 @@ function fixStems(choice: 0 | 1) {
   finishMove(target)
   // The tree it went into may stand mostly out of view, below the top that was in focus.
   if (activeGroup === target) frameInstance(target)
-}
-
-/** Frames an instance looking across the line between the two stem points furthest apart. */
-function lookAcrossStems(group: number, stems: readonly number[]) {
-  const xyz = viewport.positions
-  if (!xyz || stems.length < 2) return
-  if (!instanceBoxes) computeInstanceBoxes()
-  const box = boxOf(instanceBoxes!, group)
-  if (!box) return
-  let pair = [stems[0], stems[1]]
-  let furthest = -1
-  for (const a of stems) for (const b of stems) {
-    const distance = Math.hypot(xyz[a * 3] - xyz[b * 3], xyz[a * 3 + 1] - xyz[b * 3 + 1])
-    if (distance > furthest) [furthest, pair] = [distance, [a, b]]
-  }
-  viewport.frameAcross(box.min, box.max, [xyz[pair[0] * 3], xyz[pair[0] * 3 + 1]], [xyz[pair[1] * 3], xyz[pair[1] * 3 + 1]])
 }
 
 /** Flags per group of the edited field: 1 for the groups that hold no instance. */
@@ -3497,7 +3431,7 @@ function renderReview() {
       marker.dataset.kind = 'stems'
       marker.textContent = stemCheck.stems ? stemCheck.stems + ' stems' : 'no stem'
       marker.title = stemCheck.stems
-        ? stemCheck.stems + ' stems near the ground (0.5 to 3 m): this may be ' + stemCheck.stems + ' trees. Select the instance, then Split at the stems in Neighbours.'
+        ? stemCheck.stems + ' stems near the ground (0.5 to 3 m): this may be ' + stemCheck.stems + ' trees. Select the points of one and press N to make them a new instance.'
         : 'No stem near the ground (0.5 to 3 m): this may be the top of a tree whose stem is in another instance, or a tree whose stem has no instance. Select the instance to see what stands below.'
       label.append(marker)
     }
@@ -3632,9 +3566,8 @@ function markReviewed() {
  * it to the server, updates the view, flashes the changed points, and offers Undo.
  * A quick edit commits the transaction at once.
  */
-function recordEdit(edit: Edit, points: Uint32Array, message: string, tool: EditTool, quick: boolean, steps?: SelectionSteps, trees?: TreeSplitSource) {
+function recordEdit(edit: Edit, points: Uint32Array, message: string, tool: EditTool, quick: boolean, steps?: SelectionSteps) {
   const origin = editSource(baseSource(), tool, points, steps ?? stepsOf.get(points) ?? [], selectionContext())
-  if (trees) origin.source.trees = trees
   editing.edit(edit, message, tool, currentView(), { selection: NO_POINTS }, origin)
   pickRequest++
   clearLasso()
@@ -4353,7 +4286,7 @@ async function discardEdits() {
 /** Waits for a click on the destination instance of the lassoed points. */
 function startMove(quick = false) {
   const selected = selectionNow()
-  if (!activeEdits || !selected.length || mode !== 'instances' || treeSplit) return
+  if (!activeEdits || !selected.length || mode !== 'instances') return
   setTool('view')
   pickRequest++
   moveSelection = selected
@@ -4365,7 +4298,7 @@ function startMove(quick = false) {
 /** Waits for a click on the instance that takes over every point of the selected instance. */
 function startMerge(quick = false) {
   const edits = activeEdits
-  if (!edits || !activeGroup || mode !== 'instances' || treeSplit) return
+  if (!edits || !activeGroup || mode !== 'instances') return
   const label = edits.instances.get(activeGroup)!.label
   if (display.get().protectReviewed && reviewProgress?.reviewed.has(label)) {
     notify('Instance ' + label + ' is reviewed. Turn off Protect reviewed to merge it.')
@@ -4411,321 +4344,6 @@ function finishMove(group: number, quick = false) {
   // keeps the focus, as the number keys do, so the instance being fixed stays in view.
   if (moveMerges || !activeGroup) activeGroup = group
   recordEdit(edit, selection, counts.format(changed) + ' points → ' + groupName(edits, group), moveMerges ? 'merge' : 'move', quick)
-}
-
-/** The colors of the trees in the preview of Split into trees, by seed. */
-const TREE_COLORS: [number, number, number][] = [
-  [77, 163, 255], [255, 138, 61], [124, 240, 160], [242, 95, 178], [255, 211, 77], [166, 139, 255], [63, 214, 208], [200, 230, 77],
-]
-const treeColor = (seed: number) => TREE_COLORS[seed % TREE_COLORS.length]
-
-function canSplitTrees() {
-  return mode === 'instances' && !!activeEdits && !!activeGroup && !opening && !pending() && !brush.active && !treeSplit
-    && !moveSelection && !drafting() && !!activeFieldInfo()?.treeEdits && !!activeEdits.instances.get(activeGroup)
-}
-
-function canApplyTreeSplit() {
-  return !!treeSplit && treeSplit.seeds.length >= 2 && !!treeSplit.preview && !treeSplit.computing && !pending()
-}
-
-/**
- * Starts Split into trees on the instance in focus: each click on one of its points places
- * a seed, and from two seeds on the view previews which tree each point goes to. Only the
- * instance's points in the area take part, hidden ones and those outside the height slice
- * included, so no part of the instance stays behind unseen.
- */
-function startTreeSplit(stems: readonly number[] = []) {
-  const edits = activeEdits
-  const field = activeField
-  const group = activeGroup
-  if (!canSplitTrees() || !edits || field === undefined) {
-    if (mode === 'instances' && activeEdits && activeGroup && !activeFieldInfo()?.treeEdits) warn('Split into trees needs an integer LAS Extra Bytes field.')
-    return
-  }
-  const label = String(edits.instances.get(group)!.label)
-  if (display.get().protectReviewed && reviewProgress?.reviewed.has(label)) {
-    notify('Instance ' + label + ' is reviewed. Turn off Protect reviewed to split it.')
-    return
-  }
-  const positions = viewport.positions
-  if (!positions) return
-  const inScope = scope?.mask
-  const points = new Uint32Array(edits.count(group))
-  let count = 0
-  for (let point = 0; point < edits.groups.length; point++) {
-    if (edits.groups[point] === group && (!inScope || inScope[point])) points[count++] = point
-  }
-  if (count < 2) return void notify('Instance ' + label + ' has too few points in the area to split.')
-  const instance = points.slice(0, count)
-  const xyz = new Float32Array(count * 3)
-  for (let index = 0; index < count; index++) xyz.set(positions.subarray(instance[index] * 3, instance[index] * 3 + 3), index * 3)
-  setTool('view')
-  if (selectedCount() > 0) clearSelectionStep()
-  pickRequest++
-  const state: TreeSplitState = {
-    edits, field, group, label, revision: editRevision, area: scope?.points, points: instance, seeds: [],
-    splitter: new TreeSplitter(xyz, answer => treeSplitAnswered(state, answer), message => {
-      if (treeSplit !== state) return
-      cancelTreeSplit()
-      warn(message)
-    }),
-  }
-  treeSplit = state
-  // A split takes at most MAX_SEEDS seeds, and the stems outside the area get none.
-  for (const point of stems) {
-    const index = indexOf(instance, point)
-    if (index >= 0 && !state.seeds.includes(index) && state.seeds.length < MAX_SEEDS) state.seeds.push(index)
-  }
-  const seeded = state.seeds.length
-  const left = stems.length - seeded
-  const unseeded = !left ? '' : ' ' + left + (left === 1 ? ' stem' : ' stems') + (seeded === MAX_SEEDS
-    ? ' got none, as a split takes at most ' + MAX_SEEDS + ' seeds.'
-    : (left === 1 ? ' is' : ' are') + ' outside the area.')
-  if (seeded >= 2) {
-    toasts.show('A seed is on each of the ' + seeded + ' stems found; the colors show where each point would go.' + unseeded
-      + ' Click a seed to remove it, a stem to add one; Enter applies.', { kind: 'split-trees', duration: 9000 })
-    seedsChanged(state)
-    return
-  }
-  if (seeded === 1) {
-    toasts.show('A seed is on the one stem found in the area.' + unseeded + ' Click a point on the stem of each other tree; '
-      + 'from two seeds on, the colors show where each point goes; Enter applies.', { kind: 'split-trees', duration: 9000 })
-    seedsChanged(state)
-    return
-  }
-  toasts.show('Click a point on the stem of each tree in instance ' + label + ', first the one that keeps its ID. '
-    + 'From two seeds on, the colors show where each point goes; Enter applies.', { kind: 'split-trees', duration: 9000 })
-  renderUi()
-}
-
-/** Ends Split into trees without changing anything. */
-function cancelTreeSplit() {
-  const state = treeSplit
-  if (!state) return
-  treeSplit = undefined
-  state.splitter.dispose()
-  pickRequest++
-  toasts.clear('split-trees')
-  viewport.showParts()
-  viewport.setMarkers([])
-  treeSeedLabels.replaceChildren()
-  renderUi()
-}
-
-/**
- * Ends the split when what it was started on changes: the instance, its labels, the field,
- * or which of its points are in the area. Isolating the instance, or ending an isolation
- * around all of it, keeps the split going.
- */
-function renderTreeSplit() {
-  const state = treeSplit
-  splitTreesButton.disabled = !state && !canSplitTrees()
-  splitTreesButton.setAttribute('aria-pressed', String(!!state))
-  if (!state) return
-  if (state.edits !== activeEdits || state.group !== activeGroup || state.field !== activeField || mode !== 'instances' || opening
-    || state.revision !== editRevision) {
-    cancelTreeSplit()
-    notify('Split into trees ended: the instance or its labels changed.')
-  } else if (state.area !== scope?.points) {
-    if (sameSplitPoints(state)) {
-      state.area = scope?.points
-      return
-    }
-    cancelTreeSplit()
-    notify('Split into trees ended: the area now holds other points of the instance.')
-  }
-}
-
-/** Whether the area holds the same points of the instance as when the split started. */
-function sameSplitPoints(state: TreeSplitState) {
-  const inScope = scope?.mask
-  let count = 0
-  for (let point = 0; point < state.edits.groups.length; point++) {
-    if (state.edits.groups[point] === state.group && (!inScope || inScope[point])) count++
-  }
-  return count === state.points.length && (!inScope || state.points.every(point => inScope[point] === 1))
-}
-
-/** A click while splitting: on a seed removes it, on a point of the instance adds a seed there. */
-async function treeSplitClick(x: number, y: number) {
-  const state = treeSplit
-  if (!state || pending()) return
-  const near = seedAt(state, x, y)
-  if (near !== undefined) return removeSeed(near)
-  if (state.seeds.length >= MAX_SEEDS) return void notify('A split takes at most ' + MAX_SEEDS + ' seeds.')
-  const request = ++pickRequest
-  const point = await trackPick(viewport.pickNear(x, y, CLICK_RADIUS, candidate => state.edits.groups[candidate] === state.group))
-  if (treeSplit !== state || request !== pickRequest) return
-  if (point === undefined) return void notify('No point there. Click a point of instance ' + state.label + ', on the stem of a tree.')
-  const group = state.edits.groups[point]
-  if (group !== state.group) {
-    const other = state.edits.instances.get(group)?.label
-    return void notify('That point is ' + (other === undefined ? 'unassigned' : 'of instance ' + other)
-      + '. Seeds go on points of instance ' + state.label + ', the one being split.')
-  }
-  const index = indexOf(state.points, point)
-  if (index < 0) return void notify('That point is outside the area, so the split leaves it out.')
-  if (state.seeds.includes(index)) return
-  state.seeds.push(index)
-  seedsChanged(state)
-}
-
-/** The seed drawn within a few pixels of (x, y), in client pixels, if any; the last placed wins. */
-function seedAt(state: TreeSplitState, x: number, y: number) {
-  const rect = viewportContainer.getBoundingClientRect()
-  for (let seed = state.seeds.length - 1; seed >= 0; seed--) {
-    const at = viewport.screenPoint(state.points[state.seeds[seed]])
-    if (at && Math.hypot(at[0] + rect.left - x, at[1] + rect.top - y) <= 9) return seed
-  }
-  return undefined
-}
-
-/** Removes a seed, the last one by default. */
-function removeSeed(seed?: number) {
-  const state = treeSplit
-  if (!state || !state.seeds.length) return
-  state.seeds.splice(seed ?? state.seeds.length - 1, 1)
-  seedsChanged(state)
-}
-
-function seedsChanged(state: TreeSplitState) {
-  viewport.setMarkers(state.seeds.map(seed => state.points[seed]))
-  if (state.seeds.length >= 2) {
-    state.computing = [...state.seeds]
-    state.splitter.split(state.computing, SPLIT_VOXEL)
-  } else {
-    state.computing = undefined
-    state.splitter.cancel()
-    state.preview = undefined
-    viewport.showParts()
-  }
-  renderSeedLabels(state)
-  renderUi()
-}
-
-function treeSplitAnswered(state: TreeSplitState, answer: SplitAnswer) {
-  if (treeSplit !== state || !state.computing) return
-  state.computing = undefined
-  state.preview = answer
-  const colors = new Uint8Array(state.seeds.length * 3)
-  state.seeds.forEach((_, seed) => colors.set(treeColor(seed), seed * 3))
-  viewport.showParts(state.points, answer.parts, colors)
-  renderSeedLabels(state)
-  renderUi()
-}
-
-/** Numbers the seeds in the view, in their trees' colors. */
-function renderSeedLabels(state: TreeSplitState) {
-  treeSeedLabels.replaceChildren(...state.seeds.map((_, seed) => {
-    const label = document.createElement('span')
-    label.className = 'tree-seed'
-    label.textContent = String(seed + 1)
-    label.style.borderColor = hexColor(treeColor(seed))
-    return label
-  }))
-  placeSeedLabels()
-}
-
-function placeSeedLabels() {
-  const state = treeSplit
-  if (!state || !treeSeedLabels.children.length) return
-  state.seeds.forEach((seed, index) => {
-    const label = treeSeedLabels.children[index] as HTMLElement | undefined
-    const at = viewport.screenPoint(state.points[seed])
-    if (!label) return
-    label.hidden = !at
-    if (at) label.style.transform = 'translate(' + Math.round(at[0] + 8) + 'px, ' + Math.round(at[1] - 22) + 'px)'
-  })
-}
-
-/** The action bar while splitting: the trees with their point counts, and Apply. */
-function treeSplitModel(state: TreeSplitState): ActionBarModel {
-  const preview = state.preview && !state.computing ? state.preview : undefined
-  return {
-    kind: 'trees',
-    label: state.label,
-    seeds: state.seeds.length,
-    trees: state.seeds.map((_, seed) => ({ color: treeColor(seed), count: preview?.counts[seed] })),
-    unreached: preview?.unreached ?? 0,
-    working: !!state.computing,
-    canApply: canApplyTreeSplit(),
-  }
-}
-
-/**
- * Applies the split as one edit: the first seed's tree keeps the instance, every other tree
- * gets a new instance with a free ID from the server. Focus stays on the instance.
- */
-async function applyTreeSplit() {
-  const state = treeSplit
-  const dataset = cloud
-  if (!state || !dataset || !canApplyTreeSplit()) return
-  const preview = state.preview!
-  const seeds = [...state.seeds]
-  // The points of each tree, sorted as the instance's points are.
-  const trees = seeds.map((_, seed) => new Uint32Array(preview.counts[seed]))
-  const filled = seeds.map(() => 0)
-  for (let index = 0; index < state.points.length; index++) {
-    const part = preview.parts[index]
-    if (part !== NO_PART) trees[part][filled[part]++] = state.points[index]
-  }
-  const others = trees.map((points, seed) => ({ points, seed })).filter(({ points, seed }) => seed > 0 && points.length)
-  if (!others.length) return void notify('Every point goes to tree 1, so there is nothing to split off. Move the seeds apart.')
-  editPending = true
-  renderUi()
-  try {
-    // The server picks free labels from the labels it knows, so earlier edits must arrive first.
-    if (!await editQueue.flush()) throw Error('Earlier edits are not stored on the server yet. Try again in a moment.')
-    const response = await request(cloudUrl(dataset) + '/fields/' + state.field + '/free-label?count=' + others.length)
-    const free: FreeLabels = await response.json()
-    if (treeSplit !== state || cloud !== dataset || activeEdits !== state.edits || opening) return
-    const labels = free.several ?? (free.next === null ? [] : [free.next])
-    if (labels.length < others.length) throw Error('This field has too few free instance IDs for ' + others.length + ' new instances.')
-    editPending = false
-    // End the preview first: the edit changes the groups it drew over.
-    const { points, label, field, edits } = state
-    cancelTreeSplit()
-    const edit = new Edit()
-    const treeLabels = seeds.map(() => label)
-    others.forEach(({ points: part, seed }, index) => {
-      edit.split(field, edits, part, labels[index])
-      treeLabels[seed] = labels[index]
-    })
-    const positions = viewport.positions!
-    const source: TreeSplitSource = {
-      seeds: seeds.map((seed, index) => {
-        const point = points[seed]
-        return {
-          point, label: treeLabels[index], points: preview.counts[index],
-          xyz: [0, 1, 2].map(axis => Math.round(positions[point * 3 + axis] * 1000) / 1000) as [number, number, number],
-        }
-      }),
-      voxel: SPLIT_VOXEL,
-      unreached: preview.unreached,
-    }
-    const steps = single({ kind: 'instance', field, label, mode: 'replace', start: Date.now() }, points)
-    const moved = others.reduce((sum, { points: part }) => sum + part.length, 0)
-    recordEdit(edit, points, 'Split instance ' + label + ' into ' + (others.length + 1) + ' trees: ' + counts.format(moved)
-      + ' points → ' + others.map((_, index) => labels[index]).join(', '), 'split', false, steps, source)
-  } catch (error) {
-    if (cloud === dataset) warn(error instanceof Error ? error.message : 'Could not split the instance.')
-  } finally {
-    editPending = false
-    renderUi()
-  }
-}
-
-/** The index of `value` in sorted `values`, or -1. */
-function indexOf(values: Uint32Array, value: number) {
-  let low = 0
-  let high = values.length - 1
-  while (low <= high) {
-    const middle = (low + high) >> 1
-    if (values[middle] < value) low = middle + 1
-    else if (values[middle] > value) high = middle - 1
-    else return middle
-  }
-  return -1
 }
 
 function cancelMove() {
@@ -4879,7 +4497,6 @@ function setTool(tool: 'view' | 'lasso' | 'brush' | 'segment' | 'wand') {
   if (tool === current) return
   if (tool !== 'view') {
     cancelMove()
-    cancelTreeSplit()
     pickRequest++
   }
   wandOn = tool === 'wand'
@@ -5680,7 +5297,6 @@ function stepBack() {
   else if (openShadingPanel()) setShadingPanel(undefined)
   else if (!heightPanel.hidden) closeHeightPanel()
   else if (drafting()) lasso.cancelDraft()
-  else if (treeSplit) cancelTreeSplit()
   else if (moveSelection) cancelMove()
   else if (segmenting()) segmenter!.cancel()
   else if (extending) toggleExtend()
@@ -5959,15 +5575,11 @@ function registerCommands() {
       id: 'back',
       keys: ['Escape'],
       help: { text: 'Step back: cancel the polygon, leave the tool, clear the selection, show hidden points, …' },
-      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || !heightPanel.hidden || drafting() || !!treeSplit || !!moveSelection || lassoTool() || brushTool() || segmentTool() || wandTool() || selectedCount() > 0
+      enabled: () => !menu.hidden || !areasMenu.hidden || !!openShadingPanel() || !heightPanel.hidden || drafting() || !!moveSelection || lassoTool() || brushTool() || segmentTool() || wandTool() || selectedCount() > 0
         || focusMode !== 'normal' || !!hiddenPoints || extending || cutting || !!activeGroup || idleTransaction(),
       run: stepBack,
     },
     { id: 'palette', keys: ['Mod+k'], help: { text: 'Search all commands' }, whileTyping: true, enabled: () => !!cloud && !opening, run: showPalette },
-    { id: 'split-trees', keys: [], label: 'Split into trees… (click a stem of each tree)', enabled: canSplitTrees, run: () => startTreeSplit() },
-    { id: 'split-trees-apply', keys: ['Enter'], label: 'Split into trees: apply', enabled: canApplyTreeSplit, run: () => void applyTreeSplit() },
-    // While splitting, Backspace never unassigns the selection.
-    { id: 'split-trees-remove', keys: ['Backspace'], help: { text: 'Split into trees: remove the last seed' }, enabled: () => !!treeSplit, run: () => removeSeed() },
     { id: 'segment-next', keys: ['Enter'], label: 'Segment: next object', enabled: segmenting, run: () => segmenter!.finish() },
     { id: 'segment-undo', keys: ['Backspace'], label: 'Segment: undo the last click', enabled: segmenting, run: () => void segmenter!.undoClick() },
     { id: 'finish-polygon', keys: ['Enter'], label: 'Finish the polygon', enabled: () => selection.get().corners >= 3, run: () => lasso.finish() },
@@ -6033,14 +5645,14 @@ function registerCommands() {
       id: 'move',
       keys: ['m'],
       label: 'Move to… / merge into…',
-      enabled: () => instances() && !drafting() && !treeSplit && (!!moveSelection || selectedCount() > 0 || !!activeGroup),
+      enabled: () => instances() && !drafting() && (!!moveSelection || selectedCount() > 0 || !!activeGroup),
       run: () => moveSelection ? cancelMove() : selectedCount() > 0 ? startMove() : startMerge(),
     },
     {
       id: 'move-commit',
       keys: ['Shift+m'],
       label: 'Move to… / merge into…, and commit',
-      enabled: () => instances() && !drafting() && !treeSplit && !moveSelection && (selectedCount() > 0 || !!activeGroup),
+      enabled: () => instances() && !drafting() && !moveSelection && (selectedCount() > 0 || !!activeGroup),
       run: () => selectedCount() > 0 ? startMove(true) : startMerge(true),
     },
     { id: 'split', keys: ['n'], label: 'New instance from the selection', enabled: () => instances() && selectedCount() > 0 && !moveSelection && !drafting(), run: () => void applyTreeEdit('split') },

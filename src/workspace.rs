@@ -138,11 +138,6 @@ pub struct FreeLabels {
     pub next: Option<String>,
     /// The value written for points that belong to no instance.
     pub unassigned: Option<String>,
-    /// When several were asked for: that many unused labels, `next` first, or fewer when
-    /// the field runs out.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    #[ts(optional)]
-    pub several: Option<Vec<String>>,
 }
 
 /// What compacting a plot's edit log did.
@@ -1102,35 +1097,18 @@ impl Plot {
         )
     }
 
-    /// The next free label and the unassigned value. With `count` above 1, also that many
-    /// distinct free labels, for an edit that makes several instances at once.
-    pub fn free_labels(&self, field: usize, count: usize) -> Option<FreeLabels> {
+    pub fn free_labels(&self, field: usize) -> Option<FreeLabels> {
         let state = self.state();
-        let mut extra: Vec<i128> = state
+        let extra: Vec<i128> = state
             .edits
             .fields
             .get(&field)
             .map(|edited| edited.used_values().collect())
             .unwrap_or_default();
         let labels = self.cloud.tree_labels(field, None, &extra)?;
-        let several = (count > 1).then(|| {
-            let mut several = Vec::new();
-            let mut next = labels.next_tree.clone();
-            // Each label taken counts as used, so the next one is free as well.
-            while let Some(label) = next.filter(|_| several.len() < count) {
-                extra.push(label.parse().expect("free labels are integers"));
-                several.push(label);
-                next = self
-                    .cloud
-                    .tree_labels(field, None, &extra)
-                    .and_then(|labels| labels.next_tree);
-            }
-            several
-        });
         Some(FreeLabels {
             next: labels.next_tree,
             unassigned: labels.unassigned,
-            several,
         })
     }
 
@@ -1368,12 +1346,7 @@ mod tests {
         }
         let expected = ["2", "1", "2", "3", "3"];
         assert_eq!(groups_as_labels(&plot, field), expected);
-        let next = plot.free_labels(field, 1).unwrap().next;
-        assert_eq!(next.as_deref(), Some("4"));
-        let several = plot.free_labels(field, 3).unwrap();
-        assert_eq!(several.next.as_deref(), Some("4"));
-        assert_eq!(several.several.unwrap(), ["4", "5", "6"]);
-        assert_eq!(plot.free_labels(field, 1).unwrap().several, None);
+        assert_eq!(plot.free_labels(field).unwrap().next.as_deref(), Some("4"));
         let table = plot.labels(field).unwrap().1;
         assert_eq!(table.seq, 4);
         assert_eq!(
