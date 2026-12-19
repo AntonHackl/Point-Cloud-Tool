@@ -74,7 +74,9 @@ it('matches a full replay after painting and erasing across visibility changes',
   check(viewport.setVisibility(Uint8Array.of(HIDDEN, VISIBLE, CONTEXT, VISIBLE, HIDDEN)), [3])
   check(stroke(viewport, 2, 10, 'add'), [1, 3])
   check(viewport.applyLasso(rectangle(6, 8), 'subtract'), [1])
-  check(viewport.setVisibility(), [0, 1, 2, 4])
+  // Showing everything gives back point 0, selected before it was hidden, but the stroke
+  // drawn while 2 was context and 4 hidden doesn't take them now.
+  check(viewport.setVisibility(), [0, 1])
   check(viewport.applyLasso(rectangle(4, 8), 'replace'), [2, 3])
   check(stroke(viewport, 6, 10, 'subtract'), [2])
 })
@@ -120,9 +122,14 @@ it('selects only points inside the height slice, and gives them back when it wid
   expect(stroke(viewport, 0, 4, 'add')).toBe(2)
   expect(viewport.setSelection(Uint32Array.of(0, 1, 2, 3))).toBe(2)
   expect(viewport.applyLasso(rectangle(0, 10), 'replace')).toBe(2)
-  // Widening it replays the steps over the points it shows again.
-  expect(viewport.setHeightLimits(undefined)).toBe(4)
+  // Widening it doesn't stretch the lasso drawn inside it over the points it shows again...
+  expect(viewport.setHeightLimits(undefined)).toBe(2)
   expect(viewport.selectabilityRevision).toBeGreaterThan(0)
+  // ...but gives back the points selected before they left the slice.
+  expect(viewport.applyLasso(rectangle(0, 10), 'add')).toBe(4)
+  expect(viewport.setHeightLimits({ min: -3.5, max: -1.5 })).toBe(2)
+  expect(stroke(viewport, 0, 2, 'subtract')).toBe(2)
+  expect(viewport.setHeightLimits(undefined)).toBe(4)
   // Limits compare as 32-bit floats, like the positions and the shader: -1.1 keeps the point at -1.1.
   expect(viewport.setHeightLimits({ min: -1.1, max: Infinity })).toBe(1)
   expect([...viewport.lassoSelection()]).toEqual([0])
@@ -143,9 +150,32 @@ it('freezes the selection before changing area or context selectability', () => 
   viewport.applyLasso(rectangle(0, 2), 'subtract')
   viewport.freezeSelection()
   viewport.setVisibility()
-  expect([...viewport.lassoSelection()]).toEqual([2])
+  // Point 1 was selected and is only out of reach as context: ending the area gives it back.
+  expect([...viewport.lassoSelection()]).toEqual([1, 2])
   stroke(viewport, 6, 8, 'add')
-  expect([...viewport.lassoSelection()]).toEqual([2, 3])
+  expect([...viewport.lassoSelection()]).toEqual([1, 2, 3])
+})
+
+it('never adds points to a finished lasso or stroke when more points are shown', () => {
+  const viewport = makeViewport()
+  // Isolated focus on points 1 and 2: a lasso over everything takes only them.
+  viewport.setVisibility(Uint8Array.of(HIDDEN, VISIBLE, VISIBLE, HIDDEN, HIDDEN))
+  expect(viewport.applyLasso(rectangle(0, 10), 'add')).toBe(2)
+  // Showing the neighbours, then everything, keeps the same two points.
+  expect(viewport.setVisibility(Uint8Array.of(CONTEXT, VISIBLE, VISIBLE, VISIBLE, HIDDEN))).toBe(2)
+  expect(viewport.setVisibility()).toBe(2)
+  expect([...viewport.lassoSelection()]).toEqual([1, 2])
+  // The same for a stroke, and for a polygon that subtracts.
+  viewport.setVisibility(Uint8Array.of(VISIBLE, HIDDEN, VISIBLE, VISIBLE, HIDDEN))
+  expect(stroke(viewport, 6, 10, 'add')).toBe(2)
+  expect(viewport.applyLasso(rectangle(0, 4), 'subtract')).toBe(2)
+  expect(viewport.setVisibility()).toBe(3)
+  expect([...viewport.lassoSelection()]).toEqual([1, 2, 3])
+  // Select all (Ctrl+A) takes the points that can be selected now, and keeps to them too.
+  viewport.setVisibility(Uint8Array.of(HIDDEN, VISIBLE, CONTEXT, VISIBLE, HIDDEN))
+  expect([...viewport.selectablePoints()]).toEqual([1, 3])
+  expect(viewport.setSelection(viewport.selectablePoints())).toBe(2)
+  expect(viewport.setVisibility()).toBe(2)
 })
 
 it('replays from restored points when replacing or removing a Segment result', () => {

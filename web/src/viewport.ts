@@ -655,6 +655,18 @@ export class Viewport {
     return count
   }
 
+  /** The points the lasso and the brush could take now, in order, as for Ctrl+A. */
+  selectablePoints() {
+    if (!this.geometry || !this.positions) return new Uint32Array(0)
+    const visibility = this.geometry.getAttribute('visibility').array
+    const groups = this.geometry.getAttribute('group').array
+    const xyz = this.positions
+    const points = new Uint32Array(visibility.length)
+    let count = 0
+    for (let i = 0; i < visibility.length; i++) if (this.selectable(visibility, xyz, groups, i)) points[count++] = i
+    return points.slice(0, count)
+  }
+
   /** The depth limit the lasso and the brush keep to now, if any. */
   activeFarLimit() {
     return this.lassoTool ? this.farLimit : undefined
@@ -827,10 +839,11 @@ export class Viewport {
   /**
    * Sets per point whether it is visible (255), context (128), or hidden (0).
    * Without states, every point is visible. The selection keeps only points that
-   * stay selectable.
+   * stay selectable, and it never grows: see `freezeSelection`.
    */
   setVisibility(states?: Uint8Array) {
     if (!this.geometry) return 0
+    this.freezeSelection()
     const attribute = this.geometry.getAttribute('visibility')
     const values = attribute.array as Uint8Array
     if (states) values.set(states)
@@ -993,6 +1006,7 @@ export class Viewport {
     const next = limits && { min: Math.fround(limits.min), max: Math.fround(limits.max) }
     const current = this.heightLimits
     if (next?.min === current?.min && next?.max === current?.max) return this.lassoCount
+    this.freezeSelection()
     this.heightLimits = next
     this.applyHeightLimits()
     if (!this.geometry) return 0
@@ -1219,14 +1233,28 @@ export class Viewport {
 
   /**
    * Keeps the selected points as they are, instead of the polygons and strokes that
-   * made them, so a change of what can be selected doesn't replay them over other points.
+   * made them, so a change of what can be selected doesn't replay them over other points:
+   * a lasso drawn while a class, the other instances or part of the height were hidden
+   * never takes those points when they are shown again. Each change of visibility, height
+   * slice, context or protection freezes the selection first.
+   *
+   * Points of the selection that are hidden or outside the height slice now stay in it, so
+   * showing them again gives them back, however many steps came in between.
    */
   freezeSelection() {
     if (!this.lassoPolygons.length) return
     const points = this.lassoSelection()
+    const base = this.selectionBase
+    let kept = points
+    if (base && this.geometry) {
+      const visibility = this.geometry.getAttribute('visibility').array
+      const xyz = this.geometry.getAttribute('position').array
+      const hidden = base.filter(point => !this.reachable(visibility, xyz, point))
+      if (hidden.length) kept = mergeSorted(points, hidden)
+    }
     this.lassoPolygons = []
     this.selectionCache = undefined
-    this.selectionBase = points.length ? points : undefined
+    this.selectionBase = kept.length ? kept : undefined
   }
 
   /**
@@ -1586,4 +1614,16 @@ export function project(matrix: Matrix4['elements'], width: number, height: numb
   out[0] = ((matrix[0] * x + matrix[4] * y + matrix[8] * z + matrix[12]) / w + 1) * width / 2
   out[1] = (1 - (matrix[1] * x + matrix[5] * y + matrix[9] * z + matrix[13]) / w) * height / 2
   return true
+}
+
+/** The points of two sorted lists that share none, sorted. */
+function mergeSorted(a: Uint32Array, b: Uint32Array) {
+  const merged = new Uint32Array(a.length + b.length)
+  let i = 0
+  let j = 0
+  let k = 0
+  while (i < a.length && j < b.length) merged[k++] = a[i] < b[j] ? a[i++] : b[j++]
+  while (i < a.length) merged[k++] = a[i++]
+  while (j < b.length) merged[k++] = b[j++]
+  return merged
 }
