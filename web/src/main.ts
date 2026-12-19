@@ -5400,6 +5400,8 @@ async function updateInstanceField(keepStatus = false) {
     if (serial !== groupRequest) return
     activeField = Number(field)
     activeEdits = edits
+    // Labels loaded again, as after Discard all edits or a reload, start the checks afresh.
+    editRevision++
     viewport.setGroups(edits.groups)
     useEditing(editingFor(activeField))
     if (semantic) {
