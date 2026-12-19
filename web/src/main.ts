@@ -1800,7 +1800,7 @@ function renderClasses(edits: InstanceEdits) {
 
 /** Assigns the class to the lassoed points, or selects the class in the view without a lasso. */
 function chooseClass(group: number, quick = false) {
-  if (!activeEdits || opening || !classCatalog.some(entry => entry.group === group)) return
+  if (!activeEdits || opening || brush.active || !classCatalog.some(entry => entry.group === group)) return
   if (selectedCount() > 0) assignClass(group, quick)
   else {
     showInstance(activeEdits, group)
@@ -3805,7 +3805,7 @@ function showPalette() {
 }
 
 function registerCommands() {
-  const canEdit = () => !!activeEdits && !opening && !pending()
+  const canEdit = () => !!activeEdits && !opening && !pending() && !brush.active
   const instances = () => canEdit() && mode === 'instances'
   commands.register(
     {
@@ -3824,14 +3824,14 @@ function registerCommands() {
     { id: 'mark-reviewed', keys: ['Space'], label: 'Review: done → next instance', enabled: () => !drafting() && !markReviewedButton.disabled, run: markReviewed },
     { id: 'review-previous', keys: ['ArrowLeft'], label: 'Review: back', enabled: () => !previousTreeButton.disabled && !!reviewProgress, run: () => stepReview(-1) },
     { id: 'review-next', keys: ['ArrowRight'], label: 'Review: skip', enabled: () => !nextTreeButton.disabled && !!reviewProgress, run: () => stepReview(1) },
-    { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled, run: () => void changeHistory('undo') },
-    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo / forward', enabled: () => !redoButton.disabled, run: () => void changeHistory('redo') },
+    { id: 'undo', keys: ['Mod+z'], label: 'Undo / back', enabled: () => !undoButton.disabled && !brush.active, run: () => void changeHistory('undo') },
+    { id: 'redo', keys: ['Mod+y', 'Mod+Shift+z'], label: 'Redo / forward', enabled: () => !redoButton.disabled && !brush.active, run: () => void changeHistory('redo') },
     {
       id: 'commit',
       keys: ['Mod+Enter'],
       label: 'Commit the edit',
       whileTyping: true,
-      enabled: () => !!editing.transaction && !!cloud && !opening && !pending(),
+      enabled: () => !!editing.transaction && !!cloud && !opening && !pending() && !brush.active,
       run: () => void commitTransaction(),
     },
     { id: 'discard-transaction', keys: [], label: 'Discard the open edit…', enabled: () => !!editing.transaction && !pending(), run: () => void discardTransaction() },
