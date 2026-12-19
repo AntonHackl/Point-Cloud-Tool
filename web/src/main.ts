@@ -1349,6 +1349,7 @@ function renderUi() {
   if (!loaded) closeHeightPanel()
   renderHeight()
   renderAreasList()
+  renderNeighbourAction()
   tabs.semantic.disabled = !loaded || !cloud?.fields.some(isClassField)
   tabs.instances.disabled = !loaded
   pivotCrosshair.hidden = !loaded || drafting()
@@ -1864,7 +1865,6 @@ function renderNeighbours() {
   section.hidden = mode !== 'instances' || !activeGroup || !edits
   if (section.hidden || !edits) return
   const list = element('neighbour-list')
-  element('neighbour-count').textContent = neighbours.length ? 'within 1 m' : 'none within 1 m'
   list.replaceChildren(...neighbours.map(({ group, distance }, index) => {
     const item = document.createElement('li')
     const button = document.createElement('button')
@@ -1874,7 +1874,7 @@ function renderNeighbours() {
     const label = edits.instances.get(group)?.label ?? '?'
     button.type = 'button'
     button.dataset.neighbour = String(group)
-    button.title = 'With a selection, moves the points to instance ' + label + '; otherwise selects it.'
+    button.dataset.label = String(label)
     swatch.className = 'class-swatch'
     swatch.style.backgroundColor = hexColor((edits.instances.get(group)?.color ?? GREY) as [number, number, number])
     name.className = 'class-name'
@@ -1892,6 +1892,28 @@ function renderNeighbours() {
     item.append(button)
     return item
   }))
+  renderNeighbourAction()
+}
+
+/**
+ * A click on a Neighbours row moves the selection when there is one and shows the instance
+ * otherwise, so the heading and the rows' tooltips say which it will do. Updates in place.
+ */
+function renderNeighbourAction() {
+  const section = element('neighbour-section')
+  if (section.hidden) return
+  const list = element('neighbour-list')
+  const selected = moveSelection ? 0 : selectedCount()
+  const action = moveSelection ? (moveMerges ? 'click: merge into' : 'click: move to') : selected ? 'click: move selection' : ''
+  element('neighbour-count').textContent = !neighbours.length ? 'none within 1 m' : action || 'within 1 m'
+  list.classList.toggle('moves', !!action)
+  for (const button of list.querySelectorAll<HTMLButtonElement>('button[data-neighbour]')) {
+    const label = button.dataset.label
+    button.title = moveSelection
+      ? (moveMerges ? 'Merge the instance into instance ' : 'Move the points to instance ') + label + ' (Shift+click also commits)'
+      : selected ? 'Move the ' + counts.format(selected) + ' selected points to instance ' + label + ' (Shift+click also commits)'
+        : 'Show instance ' + label + '; with a selection, a click moves it there'
+  }
 }
 
 function canSelectStrayParts() {

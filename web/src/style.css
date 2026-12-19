@@ -428,6 +428,8 @@ kbd {
 .frame-rate-bars > span { flex: 0 0 3px; background: var(--accent); border-right: 1px solid #0d171d; }
 
 .neighbour-list { max-height: 30vh; overflow: auto; }
+/* While a click on a row moves points there, each row shows where they would go. */
+.neighbour-list.moves .class-name::before { content: '→'; color: var(--accent); margin-right: 2px; }
 .stray-parts { display: flex; flex-wrap: wrap; align-items: center; gap: .35rem .5rem; }
 .instance-tools { display: flex; flex-wrap: wrap; gap: .35rem; margin-bottom: .35rem; }
 #split-trees[aria-pressed="true"] { border-color: var(--accent); color: var(--accent); }
