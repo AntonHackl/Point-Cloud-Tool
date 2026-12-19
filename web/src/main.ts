@@ -2344,7 +2344,8 @@ function clearSelectionStep() {
 /** Commits the open transaction with the message typed in its bar, or one made from its steps. */
 async function commitTransaction() {
   const dataset = cloud
-  const open = editing.transaction
+  const target = editing
+  const open = target.transaction
   if (!dataset || opening || !open || pending()) return false
   // A commit drops the commits that could be redone, checkpoints among them.
   const dropped = editing.history.commits.slice(editing.history.head).filter(commit => commit.name)
@@ -2355,8 +2356,13 @@ async function commitTransaction() {
     if (!sure || cloud !== dataset || editing.transaction !== open || pending()) return false
   }
   try {
-    const result = await editing.commit(commitMessage.value)
+    const result = await target.commit(commitMessage.value)
     if (!result || cloud !== dataset) return false
+    if (editing !== target) {
+      commitDrafts.delete(target)
+      if (result.commit) notify('Committed: ' + result.commit.message)
+      return true
+    }
     commitMessage.value = ''
     pickRequest++
     clearLasso()
@@ -2479,6 +2485,7 @@ function editingFailed(dataset: Cloud, error: unknown, action: string) {
 function useEditing(next: Editing) {
   if (next === editing) return
   segmenter?.finish()
+  toasts.clear('edit')
   commitDrafts.set(editing, commitMessage.value)
   editing = next
   commitMessage.value = commitDrafts.get(next) ?? ''
