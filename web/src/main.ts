@@ -327,6 +327,8 @@ let groupRequest = 0
 let pickRequest = 0
 /** The pick of a click that will change the selection (Wand, or a click on a class or instance), while it runs. */
 let selectionPick: Promise<unknown> | undefined
+/** The last plain Wand click, while its selection stands, so a change of Takes can take it again. */
+let lastWand: { edits: InstanceEdits; field: number; point: number; result: Uint32Array } | undefined
 
 /** Tracks a pick that will change the selection, so keys pressed meanwhile wait for it. */
 function trackPick<T>(pick: Promise<T>): Promise<T> {
@@ -3344,39 +3346,61 @@ async function wandClick(x: number, y: number, event: PointerEvent) {
     const label = group ? edits.instances.get(group)?.label : undefined
     if (label === undefined) return void notify('This point has no ' + what + '.')
     if (viewport.isProtected(point)) return void notify('Instance ' + label + ' is reviewed and was left out of the selection.')
-    const gap = wandGap()
-    let taken: Uint32Array
-    if (gap !== undefined && viewport.positions) {
-      taken = connectedPart(viewport.positions, edits.groups, point, gap, candidate => viewport.canSelect(candidate))
-      if (!taken.length) return void notify('This point can’t be selected.')
-      // Say how much of the label the part is: in a dense class, "connected" can be nearly all of it.
-      let selectable = 0
-      for (let index = 0; index < edits.groups.length; index++) {
-        if (edits.groups[index] === group && viewport.canSelect(index)) selectable++
-      }
-      const share = selectable ? taken.length / selectable : 1
-      const whose = mode === 'semantic' ? className(label) : 'instance ' + label
-      toasts.show('Connected part: ' + counts.format(taken.length) + ' of ' + counts.format(selectable) + ' points of ' + whose
-        + (share >= 0.95 && taken.length < selectable ? ' (nearly all; a smaller gap takes less)' : share < 1 ? ' (' + Math.max(1, Math.round(share * 100)) + ' %)' : ' (all of it)'),
-        { kind: 'wand-part' })
-    } else {
-      const points = new Uint32Array(edits.count(group))
-      let count = 0
-      for (let index = 0; index < edits.groups.length; index++) {
-        if (edits.groups[index] === group && viewport.canSelect(index)) points[count++] = index
-      }
-      taken = points.subarray(0, count)
-    }
     const previous = selectionNow()
-    const next = op === 'replace' ? taken : op === 'add' ? union(previous, taken) : without(previous, taken)
-    showLassoCount(viewport.setSelection(next))
-    const name = (gap === undefined ? '' : 'part of ') + (mode === 'semantic' ? className(label) : 'instance ' + label)
-    recordSelection(previous, (op === 'add' ? 'Added ' : op === 'subtract' ? 'Removed ' : 'Selected ') + name,
-      { kind: 'instance', field, label: String(label), ...(gap === undefined ? {} : { gap, seed: point }), mode: op, start, view: viewport.stepView(), context: selectionContext() })
+    lastWand = applyWand(edits, field, point, op, previous, start) && op === 'replace' ? { edits, field, point, result: selectionNow() } : undefined
     renderUi()
   } catch (error) {
     if (serial === pickRequest) report(error)
   }
+}
+
+/**
+ * Selects by the Wand from a point: its whole label or the part connected to it, as Takes says,
+ * combined with `previous` by `op`. Returns whether it selected anything.
+ */
+function applyWand(edits: InstanceEdits, field: number, point: number, op: SelectionOp, previous: Uint32Array, start: number) {
+  const group = edits.groups[point]
+  const label = edits.instances.get(group)!.label
+  const gap = wandGap()
+  let taken: Uint32Array
+  if (gap !== undefined && viewport.positions) {
+    taken = connectedPart(viewport.positions, edits.groups, point, gap, candidate => viewport.canSelect(candidate))
+    if (!taken.length) return void notify('This point can’t be selected.')
+    // Say how much of the label the part is: in a dense class, "connected" can be nearly all of it.
+    let selectable = 0
+    for (let index = 0; index < edits.groups.length; index++) {
+      if (edits.groups[index] === group && viewport.canSelect(index)) selectable++
+    }
+    const share = selectable ? taken.length / selectable : 1
+    const whose = mode === 'semantic' ? className(label) : 'instance ' + label
+    toasts.show('Connected part: ' + counts.format(taken.length) + ' of ' + counts.format(selectable) + ' points of ' + whose
+      + (share >= 0.95 && taken.length < selectable ? ' (nearly all; a smaller gap takes less)' : share < 1 ? ' (' + Math.max(1, Math.round(share * 100)) + ' %)' : ' (all of it)'),
+      { kind: 'wand-part' })
+  } else {
+    const points = new Uint32Array(edits.count(group))
+    let count = 0
+    for (let index = 0; index < edits.groups.length; index++) {
+      if (edits.groups[index] === group && viewport.canSelect(index)) points[count++] = index
+    }
+    taken = points.subarray(0, count)
+  }
+  const next = op === 'replace' ? taken : op === 'add' ? union(previous, taken) : without(previous, taken)
+  showLassoCount(viewport.setSelection(next))
+  const name = (gap === undefined ? '' : 'part of ') + (mode === 'semantic' ? className(label) : 'instance ' + label)
+  recordSelection(previous, (op === 'add' ? 'Added ' : op === 'subtract' ? 'Removed ' : 'Selected ') + name,
+    { kind: 'instance', field, label: String(label), ...(gap === undefined ? {} : { gap, seed: point }), mode: op, start, view: viewport.stepView(), context: selectionContext() })
+  return true
+}
+
+/**
+ * After Takes changes, a selection that is still the last Wand click's is taken again with the
+ * new setting, so trying gaps needs no new click. Only for a plain click, which replaced the selection.
+ */
+function retakeWand() {
+  const last = lastWand
+  if (!last || !wandTool() || last.edits !== activeEdits || last.field !== activeField || opening || pending() || drafting()) return
+  if (!sameSelection(selectionNow(), last.result)) return
+  if (applyWand(last.edits, last.field, last.point, 'replace', selectionNow(), Date.now())) last.result = selectionNow()
 }
 
 /** The gap the Wand's connected part may bridge, in metres, or undefined when the Wand takes the whole label. */
@@ -3402,6 +3426,7 @@ function setWandReach(value: string) {
   } catch {
     // Remembered for this page only.
   }
+  retakeWand()
   renderUi()
 }
 
