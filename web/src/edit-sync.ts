@@ -9,6 +9,12 @@ export type QueueState = { pending: number; retrying: boolean; error?: string; s
 /** The server refused an edit, so the viewer's labels no longer match the server's. */
 export class EditRejected extends Error {}
 
+/**
+ * The server's log doesn't continue where this viewer's does: another tab or window
+ * stored edits in the meantime, or the log was discarded or compacted.
+ */
+export class EditConflict extends EditRejected {}
+
 export type SendEdit = (url: string, op: EditOperation, points?: Uint32Array) => Promise<void>
 
 /** Posts one edit. Client errors mean the edit can never succeed; other failures can be retried. */
@@ -25,6 +31,7 @@ export const sendEdit: SendEdit = async (url, op, points) => {
   if (response.ok) return
   const body = await response.json().catch(() => undefined) as ErrorBody | undefined
   const message = body?.error ?? 'The server could not store the edit.'
+  if (response.status === 409) throw new EditConflict(message)
   if (response.status >= 400 && response.status < 500) throw new EditRejected(message)
   throw Error(message)
 }
@@ -43,7 +50,7 @@ export class EditQueue {
   private generation = 0
 
   constructor(
-    private readonly onRejected: (message: string) => void,
+    private readonly onRejected: (message: string, conflict: boolean) => void,
     private readonly send: SendEdit = sendEdit,
     private readonly retryDelays = [1000, 3000, 10_000],
   ) {}
@@ -112,8 +119,8 @@ export class EditQueue {
           const message = error instanceof Error ? error.message : 'The edit could not be stored.'
           if (error instanceof EditRejected) {
             this.queue = []
-            this.state.set({ pending: 0, retrying: false, error: message })
-            this.onRejected(message)
+            this.state.set({ pending: 0, retrying: false, error: message, savedAt: undefined })
+            this.onRejected(message, error instanceof EditConflict)
             return
           }
           this.state.set({ retrying: true, error: message })

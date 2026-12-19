@@ -69,6 +69,12 @@ impl From<EditError> for ApiError {
                 format!("The server expected edit {expected}."),
                 Some(expected),
             ),
+            EditError::Conflict(expected) => Self(
+                StatusCode::CONFLICT,
+                "Another tab or window changed this plot: an edit with this number is already stored."
+                    .into(),
+                Some(expected),
+            ),
             EditError::Invalid(message) => Self::invalid(message),
         }
     }

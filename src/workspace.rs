@@ -1298,6 +1298,17 @@ mod tests {
         plot.edit(&history(4, EditKind::Undo, 3), &[]).unwrap();
         // Retrying an applied edit is harmless; skipping ahead is rejected.
         assert_eq!(plot.edit(&history(4, EditKind::Undo, 3), &[]).unwrap(), 4);
+        assert_eq!(plot.edit(&commit(2, field, &[("3", 2)]), &[3, 4]).unwrap(), 4);
+        // Another tab that numbered a different edit the same way is refused, not
+        // taken for a retry.
+        assert!(matches!(
+            plot.edit(&history(4, EditKind::Undo, 2), &[]),
+            Err(EditError::Conflict(5))
+        ));
+        assert!(matches!(
+            plot.edit(&commit(2, field, &[("3", 2)]), &[2, 4]),
+            Err(EditError::Conflict(5))
+        ));
         assert!(matches!(
             plot.edit(&history(9, EditKind::Undo, 2), &[]),
             Err(EditError::OutOfOrder(5))
@@ -1355,6 +1366,12 @@ mod tests {
         let reopened = workspaces.open(&id).unwrap();
         assert_eq!(groups_as_labels(&reopened, field), expected);
         assert_eq!(reopened.details(false).edit_seq, 4);
+        // A retry still counts as one after replaying; another edit at its seq doesn't.
+        assert_eq!(reopened.edit(&commit(2, field, &[("3", 2)]), &[3, 4]).unwrap(), 4);
+        assert!(matches!(
+            reopened.edit(&history(4, EditKind::Redo, 3), &[]),
+            Err(EditError::Conflict(5))
+        ));
         assert_eq!(commit_ids(&reopened), (2, vec![1, 2, 3]));
         assert!(reopened.details(false).session.is_some());
         // Redo still works after replaying, since the history is part of the log.

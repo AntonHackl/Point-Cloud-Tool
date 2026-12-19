@@ -17,6 +17,7 @@ import {
 } from './display-settings'
 import { farLimitAt, farSliderPosition, formatFarLimit, scrollFarLimit } from './far-limit'
 import { EditQueue } from './edit-sync'
+import { PlotTabs } from './plot-tabs'
 import { Edit, revertPlan, type Commit, type FieldChange } from './history'
 import { Editing, OutOfSync, type EditTool, type Moved, type View } from './editing'
 import { boxOf, CONTEXT, focusVisible, groupBoxes, HIDDEN, neighbourhood, nextFocusMode, VISIBLE, type FocusMode, type Neighbour } from './focus'
@@ -139,7 +140,13 @@ const areaSaver = new Autosaver(() => saveArea(), 300)
 /** Stores where the camera is, once it has been still for a moment. */
 const cameraSaver = new Autosaver(() => saveCamera(), 2000)
 /** Sends every edit to the server as it happens. */
-const editQueue = new EditQueue(message => editRejected(message))
+const editQueue = new EditQueue((message, conflict) => editRejected(message, conflict))
+const plotTabs = new PlotTabs(plot => {
+  if (cloud?.id === plot) {
+    warn('This plot is also open in another tab or window of this browser. Edit it in only one of them: '
+      + 'when both store edits, the later one is refused and its tab reloads the plot.')
+  }
+})
 /** A field's commits and open transaction: edits become steps that back and forward move over, and a commit turns them into one entry of its history. */
 function createEditing(field: number) {
   return new Editing({
@@ -2654,21 +2661,29 @@ function showSaveState() {
   const edits = editQueue.state.get()
   const savers = [autosaver.state.get(), areaSaver.state.get()]
   const failedSave = savers.find(state => state.status === 'error')
-  const failed = edits.retrying || !!failedSave
+  // An error without retrying is a refused edit; the plot reloads from the server.
+  const failed = edits.error !== undefined || !!failedSave
   const saving = edits.pending > 0 || savers.some(state => state.status === 'pending' || state.status === 'saving')
   const saved = edits.savedAt !== undefined || savers.some(state => state.status === 'saved')
   const state = failed ? 'error' : saving ? 'saving' : saved ? 'saved' : 'idle'
   saveState.dataset.state = state
   saveState.textContent = { error: '⚠ Not saved', saving: 'Saving…', saved: '✓ Saved', idle: '' }[state]
-  saveState.title = failed ? ((edits.retrying ? edits.error : failedSave?.error) ?? '') + ' Retrying…'
+  saveState.title = failed ? (edits.error !== undefined ? edits.error + (edits.retrying ? ' Retrying…' : '')
+    : (failedSave?.error ?? '') + ' Retrying…')
     : saved && !saving ? 'All changes are stored on the server.' : ''
 }
 
-/** The server refused an edit, so its labels and the viewer's differ. Reload them from the server. */
-function editRejected(message: string) {
+/**
+ * The server refused an edit, so its labels and the viewer's differ. Reload them from the server.
+ * A conflict means another tab or window stored edits since this one loaded the plot.
+ */
+function editRejected(message: string, conflict: boolean) {
   const dataset = cloud
   if (!dataset) return
-  void openPlot(dataset.id, 'An edit was not saved (' + message + '). The plot was reloaded from the server.')
+  void openPlot(dataset.id, conflict
+    ? 'This plot was changed in another tab or window, so your latest edits were not saved. '
+      + 'The plot was reloaded with the stored edits: make your edits again, and edit the plot in only one tab or window.'
+    : 'An edit was not saved (' + message + '). The plot was reloaded from the server.')
 }
 
 async function downloadCloud(kind: 'project' | 'laz') {
@@ -3292,6 +3307,7 @@ async function loadCloud(message: string, getDataset: () => Promise<Cloud | unde
     void segmenter?.prepare()
     for (const saver of [autosaver, areaSaver, cameraSaver]) saver.reset()
     editQueue.reset(url + '/edits', dataset.editSeq)
+    plotTabs.show(dataset.id)
     toasts.clear()
     try {
       localStorage.setItem(LAST_PLOT, dataset.id)
