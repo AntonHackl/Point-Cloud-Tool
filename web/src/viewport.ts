@@ -900,6 +900,7 @@ export class Viewport {
 
   /** Changes the selection by a polygon in screen coordinates, through the depth of the view. */
   applyLasso(path: readonly LassoPoint[], op: SelectionOp) {
+    if (op === 'subtract' && !this.lassoPolygons.length && !this.selectionBase) return this.lassoCount
     const width = this.container.clientWidth
     const height = this.container.clientHeight
     const raster = this.lassoMask && rasterizeLasso(this.lassoMask, path, width, height)
