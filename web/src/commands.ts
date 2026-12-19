@@ -55,6 +55,9 @@ export function formatChord(value: string, mac = isMac) {
 const typingTarget = 'input:not([type="checkbox"]):not([type="radio"]):not([type="range"]), select, textarea, [contenteditable]'
 // A slider does nothing with Enter or Space, so the Depth slider doesn't keep Enter from finishing a polygon.
 const activatingControl = 'button, a[href], input:not([type="range"]), select, summary, [role="button"]'
+// A focused slider moves with these keys, so the arrows nudge the Height or Depth slider instead of stepping the review.
+const sliderTarget = 'input[type="range"]'
+const sliderKeys = new Set(['ArrowLeft', 'ArrowRight', 'ArrowUp', 'ArrowDown', 'Home', 'End', 'PageUp', 'PageDown'])
 
 export class Commands {
   private readonly commands = new Map<string, Command>()
@@ -104,6 +107,7 @@ export class Commands {
     const pressed = chord(event)
     // Space and Enter activate a focused control. Leave that to the browser.
     if ((pressed === 'Space' || pressed === 'Enter') && target?.closest(activatingControl)) return []
+    if (sliderKeys.has(pressed) && target?.closest(sliderTarget)) return []
     const typing = !!target?.closest(typingTarget)
     return [...this.commands.values()].filter(command => command.keys.includes(pressed)
       && (!typing || command.whileTyping) && (!event.repeat || command.repeat))

@@ -61,6 +61,26 @@ describe('Commands', () => {
     expect(event.preventDefault).toHaveBeenCalled()
   })
 
+  it('leaves the arrow keys to a focused slider', () => {
+    class FakeElement {
+      constructor(private readonly selector: string) {}
+      closest(selector: string) { return selector === this.selector ? this : null }
+    }
+    vi.stubGlobal('Element', FakeElement)
+    try {
+      const commands = new Commands()
+      const run = vi.fn()
+      commands.register({ id: 'review-next', keys: ['ArrowRight'], run })
+      const slider = new FakeElement('input[type="range"]')
+      expect(commands.handle(key('ArrowRight', { target: slider } as never))).toBe(false)
+      expect(commands.matches(key('ArrowRight', { target: slider } as never))).toBe(false)
+      expect(commands.handle(key('ArrowRight', { target: new FakeElement('canvas') } as never))).toBe(true)
+      expect(run).toHaveBeenCalledOnce()
+    } finally {
+      vi.unstubAllGlobals()
+    }
+  })
+
   it('ignores repeats, handled events, and unknown chords', () => {
     const commands = new Commands()
     const run = vi.fn()
