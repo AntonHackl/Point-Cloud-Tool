@@ -117,6 +117,7 @@ const actionBar = element('action-bar')
 const hint = element('hint')
 const selectionInfo = element('selection')
 const viewportContainer = element('viewport')
+const hoverLabel = element('hover-label')
 const tutorial = new TutorialPanel({
   section: element('tutorial'),
   segmentWorks: () => segmenter?.state.get().service !== 'off',
@@ -448,7 +449,11 @@ try {
   brushSizeSlider.addEventListener('input', () => brush.setRadius(radiusAt(Number(brushSizeSlider.value) / 1000)))
   finishLassoButton.addEventListener('click', () => lasso.finish())
   farLimitSlider.addEventListener('input', () => setFarLimit(farLimitAt(Number(farLimitSlider.value), viewport.farRange())))
+  viewportContainer.addEventListener('pointermove', hoverMoved)
+  for (const type of ['pointerleave', 'pointerdown', 'wheel'] as const) viewportContainer.addEventListener(type, hideHover, { passive: true })
+  window.addEventListener('keydown', hideHover)
   viewport.onViewChange = () => {
+    hideHover()
     renderFarLimit()
     if (cloud && !opening) cameraSaver.markDirty()
   }
@@ -1924,6 +1929,59 @@ function storeAssignHints(count: number) {
   } catch {
     // Without storage the hint shows again in the next session, which is harmless.
   }
+}
+
+/** How long the pointer rests on a point before its class or instance shows next to it, in ms. */
+const HOVER_DELAY = 350
+let hoverTimer: number | undefined
+let hoverRequest = 0
+
+/** Not while brushing, segmenting or drawing a polygon, where the label would be in the way. */
+const hoverAllowed = () => !!cloud && !opening && !brushTool() && !segmentTool() && !drafting() && !moveSelection
+
+/** Hides the label under the pointer, and waits for the pointer to rest on the view again. */
+function hoverMoved(event: PointerEvent) {
+  hideHover()
+  if (event.buttons || event.pointerType === 'touch' || !(event.target instanceof HTMLCanvasElement) || !hoverAllowed()) return
+  const { clientX: x, clientY: y } = event
+  hoverTimer = window.setTimeout(() => void showHover(x, y), HOVER_DELAY)
+}
+
+function hideHover() {
+  window.clearTimeout(hoverTimer)
+  hoverTimer = undefined
+  hoverRequest++
+  hoverLabel.hidden = true
+}
+
+/** Names the class (Semantic mode) or instance of the point under the resting pointer. */
+async function showHover(x: number, y: number) {
+  const edits = activeEdits
+  const request = ++hoverRequest
+  if (!edits || !hoverAllowed()) return
+  const point = await viewport.pickNear(x, y, 6)
+  if (request !== hoverRequest || point === undefined || edits !== activeEdits) return
+  const group = edits.groups[point]
+  const label = edits.instances.get(group)?.label
+  const entry = label === undefined || mode !== 'semantic' ? undefined : activeClasses.get(label)
+  const text = !group || label === undefined ? (mode === 'semantic' ? 'No class' : 'No instance')
+    : mode === 'semantic' ? entry?.name ?? 'Class ' + label : 'Instance ' + label
+  const color = (group ? (mode === 'semantic' ? entry?.color : edits.instances.get(group)?.color) : undefined) ?? GREY
+  const swatch = document.createElement('span')
+  swatch.className = 'class-swatch'
+  swatch.style.backgroundColor = hexColor(color as [number, number, number])
+  hoverLabel.replaceChildren(swatch, text)
+  if (entry?.key) {
+    const key = document.createElement('kbd')
+    key.textContent = entry.key
+    hoverLabel.append(key)
+  }
+  hoverLabel.hidden = false
+  // Below right of the pointer, or on its other side near the edges of the window.
+  const left = x + 14 + hoverLabel.offsetWidth > innerWidth ? x - 10 - hoverLabel.offsetWidth : x + 14
+  const top = y + 18 + hoverLabel.offsetHeight > innerHeight ? y - 10 - hoverLabel.offsetHeight : y + 18
+  hoverLabel.style.left = left + 'px'
+  hoverLabel.style.top = top + 'px'
 }
 
 /** Sends each group's color to the GPU: class colors in Semantic mode, label colors otherwise. */

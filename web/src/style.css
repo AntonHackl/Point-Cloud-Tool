@@ -363,6 +363,24 @@ kbd {
   pointer-events: none;
 }
 .hint:empty { display: none; }
+
+/* The class or instance under the resting pointer. */
+.hover-label {
+  position: fixed;
+  z-index: 20;
+  display: flex;
+  align-items: center;
+  gap: .35rem;
+  padding: .15rem .5rem;
+  border: 1px solid var(--line);
+  border-radius: 6px;
+  background: rgb(13 23 29 / .92);
+  font-size: .8rem;
+  white-space: nowrap;
+  pointer-events: none;
+}
+.hover-label[hidden] { display: none; }
+.hover-label kbd { font-size: .7rem; }
 .hint b { color: var(--accent); font-weight: 600; }
 .hint[data-mode="lasso"] b { color: var(--selection); }
 
