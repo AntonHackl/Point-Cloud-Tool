@@ -1966,11 +1966,29 @@ function cycleFocus() {
 function frameView() {
   tutorial.event('framed')
   const box = viewport.selectionBox() ?? scopeBox()
-  if (box) return viewport.frameBox(box.min, box.max)
+  if (box) return frameInSlice(box)
   const focused = focusTarget && instanceBoxes ? boxOf(instanceBoxes, focusTarget) : undefined
-  if (focused) return viewport.frameBox(focused.min, focused.max)
-  if (activeGroup) return viewport.focusTree(activeGroup)
+  if (focused) return frameInSlice(focused)
+  if (activeGroup) return frameInstance(activeGroup)
   viewport.reset()
+}
+
+/** Frames an instance, or with a height slice, the part of it the slice shows. */
+function frameInstance(group: number) {
+  if (!heightSlice) return viewport.focusTree(group)
+  if (!instanceBoxes) computeInstanceBoxes()
+  const box = instanceBoxes && boxOf(instanceBoxes, group)
+  if (box) frameInSlice(box)
+  else viewport.focusTree(group)
+}
+
+/** Frames a box, cut to the height slice if one is set, so F shows what the slice shows. */
+function frameInSlice(box: { min: readonly number[]; max: readonly number[] }) {
+  const limits = heightSlice && heightRange && sliceLimits(heightSlice, heightRange)
+  const min = Math.max(box.min[2], limits ? limits.min : -Infinity)
+  const max = Math.min(box.max[2], limits ? limits.max : Infinity)
+  if (!limits || min > max) return viewport.frameBox(box.min, box.max)
+  viewport.frameBox([box.min[0], box.min[1], min], [box.max[0], box.max[1], max])
 }
 
 /** The box around the scope, if part of the cloud is isolated. */
@@ -2509,7 +2527,7 @@ function focusReviewTree(group: number) {
   pickRequest++
   setTool('view')
   clearLasso()
-  viewport.focusTree(group)
+  frameInstance(group)
   showInstance(activeEdits, group)
   if (!instanceBoxes) computeInstanceBoxes()
   setFocus(focusMode === 'isolated' ? 'isolated' : 'neighbours', group)
@@ -4450,7 +4468,7 @@ function showPalette() {
         section: 'Go to', label: 'Instance ' + label,
         run: () => {
           if (!activeEdits || !groupCount(activeEdits, group)) return notify('Instance ' + label + ' has no points.')
-          viewport.focusTree(group)
+          frameInstance(group)
           showInstance(activeEdits, group)
         },
       })
