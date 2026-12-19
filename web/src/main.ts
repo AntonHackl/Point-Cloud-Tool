@@ -1653,7 +1653,7 @@ function actionModel(): ActionBarModel {
       kind: 'instances', count: selectedCount(), labels: !!activeFieldInfo()?.treeEdits, area: !!scope, makeup,
       escLeavesTool: escLeavesTool(),
       focus: focusInstance && !allFocus
-        ? { group: activeGroup, label: focusInstance.label, color: focusInstance.color as [number, number, number] }
+        ? { group: activeGroup, label: focusInstance.label, color: focusInstance.color as [number, number, number], key: '0' }
         : undefined,
       neighbours: neighbours.slice(0, NEIGHBOUR_KEYS).map(({ group }, index) => ({
         group,
@@ -6073,6 +6073,14 @@ function registerCommands() {
       id: 'suggested-fix', keys: ['t'], label: 'Take the suggested fix for the instance in focus, a step at a time',
       enabled: () => mode === 'instances' && !!activeEdits, run: takeSuggestion,
     },
+    ...[false, true].map(quick => ({
+      id: 'move-to-focus' + (quick ? '-commit' : ''),
+      keys: [(quick ? 'Shift+' : '') + '0'],
+      label: 'Move the selection to the instance in focus' + (quick ? ', and commit' : ''),
+      enabled: () => instances() && !drafting() && !moveMerges && !!activeEdits?.instances.get(activeGroup)
+        && (!!moveSelection || selectedCount() > 0),
+      run: () => moveSelection ? finishMove(activeGroup, quick) : moveSelectionTo(activeGroup, quick),
+    })),
     { id: 'reset-view', keys: [], label: 'Reset view', enabled: () => !reset.disabled, run: () => reset.click() },
     { id: 'far-limit-off', keys: [], label: 'Depth limit: off', enabled: () => farLimit !== undefined, run: () => setFarLimit(undefined) },
     { id: 'height-slice', keys: [], label: 'Height slice…', enabled: () => !heightButton.disabled, run: () => openHeightPanel(true) },
