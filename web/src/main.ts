@@ -741,6 +741,10 @@ try {
   document.addEventListener('mousedown', event => {
     const target = event.target as Element
     if (target.closest('button, input[type="checkbox"]')) event.preventDefault()
+    // Buttons keep the focus where it was, so after a slider a click on a review row left the arrow
+    // keys with the slider (they changed the Point size instead of stepping the review). Not any more.
+    const active = document.activeElement
+    if (active instanceof HTMLInputElement && active.type === 'range' && active !== target) active.blur()
     if (!menu.hidden && !menu.parentElement!.contains(target)) closeMenu()
     if (openShadingPanel() && !openShadingPanel()!.parentElement!.contains(target)) setShadingPanel(undefined)
     if (!areasMenu.hidden && !areasMenu.parentElement!.contains(target)) closeAreasMenu()
