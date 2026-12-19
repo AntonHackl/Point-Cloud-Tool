@@ -330,6 +330,15 @@ let farLimit: number | undefined
 let farLimitScrolled = false
 
 try {
+  // Focus the view before the selection tools claim the pointer event.
+  viewportContainer.addEventListener('pointerdown', event => {
+    if (!(event.target instanceof HTMLCanvasElement)) return
+    viewportContainer.setAttribute('data-pointer-focus', '')
+    viewportContainer.focus({ preventScroll: true })
+  }, { capture: true })
+  viewportContainer.addEventListener('blur', () => {
+    viewportContainer.removeAttribute('data-pointer-focus')
+  })
   viewport = new Viewport(viewportContainer, element('frame-rate'), (x, y, event) => {
     if (segmentTool()) void segmentClick(x, y, event)
     else if (wandTool()) void wandClick(x, y, event)
@@ -534,14 +543,6 @@ try {
   reviewList.addEventListener('click', event => {
     const row = (event.target as HTMLElement).closest<HTMLButtonElement>('button[data-group]')
     if (row && !row.disabled) focusReviewTree(Number(row.dataset.group))
-  })
-  viewportContainer.addEventListener('pointerdown', event => {
-    if (!(event.target instanceof HTMLCanvasElement)) return
-    viewportContainer.setAttribute('data-pointer-focus', '')
-    viewportContainer.focus({ preventScroll: true })
-  })
-  viewportContainer.addEventListener('blur', () => {
-    viewportContainer.removeAttribute('data-pointer-focus')
   })
   // Clicking a control keeps keyboard focus where it was, so shortcuts such as
   // Space keep working. Keyboard users still reach the controls with Tab.
