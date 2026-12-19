@@ -998,7 +998,8 @@ function closeHeightPanel() {
 /**
  * Sets the height slice, or shows all heights again. Points outside are hidden like
  * hidden points, and the selection keeps only the points inside; widening the slice
- * gives back what the lasso and brush steps took there, as showing a class does.
+ * gives back the selected points that left it, as showing a class does, but never stretches
+ * a lasso or stroke drawn inside it over the points it shows only now.
  */
 function setHeightSlice(slice: HeightSlice | undefined, dragging = false) {
   if (!cloud || !heightRange) return
@@ -2806,7 +2807,8 @@ function selectAll() {
   segmenter?.finish()
   const draft: StepDraft = { kind: 'other', reason: 'select all', mode: 'replace', start: Date.now(), context: selectionContext() }
   const previous = selectionNow()
-  showLassoCount(viewport.setSelection(allPointsExcept(cloud.pointCount, NO_POINTS)))
+  // Only what can be selected now, so showing more points later doesn't add them.
+  showLassoCount(viewport.setSelection(viewport.selectablePoints()))
   recordSelection(previous, 'Selected all', draft)
   renderUi()
 }
