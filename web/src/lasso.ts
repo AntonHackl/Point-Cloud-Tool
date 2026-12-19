@@ -57,7 +57,7 @@ const colors: Record<SelectionOp, { line: string; fill: string }> = {
 }
 
 /** How far, in CSS pixels, the pointer moves with the button held before a press becomes a rectangle. */
-const DRAG_THRESHOLD = 6
+const DRAG_THRESHOLD = 10
 
 /**
  * Polygon selection on top of the view. Left clicks place corners; a double click,

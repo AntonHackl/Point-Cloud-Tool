@@ -1349,7 +1349,7 @@ function renderHint() {
     const gap = wandGap()
     title = gap === undefined ? 'Wand' : 'Wand · connected, gap ' + gap + ' m'
     const what = mode === 'semantic' ? 'class' : 'instance'
-    parts.push(['Click', gap === undefined ? 'select its ' + what : 'select the connected part of its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (mode === 'semantic' ? 'a class' : 'an instance')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
+    parts.push(['Click', gap === undefined ? 'select its ' + what : 'select the connected part of its ' + what], ['Shift / Ctrl+click', 'add / remove ' + (gap === undefined ? (mode === 'semantic' ? 'a class' : 'an instance') : 'a connected part')], ['Drag / middle-drag', 'rotate'], ['Right-drag', 'pan'],
       ['Scroll', 'zoom'], ['W', 'back to view'])
   } else if (brushTool()) {
     title = selection.get().erasing ? 'Brush −' : 'Brush'
