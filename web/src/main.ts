@@ -4178,8 +4178,14 @@ async function selectPoint(x: number, y: number) {
     if (serial !== pickRequest) return
     const group = point === undefined ? 0 : edits.groups[point]
     if (point === undefined || !group) {
+      const missed = point === undefined ? '' : 'This point has no ' + (mode === 'semantic' ? 'class' : 'instance') + '.'
       if (moveSelection) notify('Click a point that belongs to an instance.')
-      else clearSelection(point === undefined ? '' : 'This point has no ' + (mode === 'semantic' ? 'class' : 'instance') + '.')
+      else if (mode === 'instances' && reviewProgress && activeGroup) {
+        // While reviewing, a click that misses, as one easily does while turning the view, keeps
+        // the instance in focus and only drops the selection. Esc leaves the instance.
+        if (selectedCount() > 0) clearSelectionStep()
+        if (missed) notify(missed)
+      } else clearSelection(missed)
       return
     }
     if (!edits.instances.has(group)) throw Error('This point has a label the viewer does not know. Reload the plot.')
