@@ -2411,6 +2411,7 @@ function selectCrown() {
   pickRequest++
   segmenter?.finish()
   const previous = selectionNow()
+  const shown = showPair(found.group, found.to, found.stem, found.toStem, previous)
   const points = crownPointsInView(found)
   const left = found.points.filter(point => edits.groups[point] === found.group).length
   const hidden = left - points.length
@@ -2428,7 +2429,38 @@ function selectCrown() {
   recordSelection(previous, 'Selected crown points', draft)
   notify('Selected ' + counts.format(points.length) + ' crown points'
     + (hidden ? ' in view; ' + counts.format(hidden) + ' more are hidden, outside the height slice or outside the area' : '')
-    + '. Check them, then Move to… (M) instance ' + to + '.')
+    + '. Check them, then Move to… (M) instance ' + to + '.'
+    + (shown ? ' Instances ' + label + ' and ' + to + ' are shown alone, side by side; A shows the whole plot.' : ''))
+}
+
+/**
+ * Shows two instances alone, side by side, to check what goes from one to the other: an area of
+ * their points (A shows the whole plot again, Ctrl+Z too) and the camera looking across the line
+ * between their stems, so neither stands behind the other. Whether the area changed.
+ */
+function showPair(group: number, other: number, stem: readonly number[], otherStem: readonly number[], selection: Uint32Array) {
+  const edits = activeEdits
+  if (!edits || !cloud) return false
+  let count = 0
+  for (const value of edits.groups) if (value === group || value === other) count++
+  const points = new Uint32Array(count)
+  count = 0
+  for (let point = 0; point < edits.groups.length; point++) {
+    if (edits.groups[point] === group || edits.groups[point] === other) points[count++] = point
+  }
+  const label = edits.instances.get(group)?.label, otherLabel = edits.instances.get(other)?.label
+  const changed = !scope || !sameSelection(points, scope.points)
+  if (changed) {
+    changeArea(points, 'Isolated instances ' + label + ' and ' + otherLabel + ' · ' + counts.format(points.length) + ' points',
+      selection, selection, false)
+  }
+  if (focusMode === 'isolated') setFocus('neighbours', group)
+  if (!instanceBoxes) computeInstanceBoxes()
+  const a = boxOf(instanceBoxes!, group), b = boxOf(instanceBoxes!, other)
+  if (a && b) {
+    viewport.frameAcross(a.min.map((value, axis) => Math.min(value, b.min[axis])), a.max.map((value, axis) => Math.max(value, b.max[axis])), stem, otherStem)
+  }
+  return changed
 }
 
 /** The stem check of the instance in focus, when its stems look wrong. */
@@ -2486,10 +2518,32 @@ function renderStemCheck() {
 function fixStems() {
   const found = focusedStems()
   if (!found) return
-  if (found.stems >= 2) return startTreeSplit(found.points)
+  if (found.stems >= 2) {
+    // The instance alone, from the side where its two stems stand apart.
+    if (focusMode !== 'isolated') setFocus('isolated', activeGroup)
+    startTreeSplit(found.points)
+    lookAcrossStems(activeGroup, found.points)
+    return
+  }
   if (found.below === undefined || !activeEdits?.instances.get(found.below) || !canMergeBelow()) return
   startMerge()
   if (moveSelection) finishMove(found.below)
+}
+
+/** Frames an instance looking across the line between the two stem points furthest apart. */
+function lookAcrossStems(group: number, stems: readonly number[]) {
+  const xyz = viewport.positions
+  if (!xyz || stems.length < 2) return
+  if (!instanceBoxes) computeInstanceBoxes()
+  const box = boxOf(instanceBoxes!, group)
+  if (!box) return
+  let pair = [stems[0], stems[1]]
+  let furthest = -1
+  for (const a of stems) for (const b of stems) {
+    const distance = Math.hypot(xyz[a * 3] - xyz[b * 3], xyz[a * 3 + 1] - xyz[b * 3 + 1])
+    if (distance > furthest) [furthest, pair] = [distance, [a, b]]
+  }
+  viewport.frameAcross(box.min, box.max, [xyz[pair[0] * 3], xyz[pair[0] * 3 + 1]], [xyz[pair[1] * 3], xyz[pair[1] * 3 + 1]])
 }
 
 /** Flags per group of the edited field: 1 for the groups that hold no instance. */

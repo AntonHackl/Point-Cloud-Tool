@@ -34,9 +34,9 @@ const HEIGHT_STEPS = 1200
 
 /**
  * A crown piece of `group` that stands in the space of instance `to`: its points (indices into
- * the plot) and the cubes it fills.
+ * the plot), the cubes it fills, and where the two stems stand across (x, y).
  */
-export type GroupCrown = { group: number; to: number; points: number[]; cubes: number }
+export type GroupCrown = { group: number; to: number; points: number[]; cubes: number; stem: [number, number]; toStem: [number, number] }
 
 type Stem = { group: number; x: number; y: number; height: number; reach: number; near: number[] }
 
@@ -111,7 +111,8 @@ export function crownPieces(
     let to = -1
     let most = 0
     for (const [index, count] of votes) if (count > most) [to, most] = [index, count]
-    found.push({ group, to: all[to].group, points: part.points, cubes: part.cubes })
+    const own = all[stemOf[group]], other = all[to]
+    found.push({ group, to: other.group, points: part.points, cubes: part.cubes, stem: [own.x, own.y], toStem: [other.x, other.y] })
   }
   return found
 }
